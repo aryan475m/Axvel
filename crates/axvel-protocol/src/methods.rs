@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::events::EventTopic;
 use crate::hw::HardwareSnapshot;
-use crate::ids::{ApprovalId, CheckpointId, SessionId, TurnId, WorkspaceId};
+use crate::ids::{ApprovalId, CheckpointId, ModelId, SessionId, TurnId, WorkspaceId};
 use crate::jsonrpc::RpcMethod;
 
 /// Client kind reported during the `daemon.hello` handshake.
@@ -461,6 +461,509 @@ impl RpcMethod for HwSnapshot {
     const METHOD: &'static str = "hw.snapshot";
     type Params = EmptyParams;
     type Result = HardwareSnapshot;
+}
+
+// ---------------------------------------------------------------------------
+// checkpoint.*
+// ---------------------------------------------------------------------------
+
+/// Stored checkpoint summary returned by `checkpoint.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointSummary {
+    /// Checkpoint identifier.
+    pub id: CheckpointId,
+    /// Owning session identifier.
+    pub session_id: SessionId,
+    /// Associated turn identifier, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+    /// Shadow git tree OID, if captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_oid: Option<String>,
+    /// Session message sequence boundary.
+    pub msg_seq: u64,
+    /// Checkpoint kind (`"turn"`, `"pre_rewind"`, `"manual"`).
+    pub kind: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// `checkpoint.list` RPC method.
+pub struct CheckpointList;
+
+/// Parameters for `checkpoint.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointListParams {
+    /// Target session identifier.
+    pub session_id: SessionId,
+}
+
+/// Result of `checkpoint.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointListResult {
+    /// Checkpoints ordered chronologically.
+    pub checkpoints: Vec<CheckpointSummary>,
+}
+
+impl RpcMethod for CheckpointList {
+    const METHOD: &'static str = "checkpoint.list";
+    type Params = CheckpointListParams;
+    type Result = CheckpointListResult;
+}
+
+// ---------------------------------------------------------------------------
+// code.*
+// ---------------------------------------------------------------------------
+
+/// `code.search` RPC method.
+pub struct CodeSearch;
+
+/// Parameters for `code.search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CodeSearchParams {
+    /// Workspace root directory.
+    pub workspace: PathBuf,
+    /// Regex or literal search pattern.
+    pub pattern: String,
+    /// Optional glob filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
+    /// Case-insensitive matching.
+    #[serde(default)]
+    pub case_insensitive: bool,
+    /// Maximum matches to return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_matches: Option<usize>,
+}
+
+/// Single match entry returned by `code.search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CodeSearchMatch {
+    /// Workspace-relative file path.
+    pub path: PathBuf,
+    /// 1-based line number.
+    pub line: u64,
+    /// Matching line content.
+    pub text: String,
+}
+
+/// Result of `code.search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CodeSearchResult {
+    /// Matched lines.
+    pub matches: Vec<CodeSearchMatch>,
+}
+
+impl RpcMethod for CodeSearch {
+    const METHOD: &'static str = "code.search";
+    type Params = CodeSearchParams;
+    type Result = CodeSearchResult;
+}
+
+/// `code.repo_map` RPC method.
+pub struct CodeRepoMap;
+
+/// Parameters for `code.repo_map`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CodeRepoMapParams {
+    /// Workspace root directory.
+    pub workspace: PathBuf,
+    /// Focus paths to seed PageRank.
+    #[serde(default)]
+    pub focus: Vec<PathBuf>,
+    /// Approximate token budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<usize>,
+}
+
+/// Result of `code.repo_map`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CodeRepoMapResult {
+    /// Rendered repository map text.
+    pub repo_map: String,
+    /// Total indexed source files.
+    pub file_count: usize,
+}
+
+impl RpcMethod for CodeRepoMap {
+    const METHOD: &'static str = "code.repo_map";
+    type Params = CodeRepoMapParams;
+    type Result = CodeRepoMapResult;
+}
+
+// ---------------------------------------------------------------------------
+// runtime.*
+// ---------------------------------------------------------------------------
+
+/// Descriptor for a known local inference runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeDescriptorDto {
+    /// Runtime identifier (e.g. `"llama-server"`).
+    pub id: String,
+    /// Runtime kind (`"llama_server"` or `"ovms"`).
+    pub kind: String,
+    /// Default binary executable name.
+    pub binary_name: String,
+    /// Human-readable description.
+    pub description: String,
+    /// Supported compute backends.
+    pub supported_backends: Vec<String>,
+}
+
+/// `runtime.list` RPC method.
+pub struct RuntimeList;
+
+/// Result of `runtime.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeListResult {
+    /// Available runtime descriptors from the manifest.
+    pub runtimes: Vec<RuntimeDescriptorDto>,
+}
+
+impl RpcMethod for RuntimeList {
+    const METHOD: &'static str = "runtime.list";
+    type Params = EmptyParams;
+    type Result = RuntimeListResult;
+}
+
+/// `runtime.status` RPC method.
+pub struct RuntimeStatus;
+
+/// Result of `runtime.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeStatusResult {
+    /// Current lifecycle state (`"stopped"`, `"starting"`, `"ready"`, `"failed"`).
+    pub state: String,
+    /// Active HTTP base URL when `state == "ready"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Failure or detail message when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Bound port if started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Effective KV cache profile if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_kv_profile: Option<String>,
+}
+
+impl RpcMethod for RuntimeStatus {
+    const METHOD: &'static str = "runtime.status";
+    type Params = EmptyParams;
+    type Result = RuntimeStatusResult;
+}
+
+/// `runtime.start` RPC method.
+pub struct RuntimeStart;
+
+/// Parameters for `runtime.start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeStartParams {
+    /// Runtime identifier (`"llama-server"` or `"ovms"`).
+    pub id: String,
+    /// Path to runtime binary (optional if on `PATH` or installed in `~/.axvel/runtimes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<PathBuf>,
+    /// Local model path (GGUF file or OpenVINO IR directory).
+    pub model_path: PathBuf,
+    /// Logical model identifier exposed by the endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Context length (`--ctx-size`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_size: Option<u32>,
+    /// Requested KV cache profile (`"f16"`, `"q8_0"`, `"q4_0"`, `"turbo4"`, `"turbo3"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+impl RpcMethod for RuntimeStart {
+    const METHOD: &'static str = "runtime.start";
+    type Params = RuntimeStartParams;
+    type Result = RuntimeStatusResult;
+}
+
+/// `runtime.stop` RPC method.
+pub struct RuntimeStop;
+
+impl RpcMethod for RuntimeStop {
+    const METHOD: &'static str = "runtime.stop";
+    type Params = EmptyParams;
+    type Result = AckResult;
+}
+
+/// `runtime.logs` RPC method.
+pub struct RuntimeLogs;
+
+/// Result of `runtime.logs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeLogsResult {
+    /// Ring-buffered runtime stdout/stderr lines.
+    pub lines: Vec<String>,
+}
+
+impl RpcMethod for RuntimeLogs {
+    const METHOD: &'static str = "runtime.logs";
+    type Params = EmptyParams;
+    type Result = RuntimeLogsResult;
+}
+
+// ---------------------------------------------------------------------------
+// model.*
+// ---------------------------------------------------------------------------
+
+/// `model.recommend` RPC method.
+pub struct ModelRecommend;
+
+/// Parameters for `model.recommend`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelRecommendParams {
+    /// Target role (`"general"`, `"coder"`, `"router"`, `"vision"`, `"embedding"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Target context length (default 8192).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx: Option<u32>,
+}
+
+/// Hardware-fitted model recommendation entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelRecommendationDto {
+    /// Catalog model ID.
+    pub id: String,
+    /// Hugging Face repository.
+    pub repo: String,
+    /// Filename inside the repo.
+    pub file: String,
+    /// Intended role.
+    pub role: String,
+    /// Quantization tag.
+    pub quant: String,
+    /// Quality tier.
+    pub quality_tier: u8,
+    /// Fit verdict (`"comfortable"`, `"tight"`, `"does_not_fit"`).
+    pub verdict: String,
+    /// Total estimated memory required in bytes.
+    pub total_required_bytes: u64,
+    /// Available accelerator/system memory budget in bytes.
+    pub budget_bytes: u64,
+    /// Remaining headroom in bytes (negative if over budget).
+    pub headroom_bytes: i64,
+    /// Fraction of budget consumed.
+    pub utilization: f32,
+}
+
+/// Result of `model.recommend`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelRecommendResult {
+    /// Ranked model candidates.
+    pub recommendations: Vec<ModelRecommendationDto>,
+}
+
+impl RpcMethod for ModelRecommend {
+    const METHOD: &'static str = "model.recommend";
+    type Params = ModelRecommendParams;
+    type Result = ModelRecommendResult;
+}
+
+/// Installed local model record returned by `model.list_installed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InstalledModelDto {
+    /// Installed model identifier.
+    pub id: ModelId,
+    /// Source repository.
+    pub repo: String,
+    /// Model filename.
+    pub file: String,
+    /// Local path on disk.
+    pub path: PathBuf,
+    /// Verified SHA-256 digest.
+    pub sha256: String,
+    /// File size in bytes.
+    pub bytes: u64,
+    /// Format (`"gguf"`, `"openvino"`).
+    pub format: String,
+    /// Optional quantization tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quant: Option<String>,
+}
+
+/// `model.list_installed` RPC method.
+pub struct ModelListInstalled;
+
+/// Result of `model.list_installed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelListInstalledResult {
+    /// Installed models persisted in SQLite.
+    pub models: Vec<InstalledModelDto>,
+}
+
+impl RpcMethod for ModelListInstalled {
+    const METHOD: &'static str = "model.list_installed";
+    type Params = EmptyParams;
+    type Result = ModelListInstalledResult;
+}
+
+// ---------------------------------------------------------------------------
+// provider.*
+// ---------------------------------------------------------------------------
+
+/// Registered inference provider summary returned by `provider.list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderEndpointDto {
+    /// Endpoint identifier.
+    pub id: String,
+    /// Protocol kind (`"open_ai_compat"`, `"anthropic"`, `"gemini"`, `"mock"`).
+    pub kind: String,
+    /// Base URL if remote/local HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Whether this endpoint runs locally.
+    pub is_local: bool,
+    /// Default model name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Advertised models.
+    pub models: Vec<String>,
+    /// Health status.
+    pub healthy: bool,
+    /// Recorded EWMA latency in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ewma_latency_ms: Option<f64>,
+}
+
+/// `provider.list` RPC method.
+pub struct ProviderList;
+
+/// Result of `provider.list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderListResult {
+    /// Registered inference endpoints.
+    pub providers: Vec<ProviderEndpointDto>,
+}
+
+impl RpcMethod for ProviderList {
+    const METHOD: &'static str = "provider.list";
+    type Params = EmptyParams;
+    type Result = ProviderListResult;
+}
+
+/// `provider.set_routing` RPC method.
+pub struct ProviderSetRouting;
+
+/// Parameters for `provider.set_routing`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderSetRoutingParams {
+    /// Serialized `RoutingPolicy` value.
+    pub policy: Value,
+}
+
+impl RpcMethod for ProviderSetRouting {
+    const METHOD: &'static str = "provider.set_routing";
+    type Params = ProviderSetRoutingParams;
+    type Result = AckResult;
+}
+
+// ---------------------------------------------------------------------------
+// skills.* & mcp.*
+// ---------------------------------------------------------------------------
+
+/// Progressive skill pointer returned by `skills.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillPointerDto {
+    /// Skill name.
+    pub name: String,
+    /// Trigger condition / 1-line summary.
+    pub trigger: String,
+    /// Source `SKILL.md` path.
+    pub source_path: PathBuf,
+}
+
+/// `skills.list` RPC method.
+pub struct SkillsList;
+
+/// Result of `skills.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillsListResult {
+    /// Discovered skills.
+    pub skills: Vec<SkillPointerDto>,
+}
+
+impl RpcMethod for SkillsList {
+    const METHOD: &'static str = "skills.list";
+    type Params = EmptyParams;
+    type Result = SkillsListResult;
+}
+
+/// `skills.reload` RPC method.
+pub struct SkillsReload;
+
+/// Result of `skills.reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillsReloadResult {
+    /// Newly added skill names.
+    pub added: Vec<String>,
+    /// Updated skill names.
+    pub updated: Vec<String>,
+    /// Removed skill names.
+    pub removed: Vec<String>,
+}
+
+impl RpcMethod for SkillsReload {
+    const METHOD: &'static str = "skills.reload";
+    type Params = EmptyParams;
+    type Result = SkillsReloadResult;
+}
+
+/// MCP server status entry returned by `mcp.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct McpServerDto {
+    /// Server name.
+    pub name: String,
+    /// Transport kind (`"stdio"` or `"http"`).
+    pub transport_kind: String,
+    /// Whether the server is currently connected/initialized.
+    pub connected: bool,
+    /// Current schema cache version.
+    pub schema_version: u64,
+    /// Cached tool count.
+    pub tool_count: usize,
+    /// Last error, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// `mcp.list` RPC method.
+pub struct McpList;
+
+/// Result of `mcp.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct McpListResult {
+    /// Configured MCP servers.
+    pub servers: Vec<McpServerDto>,
+}
+
+impl RpcMethod for McpList {
+    const METHOD: &'static str = "mcp.list";
+    type Params = EmptyParams;
+    type Result = McpListResult;
+}
+
+/// `mcp.restart` RPC method.
+pub struct McpRestart;
+
+/// Parameters for `mcp.restart`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct McpRestartParams {
+    /// Name of the MCP server to restart.
+    pub server: String,
+}
+
+impl RpcMethod for McpRestart {
+    const METHOD: &'static str = "mcp.restart";
+    type Params = McpRestartParams;
+    type Result = AckResult;
 }
 
 #[cfg(test)]

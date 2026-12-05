@@ -17,8 +17,8 @@ pub use anthropic::AnthropicProvider;
 pub use error::ProviderError;
 pub use gemini::GeminiProvider;
 pub use mock::{MockProvider, ScriptedResponse};
-pub use openai::OpenAiCompatProvider;
-pub use router::{EndpointConfig, EndpointKind, ProviderRouter, RoutingPolicy};
+pub use openai::{OpenAiCompatConfig, OpenAiCompatProvider};
+pub use router::{EndpointConfig, EndpointKind, EndpointStatus, ProviderRouter, RoutingPolicy};
 pub use secrets::{KeyringSecretStore, MemorySecretStore, SecretStore};
 pub use types::{
     CacheBreakpoint, ChatEvent, ChatRequest, ChatStream, Constraint, Message, MessagePart,

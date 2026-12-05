@@ -1,0 +1,15 @@
+# Starter supervised runtime catalog for local inference sidecars.
+
+[[runtimes]]
+id = "llama-server"
+kind = "llama_server"
+binary_name = "llama-server"
+description = "llama.cpp OpenAI-compatible HTTP server with unified KV slots and grammar support"
+supported_backends = ["cuda", "vulkan", "sycl", "metal", "rocm", "cpu"]
+
+[[runtimes]]
+id = "ovms"
+kind = "ovms"
+binary_name = "ovms"
+description = "OpenVINO Model Server optimized for Intel Arc GPUs and NPUs"
+supported_backends = ["ovms", "cpu"]

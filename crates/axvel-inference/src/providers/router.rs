@@ -43,6 +43,27 @@ pub struct EndpointConfig {
     pub models: Vec<String>,
 }
 
+/// Snapshot of a registered endpoint's configuration and live health/latency state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EndpointStatus {
+    /// Stable provider ID.
+    pub id: String,
+    /// Wire protocol kind.
+    pub kind: EndpointKind,
+    /// Base URL (`None` for mock providers).
+    pub base_url: Option<String>,
+    /// Whether this endpoint runs locally on the user's machine.
+    pub is_local: bool,
+    /// Default model name advertised by this endpoint.
+    pub default_model: Option<String>,
+    /// Advertised model list.
+    pub models: Vec<String>,
+    /// Whether the endpoint is currently considered healthy.
+    pub healthy: bool,
+    /// Observed EWMA latency in milliseconds, if any.
+    pub ewma_latency_ms: Option<f64>,
+}
+
 /// Strategy used by [`ProviderRouter::select`] to pick an active provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +187,44 @@ impl ProviderRouter {
             .and_then(|m| m.get(id).and_then(|ep| ep.ewma_latency_ms))
     }
 
+    /// Return the configured default model (or first advertised model) for endpoint `id`.
+    #[must_use]
+    pub fn default_model(&self, id: &str) -> Option<String> {
+        self.endpoints.read().ok().and_then(|m| {
+            m.get(id).and_then(|ep| {
+                ep.config
+                    .default_model
+                    .clone()
+                    .or_else(|| ep.config.models.first().cloned())
+            })
+        })
+    }
+
+    /// Snapshot all registered endpoints in insertion order with health & latency status.
+    #[must_use]
+    pub fn list_endpoints(&self) -> Vec<EndpointStatus> {
+        let Ok(map) = self.endpoints.read() else {
+            return Vec::new();
+        };
+        let Ok(order) = self.order.read() else {
+            return Vec::new();
+        };
+        order
+            .iter()
+            .filter_map(|id| map.get(id))
+            .map(|ep| EndpointStatus {
+                id: ep.config.id.clone(),
+                kind: ep.config.kind,
+                base_url: ep.config.base_url.clone(),
+                is_local: ep.config.is_local,
+                default_model: ep.config.default_model.clone(),
+                models: ep.config.models.clone(),
+                healthy: ep.healthy,
+                ewma_latency_ms: ep.ewma_latency_ms,
+            })
+            .collect()
+    }
+
     /// Probe an OpenAI-compatible endpoint's `/v1/models` route, updating its advertised
     /// models and EWMA latency.
     pub async fn probe_models(
@@ -238,6 +297,14 @@ impl ProviderRouter {
 
     /// Select a healthy [`Provider`] according to the active [`RoutingPolicy`] and optional `role`.
     pub fn select(&self, role: Option<&str>) -> Result<Arc<dyn Provider>, ProviderError> {
+        self.select_with_model(role).map(|(provider, _)| provider)
+    }
+
+    /// Select a healthy [`Provider`] and resolve its target model identifier.
+    pub fn select_with_model(
+        &self,
+        role: Option<&str>,
+    ) -> Result<(Arc<dyn Provider>, String), ProviderError> {
         let policy = self
             .policy
             .read()
@@ -259,31 +326,41 @@ impl ProviderRouter {
                 .filter(|ep| ep.healthy)
         };
 
+        let pick = |ep: &RegisteredEndpoint| {
+            let model = ep
+                .config
+                .default_model
+                .clone()
+                .or_else(|| ep.config.models.first().cloned())
+                .unwrap_or_else(|| "default".to_owned());
+            (Arc::clone(&ep.provider), model)
+        };
+
         match policy {
             RoutingPolicy::Explicit(target_id) => map
                 .get(&target_id)
                 .filter(|ep| ep.healthy)
-                .map(|ep| Arc::clone(&ep.provider))
+                .map(pick)
                 .ok_or(ProviderError::NoAvailableProvider),
             RoutingPolicy::RoleMap(role_map) => {
                 if let Some(r) = role
                     && let Some(target_id) = role_map.get(r)
                     && let Some(ep) = map.get(target_id).filter(|ep| ep.healthy)
                 {
-                    return Ok(Arc::clone(&ep.provider));
+                    return Ok(pick(ep));
                 }
                 healthy_in_order()
                     .next()
-                    .map(|ep| Arc::clone(&ep.provider))
+                    .map(pick)
                     .ok_or(ProviderError::NoAvailableProvider)
             }
             RoutingPolicy::PreferLocal => {
                 if let Some(local) = healthy_in_order().find(|ep| ep.config.is_local) {
-                    return Ok(Arc::clone(&local.provider));
+                    return Ok(pick(local));
                 }
                 healthy_in_order()
                     .next()
-                    .map(|ep| Arc::clone(&ep.provider))
+                    .map(pick)
                     .ok_or(ProviderError::NoAvailableProvider)
             }
             RoutingPolicy::LowestLatency => healthy_in_order()
@@ -292,7 +369,7 @@ impl ProviderRouter {
                     let lb = b.ewma_latency_ms.unwrap_or(f64::MAX);
                     la.total_cmp(&lb)
                 })
-                .map(|ep| Arc::clone(&ep.provider))
+                .map(pick)
                 .ok_or(ProviderError::NoAvailableProvider),
         }
     }

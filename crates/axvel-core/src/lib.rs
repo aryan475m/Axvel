@@ -16,4 +16,7 @@ pub use events::{EventBus, EventSubscription};
 pub use logging::{LogGuard, init_logging};
 pub use paths::AxvelPaths;
 pub use rusqlite;
-pub use store::{BlobRecord, Store, WorkspaceRecord};
+pub use store::{
+    ApprovalRecord, BlobRecord, CheckpointRecord, CompactionRecord, InstalledModelRecord,
+    MessageRecord, Store, ToolCallRecord, TurnRecord, WorkspaceRecord,
+};

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::ProtocolError;
-use crate::ids::{ApprovalId, SessionId, ToolCallId};
+use crate::ids::{ApprovalId, CheckpointId, SessionId, ToolCallId, TurnId};
 
 /// All daemon event topics emitted on the lossless event bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -242,4 +242,61 @@ pub struct RuntimeStateData {
     /// Optional detail or exit reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// Payload for `turn.started`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnStartedData {
+    /// Turn identifier.
+    pub turn_id: TurnId,
+    /// 1-based turn index within the session.
+    pub idx: u32,
+}
+
+/// Payload for `turn.completed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnCompletedData {
+    /// Turn identifier.
+    pub turn_id: TurnId,
+    /// Final turn status (`"completed"`).
+    pub status: String,
+    /// Optional serialized token usage summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+}
+
+/// Payload for `turn.failed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnFailedData {
+    /// Turn identifier.
+    pub turn_id: TurnId,
+    /// Error summary.
+    pub error: String,
+    /// Whether the failure resulted from explicit cancellation.
+    pub cancelled: bool,
+}
+
+/// Payload for `compaction.completed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CompactionCompletedData {
+    /// Highest message sequence number included in the compaction checkpoint.
+    pub upto_seq: u64,
+    /// Estimated prompt tokens before compaction.
+    pub tokens_before: u32,
+    /// Estimated prompt tokens after compaction.
+    pub tokens_after: u32,
+}
+
+/// Payload for `checkpoint.created`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointCreatedData {
+    /// Checkpoint identifier.
+    pub checkpoint_id: CheckpointId,
+    /// Associated turn identifier, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+    /// Message sequence number captured by this checkpoint.
+    pub msg_seq: u64,
+    /// Checkpoint kind (`"turn"`, `"pre_rewind"`, `"manual"`).
+    pub kind: String,
 }

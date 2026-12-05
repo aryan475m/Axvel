@@ -1,0 +1,61 @@
+# Starter GGUF model catalog for hardware fit scoring and recommendations.
+
+[[models]]
+id = "qwen2.5-coder-7b-q4_k_m"
+repo = "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF"
+file = "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
+role = "coder"
+quant = "Q4_K_M"
+quality_tier = 3
+weights_bytes = 4683073920
+n_layers = 28
+n_kv_heads = 4
+head_dim = 128
+
+[[models]]
+id = "qwen2.5-coder-14b-q4_k_m"
+repo = "Qwen/Qwen2.5-Coder-14B-Instruct-GGUF"
+file = "qwen2.5-coder-14b-instruct-q4_k_m.gguf"
+role = "coder"
+quant = "Q4_K_M"
+quality_tier = 4
+weights_bytes = 8988111360
+n_layers = 48
+n_kv_heads = 8
+head_dim = 128
+
+[[models]]
+id = "qwen2.5-coder-32b-q4_k_m"
+repo = "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF"
+file = "qwen2.5-coder-32b-instruct-q4_k_m.gguf"
+role = "coder"
+quant = "Q4_K_M"
+quality_tier = 5
+weights_bytes = 19851349760
+n_layers = 64
+n_kv_heads = 8
+head_dim = 128
+
+[[models]]
+id = "qwen2.5-3b-instruct-q4_k_m"
+repo = "Qwen/Qwen2.5-3B-Instruct-GGUF"
+file = "qwen2.5-3b-instruct-q4_k_m.gguf"
+role = "router"
+quant = "Q4_K_M"
+quality_tier = 2
+weights_bytes = 2104930304
+n_layers = 36
+n_kv_heads = 2
+head_dim = 128
+
+[[models]]
+id = "llama-3.1-8b-instruct-q4_k_m"
+repo = "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF"
+file = "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf"
+role = "general"
+quant = "Q4_K_M"
+quality_tier = 3
+weights_bytes = 4920733696
+n_layers = 32
+n_kv_heads = 8
+head_dim = 128

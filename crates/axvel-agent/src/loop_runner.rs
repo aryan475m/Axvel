@@ -1,0 +1,1192 @@
+//! Multi-turn agent execution loop, SQLite persistence, policy/approval gating,
+//! tool-call fallback repair, and chat/checkpoint rewind.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::time::Instant;
+
+use axvel_core::config::ContextConfig;
+use axvel_core::{
+    ApprovalRecord, BlobStore, CheckpointRecord, EventBus, Store, ToolCallRecord, TurnRecord,
+};
+use axvel_inference::providers::{
+    ChatEvent, Message, MessagePart, Provider, ProviderRouter, Role, TokenUsage,
+};
+use axvel_protocol::events::{
+    CheckpointCreatedData, CompactionCompletedData, ContextUsageData, EventTopic, MessageDeltaData,
+    ToolFinishedData, ToolStartedData, TurnCompletedData, TurnFailedData, TurnStartedData,
+};
+use axvel_protocol::ids::{CheckpointId, SessionId, ToolCallId};
+use axvel_protocol::methods::{
+    ApprovalDecision, ApprovalRespondParams, ApprovalScope, ContentPart, SessionMode,
+    SessionSummary,
+};
+use chrono::Utc;
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
+
+use crate::context::{ContextEngine, MessageRecordLite, parse_and_validate_compaction};
+use crate::error::AgentError;
+use crate::mcp::McpHost;
+use crate::policy::{ApprovalBroker, Effects, PolicyDecision, PolicyEngine};
+use crate::skills::SkillRegistry;
+use crate::tools::{ReadTracker, ToolCtx, ToolRegistry, discover_nested_agents_md};
+
+const MAX_TOOL_REPAIR_RETRIES: usize = 2;
+
+struct SessionRuntime {
+    summary: SessionSummary,
+    context: ContextEngine,
+    read_tracker: StdMutex<ReadTracker>,
+    disclosed_agents: HashSet<PathBuf>,
+}
+
+/// Prepared turn handle returned by [`AgentRunner::prepare_turn`].
+pub struct PreparedTurn {
+    /// Persisted turn row.
+    pub turn: TurnRecord,
+    /// Pre-turn checkpoint row.
+    pub checkpoint: CheckpointRecord,
+    /// Cancellation token bound to this turn.
+    pub cancel: CancellationToken,
+}
+
+/// Multi-turn agent runtime coordinating context, provider streaming, tools, policy,
+/// approvals, SQLite persistence, and event emission.
+#[derive(Clone)]
+pub struct AgentRunner {
+    store: Store,
+    blobs: BlobStore,
+    event_bus: EventBus,
+    router: Arc<ProviderRouter>,
+    policy: Arc<RwLock<PolicyEngine>>,
+    approvals: Arc<ApprovalBroker>,
+    skills: Arc<RwLock<SkillRegistry>>,
+    mcp: Arc<McpHost>,
+    tools: Arc<ToolRegistry>,
+    context_cfg: ContextConfig,
+    sessions: Arc<AsyncMutex<HashMap<SessionId, Arc<AsyncMutex<SessionRuntime>>>>>,
+    active_cancels: Arc<StdMutex<HashMap<SessionId, CancellationToken>>>,
+}
+
+impl AgentRunner {
+    /// Construct a new [`AgentRunner`].
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        store: Store,
+        blobs: BlobStore,
+        event_bus: EventBus,
+        router: Arc<ProviderRouter>,
+        policy: Arc<RwLock<PolicyEngine>>,
+        approvals: Arc<ApprovalBroker>,
+        skills: Arc<RwLock<SkillRegistry>>,
+        mcp: Arc<McpHost>,
+        tools: Arc<ToolRegistry>,
+        context_cfg: ContextConfig,
+    ) -> Self {
+        Self {
+            store,
+            blobs,
+            event_bus,
+            router,
+            policy,
+            approvals,
+            skills,
+            mcp,
+            tools,
+            context_cfg,
+            sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            active_cancels: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    /// Borrow the shared policy engine.
+    #[must_use]
+    pub fn policy(&self) -> &Arc<RwLock<PolicyEngine>> {
+        &self.policy
+    }
+
+    /// Borrow the shared approval broker.
+    #[must_use]
+    pub fn approvals(&self) -> &Arc<ApprovalBroker> {
+        &self.approvals
+    }
+
+    /// Borrow the shared skill registry.
+    #[must_use]
+    pub fn skills(&self) -> &Arc<RwLock<SkillRegistry>> {
+        &self.skills
+    }
+
+    /// Borrow the shared MCP host.
+    #[must_use]
+    pub fn mcp(&self) -> &Arc<McpHost> {
+        &self.mcp
+    }
+
+    /// Borrow the fixed tool registry.
+    #[must_use]
+    pub fn tools(&self) -> &Arc<ToolRegistry> {
+        &self.tools
+    }
+
+    /// Prepare a new turn on `session_id`: validates no turn is already running, takes a
+    /// pre-turn checkpoint, creates the SQLite `turns` row, and emits `checkpoint.created` + `turn.started`.
+    pub async fn prepare_turn(&self, session_id: &SessionId) -> Result<PreparedTurn, AgentError> {
+        let session = self.store.get_session(session_id).await?;
+        let cancel = CancellationToken::new();
+
+        {
+            let mut active = self
+                .active_cancels
+                .lock()
+                .map_err(|_| AgentError::Cancelled)?;
+            if active.contains_key(session_id) {
+                return Err(AgentError::SessionBusy(session_id.clone()));
+            }
+            active.insert(session_id.clone(), cancel.clone());
+        }
+
+        let res = self.prepare_turn_inner(&session, cancel.clone()).await;
+        if res.is_err()
+            && let Ok(mut active) = self.active_cancels.lock()
+        {
+            active.remove(session_id);
+        }
+        res
+    }
+
+    async fn prepare_turn_inner(
+        &self,
+        session: &SessionSummary,
+        cancel: CancellationToken,
+    ) -> Result<PreparedTurn, AgentError> {
+        let msg_seq = self.store.latest_message_seq(&session.id).await?;
+        let checkpoint = self
+            .store
+            .create_checkpoint(&session.id, None, None, msg_seq, "turn")
+            .await?;
+
+        let cp_event = serde_json::to_value(CheckpointCreatedData {
+            checkpoint_id: checkpoint.id.clone(),
+            turn_id: None,
+            msg_seq: checkpoint.msg_seq,
+            kind: checkpoint.kind.clone(),
+        })?;
+        self.event_bus
+            .publish(
+                Some(session.id.clone()),
+                EventTopic::CheckpointCreated,
+                cp_event,
+            )
+            .await?;
+
+        let turn = self
+            .store
+            .create_turn(&session.id, Some(&checkpoint.id))
+            .await?;
+
+        let started_event = serde_json::to_value(TurnStartedData {
+            turn_id: turn.id.clone(),
+            idx: turn.idx,
+        })?;
+        self.event_bus
+            .publish(
+                Some(session.id.clone()),
+                EventTopic::TurnStarted,
+                started_event,
+            )
+            .await?;
+
+        Ok(PreparedTurn {
+            turn,
+            checkpoint,
+            cancel,
+        })
+    }
+
+    /// Execute a prepared turn to completion (or failure/cancellation) and release the session turn slot.
+    pub async fn execute_prepared_turn(
+        &self,
+        prepared: PreparedTurn,
+        input: Vec<ContentPart>,
+    ) -> Result<TurnRecord, AgentError> {
+        let session_id = prepared.turn.session_id.clone();
+        let outcome = self.execute_turn_inner(&prepared, input).await;
+
+        if let Ok(mut active) = self.active_cancels.lock() {
+            active.remove(&session_id);
+        }
+
+        match outcome {
+            Ok(turn) => Ok(turn),
+            Err(err) => {
+                let cancelled =
+                    matches!(err, AgentError::Cancelled | AgentError::ApprovalCancelled);
+                let status = if cancelled { "cancelled" } else { "failed" };
+                let _ = self
+                    .store
+                    .complete_turn(&prepared.turn.id, status, None)
+                    .await;
+                if let Ok(payload) = serde_json::to_value(TurnFailedData {
+                    turn_id: prepared.turn.id.clone(),
+                    error: err.to_string(),
+                    cancelled,
+                }) {
+                    let _ = self
+                        .event_bus
+                        .publish(Some(session_id), EventTopic::TurnFailed, payload)
+                        .await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Convenience helper for callers/tests: prepares and runs a turn sequentially.
+    pub async fn run_turn(
+        &self,
+        session_id: &SessionId,
+        input: Vec<ContentPart>,
+    ) -> Result<TurnRecord, AgentError> {
+        let prepared = self.prepare_turn(session_id).await?;
+        self.execute_prepared_turn(prepared, input).await
+    }
+
+    /// Cancel an active turn on `session_id` if running.
+    #[must_use]
+    pub fn cancel_turn(&self, session_id: &SessionId) -> bool {
+        if let Ok(active) = self.active_cancels.lock()
+            && let Some(token) = active.get(session_id)
+        {
+            token.cancel();
+            return true;
+        }
+        false
+    }
+
+    /// Rewind chat history to `checkpoint_id`, taking a `pre_rewind` safety checkpoint first.
+    pub async fn rewind_chat(
+        &self,
+        session_id: &SessionId,
+        checkpoint_id: &CheckpointId,
+    ) -> Result<(), AgentError> {
+        let session = self.store.get_session(session_id).await?;
+        let target_cp = self.store.get_checkpoint(checkpoint_id).await?;
+        if target_cp.session_id != *session_id {
+            return Err(AgentError::Context(format!(
+                "checkpoint {} does not belong to session {}",
+                checkpoint_id, session_id
+            )));
+        }
+
+        let current_seq = self.store.latest_message_seq(session_id).await?;
+        let safety_cp = self
+            .store
+            .create_checkpoint(session_id, None, None, current_seq, "pre_rewind")
+            .await?;
+        let cp_payload = serde_json::to_value(CheckpointCreatedData {
+            checkpoint_id: safety_cp.id,
+            turn_id: None,
+            msg_seq: safety_cp.msg_seq,
+            kind: safety_cp.kind,
+        })?;
+        self.event_bus
+            .publish(
+                Some(session_id.clone()),
+                EventTopic::CheckpointCreated,
+                cp_payload,
+            )
+            .await?;
+
+        self.store
+            .truncate_messages_after(session_id, target_cp.msg_seq)
+            .await?;
+
+        let retained_rows = self.store.list_messages(session_id, 0, 10_000).await?;
+        let retained_lite: Vec<MessageRecordLite> = retained_rows
+            .into_iter()
+            .filter_map(|r| {
+                let msg = serde_json::from_value::<Message>(r.content_json).ok()?;
+                Some(MessageRecordLite {
+                    seq: r.seq,
+                    message: msg,
+                })
+            })
+            .collect();
+
+        let latest_cmp = self
+            .store
+            .latest_compaction(session_id)
+            .await?
+            .filter(|c| c.upto_seq <= target_cp.msg_seq)
+            .and_then(|c| serde_json::from_value(c.summary_json).ok());
+
+        let skills = self.skill_pointers()?;
+        let mcp_ptrs = self.mcp.list_pointers().await;
+        let runtime_arc = self.get_or_init_session(&session).await?;
+        let mut rt = runtime_arc.lock().await;
+        rt.context
+            .restore_after_rewind(retained_lite, latest_cmp, &skills, &mcp_ptrs);
+
+        Ok(())
+    }
+
+    /// Return the current Tier 1+2 stable prefix hash for `session_id` if initialized.
+    pub async fn session_prefix_hash(&self, session_id: &SessionId) -> Option<[u8; 32]> {
+        let guard = self.sessions.lock().await;
+        let rt_arc = guard.get(session_id)?.clone();
+        drop(guard);
+        let rt = rt_arc.lock().await;
+        Some(rt.context.stable_prefix_hash())
+    }
+
+    async fn execute_turn_inner(
+        &self,
+        prepared: &PreparedTurn,
+        input: Vec<ContentPart>,
+    ) -> Result<TurnRecord, AgentError> {
+        let session = self.store.get_session(&prepared.turn.session_id).await?;
+        if let Ok(mut policy) = self.policy.write() {
+            let _ = policy.load_project_rules(&session.workspace_root);
+        }
+
+        let runtime_arc = self.get_or_init_session(&session).await?;
+        let mut rt = runtime_arc.lock().await;
+        rt.summary = session.clone();
+
+        let user_msg = content_parts_to_message(&input);
+        let user_json = serde_json::to_value(&user_msg)?;
+        let user_rec = self
+            .store
+            .append_message(
+                &session.id,
+                Some(&prepared.turn.id),
+                "user",
+                user_json,
+                0,
+                "tail",
+            )
+            .await?;
+
+        rt.context.begin_turn(prepared.turn.idx);
+        rt.context.push_turn_message(user_rec.seq, user_msg);
+
+        // Enforce tail file-slice budget and compact if usage crosses `compact_at_pct`.
+        let _ = rt.context.enforce_tail_budget();
+        if rt.context.usage().needs_compaction && rt.context.tail_turn_count() > 1 {
+            let (cmp_provider, cmp_model) = self
+                .router
+                .select_with_model(Some("router"))
+                .or_else(|_| self.router.select_with_model(None))?;
+            let skills = self.skill_pointers()?;
+            let mcp_ptrs = self.mcp.list_pointers().await;
+            let cmp_rec = rt
+                .context
+                .compact(
+                    cmp_provider.as_ref(),
+                    &cmp_model,
+                    &self.store,
+                    &session.id,
+                    &skills,
+                    &mcp_ptrs,
+                    &prepared.cancel,
+                )
+                .await?;
+            let cmp_payload = serde_json::to_value(CompactionCompletedData {
+                upto_seq: cmp_rec.upto_seq,
+                tokens_before: cmp_rec.tokens_before,
+                tokens_after: cmp_rec.tokens_after,
+            })?;
+            self.event_bus
+                .publish(
+                    Some(session.id.clone()),
+                    EventTopic::CompactionCompleted,
+                    cmp_payload,
+                )
+                .await?;
+        }
+
+        let role_hint = match session.mode {
+            SessionMode::Plan => Some("planner"),
+            SessionMode::Direct => Some("coder"),
+            SessionMode::Orchestrate => Some("orchestrator"),
+        };
+        let (provider, default_model) = self
+            .router
+            .select_with_model(role_hint)
+            .or_else(|_| self.router.select_with_model(None))?;
+        let model = session
+            .profile
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_model);
+
+        let max_steps = self.context_cfg.max_steps_per_turn.max(1);
+        let mut last_usage: Option<TokenUsage> = None;
+        let mut repair_attempts = 0_usize;
+
+        for _step in 0..max_steps {
+            if prepared.cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            let req = rt.context.build_request(&model, None, 4096, 0.2);
+            let stream_out = self
+                .stream_model_step(provider.as_ref(), &req, &session.id, &prepared.cancel)
+                .await?;
+
+            if let Some(ref usage) = stream_out.usage {
+                rt.context.observe_prompt_usage(&req, usage.prompt_tokens);
+                last_usage = Some(usage.clone());
+            }
+
+            let budget = rt.context.usage();
+            let cache_hit_ratio = stream_out
+                .usage
+                .as_ref()
+                .map(|u| {
+                    if u.prompt_tokens == 0 {
+                        0.0
+                    } else {
+                        (u.cached_prompt_tokens as f32 / u.prompt_tokens as f32).clamp(0.0, 1.0)
+                    }
+                })
+                .unwrap_or(0.0);
+
+            let ctx_payload = serde_json::to_value(ContextUsageData {
+                prefix: budget.prefix_tokens,
+                compaction: budget.compaction_tokens,
+                tail: budget.tail_tokens,
+                limit: budget.limit,
+                cache_hit_ratio,
+            })?;
+            self.event_bus
+                .publish(
+                    Some(session.id.clone()),
+                    EventTopic::ContextUsage,
+                    ctx_payload,
+                )
+                .await?;
+
+            let mut tool_calls = stream_out.tool_calls;
+            if tool_calls.is_empty() && !provider.caps().tools {
+                match parse_fallback_tool_calls(&stream_out.text) {
+                    Ok(parsed_calls) if !parsed_calls.is_empty() => {
+                        tool_calls = parsed_calls;
+                    }
+                    Err(parse_err) if repair_attempts < MAX_TOOL_REPAIR_RETRIES => {
+                        repair_attempts += 1;
+                        let assistant_msg = Message::text(Role::Assistant, &stream_out.text);
+                        let a_rec = self
+                            .store
+                            .append_message(
+                                &session.id,
+                                Some(&prepared.turn.id),
+                                "assistant",
+                                serde_json::to_value(&assistant_msg)?,
+                                stream_out
+                                    .usage
+                                    .as_ref()
+                                    .map(|u| u.completion_tokens)
+                                    .unwrap_or(0),
+                                "tail",
+                            )
+                            .await?;
+                        rt.context.push_turn_message(a_rec.seq, assistant_msg);
+
+                        let repair_msg = Message::text(
+                            Role::User,
+                            format!(
+                                "Tool call syntax error: {parse_err}. Emit valid JSON inside <tool_call>{{...}}</tool_call>."
+                            ),
+                        );
+                        let r_rec = self
+                            .store
+                            .append_message(
+                                &session.id,
+                                Some(&prepared.turn.id),
+                                "user",
+                                serde_json::to_value(&repair_msg)?,
+                                0,
+                                "tail",
+                            )
+                            .await?;
+                        rt.context.push_turn_message(r_rec.seq, repair_msg);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut assistant_parts = Vec::new();
+            if !stream_out.text.is_empty() {
+                assistant_parts.push(MessagePart::Text {
+                    text: stream_out.text.clone(),
+                });
+            }
+            for tc in &tool_calls {
+                assistant_parts.push(MessagePart::ToolCall {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments: tc.arguments.clone(),
+                });
+            }
+            if assistant_parts.is_empty() {
+                assistant_parts.push(MessagePart::Text {
+                    text: String::new(),
+                });
+            }
+            let assistant_msg = Message {
+                role: Role::Assistant,
+                parts: assistant_parts,
+            };
+            let assistant_rec = self
+                .store
+                .append_message(
+                    &session.id,
+                    Some(&prepared.turn.id),
+                    "assistant",
+                    serde_json::to_value(&assistant_msg)?,
+                    stream_out
+                        .usage
+                        .as_ref()
+                        .map(|u| u.completion_tokens)
+                        .unwrap_or(0),
+                    "tail",
+                )
+                .await?;
+            rt.context
+                .push_turn_message(assistant_rec.seq, assistant_msg);
+
+            if tool_calls.is_empty() {
+                let usage_val = last_usage.as_ref().map(serde_json::to_value).transpose()?;
+                let completed = self
+                    .store
+                    .complete_turn(&prepared.turn.id, "completed", usage_val.clone())
+                    .await?;
+                let done_payload = serde_json::to_value(TurnCompletedData {
+                    turn_id: completed.id.clone(),
+                    status: completed.status.clone(),
+                    usage: usage_val,
+                })?;
+                self.event_bus
+                    .publish(
+                        Some(session.id.clone()),
+                        EventTopic::TurnCompleted,
+                        done_payload,
+                    )
+                    .await?;
+                return Ok(completed);
+            }
+
+            for call in tool_calls {
+                self.execute_tool_call(&mut rt, prepared, call).await?;
+            }
+        }
+
+        Err(AgentError::StepLimitExceeded(max_steps))
+    }
+
+    async fn execute_tool_call(
+        &self,
+        rt: &mut SessionRuntime,
+        prepared: &PreparedTurn,
+        call: PendingToolCall,
+    ) -> Result<(), AgentError> {
+        let session_id = rt.summary.id.clone();
+        let workspace_root = rt.summary.workspace_root.clone();
+        let tool_call_id = ToolCallId::new();
+        let started = Instant::now();
+
+        let Some(tool) = self.tools.get(&call.name) else {
+            let err_text = format!("unknown tool '{}'", call.name);
+            return self
+                .record_tool_failure(
+                    rt,
+                    prepared,
+                    tool_call_id,
+                    call,
+                    "deny",
+                    err_text,
+                    started.elapsed().as_millis() as u64,
+                )
+                .await;
+        };
+
+        let mut effective_args = call.arguments.clone();
+        let effects = tool.effects(&workspace_root, &effective_args);
+
+        // Plan mode read-only guard: forbid Write / Exec mutations.
+        if rt.summary.mode == SessionMode::Plan && is_mutating_effect(&effects) {
+            let err_text = format!(
+                "plan mode is read-only: tool '{}' with mutating effects cannot execute",
+                call.name
+            );
+            return self
+                .record_tool_failure(
+                    rt,
+                    prepared,
+                    tool_call_id,
+                    call,
+                    "deny",
+                    err_text,
+                    started.elapsed().as_millis() as u64,
+                )
+                .await;
+        }
+
+        let eval = {
+            let policy = self
+                .policy
+                .read()
+                .map_err(|_| AgentError::PolicyDenied("policy lock poisoned".into()))?;
+            policy.evaluate(Some(&session_id), &call.name, &effects)
+        };
+
+        let decision_label = match eval.decision {
+            PolicyDecision::Deny => {
+                let err_text = format!("policy denied '{}': {}", call.name, eval.reason);
+                return self
+                    .record_tool_failure(
+                        rt,
+                        prepared,
+                        tool_call_id,
+                        call,
+                        "deny",
+                        err_text,
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .await;
+            }
+            PolicyDecision::Allow => "allow",
+            PolicyDecision::Ask => {
+                let response = self
+                    .approvals
+                    .request_approval(
+                        &session_id,
+                        &call.name,
+                        &effective_args,
+                        &eval.reason,
+                        eval.risk,
+                        &self.event_bus,
+                        &prepared.cancel,
+                    )
+                    .await?;
+
+                self.persist_approval_decision(
+                    &session_id,
+                    &workspace_root,
+                    &call.name,
+                    &eval.matched_pattern,
+                    &response,
+                )
+                .await?;
+
+                if response.decision == ApprovalDecision::Deny {
+                    let err_text = format!("user denied tool '{}'", call.name);
+                    return self
+                        .record_tool_failure(
+                            rt,
+                            prepared,
+                            tool_call_id,
+                            call,
+                            "ask_deny",
+                            err_text,
+                            started.elapsed().as_millis() as u64,
+                        )
+                        .await;
+                }
+
+                if let Some(edited) = response.edited_args {
+                    effective_args = edited;
+                    let edited_effects = tool.effects(&workspace_root, &effective_args);
+                    let re_eval = {
+                        let policy = self
+                            .policy
+                            .read()
+                            .map_err(|_| AgentError::PolicyDenied("policy lock poisoned".into()))?;
+                        policy.evaluate(Some(&session_id), &call.name, &edited_effects)
+                    };
+                    if re_eval.decision == PolicyDecision::Deny {
+                        let err_text =
+                            format!("edited arguments violate policy: {}", re_eval.reason);
+                        return self
+                            .record_tool_failure(
+                                rt,
+                                prepared,
+                                tool_call_id,
+                                call,
+                                "deny",
+                                err_text,
+                                started.elapsed().as_millis() as u64,
+                            )
+                            .await;
+                    }
+                }
+                "ask_allow"
+            }
+        };
+
+        let start_payload = serde_json::to_value(ToolStartedData {
+            call_id: tool_call_id.clone(),
+            name: call.name.clone(),
+            args: effective_args.clone(),
+        })?;
+        self.event_bus
+            .publish(
+                Some(session_id.clone()),
+                EventTopic::ToolStarted,
+                start_payload,
+            )
+            .await?;
+
+        let ctx = ToolCtx {
+            session_id: &session_id,
+            turn_idx: prepared.turn.idx,
+            workspace_root: &workspace_root,
+            store: &self.store,
+            blobs: &self.blobs,
+            spill_threshold_bytes: self.context_cfg.spill_threshold_bytes,
+            read_tracker: &rt.read_tracker,
+            skills: &self.skills,
+            mcp: &self.mcp,
+            cancel: &prepared.cancel,
+        };
+
+        let exec_res = tool.call(&ctx, effective_args.clone()).await;
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        match exec_res {
+            Ok(out) => {
+                for p in &out.mutated_paths {
+                    rt.context.record_repo_delta(p);
+                }
+                for p in out.accessed_paths.iter().chain(out.mutated_paths.iter()) {
+                    let nested =
+                        discover_nested_agents_md(&workspace_root, p, &mut rt.disclosed_agents);
+                    for (rel, body) in nested {
+                        rt.context.push_tail_disclosure(format!(
+                            "[Nested {}]\n{}",
+                            rel.display(),
+                            body.trim()
+                        ));
+                    }
+                }
+                for (skill_name, body) in &out.disclosed_skills {
+                    rt.context
+                        .push_tail_disclosure(format!("[Disclosed skill `{skill_name}`]\n{body}"));
+                }
+                for (tool_name, schema) in &out.described_tools {
+                    rt.context.push_tail_disclosure(format!(
+                        "[Described MCP tool `{tool_name}`]\n{schema}"
+                    ));
+                }
+                if call.name == "read_file"
+                    && out.ok
+                    && let Some(p) = out.accessed_paths.first()
+                {
+                    let rel = p.strip_prefix(&workspace_root).unwrap_or(p).to_path_buf();
+                    rt.context
+                        .upsert_file_slice(rel, out.content.clone(), prepared.turn.idx);
+                }
+
+                self.store
+                    .record_tool_call(ToolCallRecord {
+                        id: tool_call_id.clone(),
+                        turn_id: prepared.turn.id.clone(),
+                        name: call.name.clone(),
+                        args_json: effective_args,
+                        decision: decision_label.to_owned(),
+                        ok: out.ok,
+                        output_blob: out.output_blob.clone(),
+                        duration_ms,
+                    })
+                    .await?;
+
+                let finish_payload = serde_json::to_value(ToolFinishedData {
+                    call_id: tool_call_id,
+                    ok: out.ok,
+                    summary: out.summary.clone(),
+                    blob: out.output_blob,
+                })?;
+                self.event_bus
+                    .publish(
+                        Some(session_id.clone()),
+                        EventTopic::ToolFinished,
+                        finish_payload,
+                    )
+                    .await?;
+
+                let tool_msg = Message {
+                    role: Role::Tool,
+                    parts: vec![MessagePart::ToolResult {
+                        tool_call_id: call.id,
+                        name: Some(call.name),
+                        content: out.content,
+                        is_error: !out.ok,
+                    }],
+                };
+                let msg_rec = self
+                    .store
+                    .append_message(
+                        &session_id,
+                        Some(&prepared.turn.id),
+                        "tool",
+                        serde_json::to_value(&tool_msg)?,
+                        0,
+                        "tail",
+                    )
+                    .await?;
+                rt.context.push_turn_message(msg_rec.seq, tool_msg);
+                Ok(())
+            }
+            Err(err) => {
+                self.record_tool_failure(
+                    rt,
+                    prepared,
+                    tool_call_id,
+                    call,
+                    decision_label,
+                    err.to_string(),
+                    duration_ms,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_tool_failure(
+        &self,
+        rt: &mut SessionRuntime,
+        prepared: &PreparedTurn,
+        tool_call_id: ToolCallId,
+        call: PendingToolCall,
+        decision: &str,
+        err_text: String,
+        duration_ms: u64,
+    ) -> Result<(), AgentError> {
+        let session_id = rt.summary.id.clone();
+        self.store
+            .record_tool_call(ToolCallRecord {
+                id: tool_call_id.clone(),
+                turn_id: prepared.turn.id.clone(),
+                name: call.name.clone(),
+                args_json: call.arguments,
+                decision: decision.to_owned(),
+                ok: false,
+                output_blob: None,
+                duration_ms,
+            })
+            .await?;
+
+        let finish_payload = serde_json::to_value(ToolFinishedData {
+            call_id: tool_call_id,
+            ok: false,
+            summary: err_text.clone(),
+            blob: None,
+        })?;
+        self.event_bus
+            .publish(
+                Some(session_id.clone()),
+                EventTopic::ToolFinished,
+                finish_payload,
+            )
+            .await?;
+
+        let tool_msg = Message {
+            role: Role::Tool,
+            parts: vec![MessagePart::ToolResult {
+                tool_call_id: call.id,
+                name: Some(call.name),
+                content: err_text,
+                is_error: true,
+            }],
+        };
+        let msg_rec = self
+            .store
+            .append_message(
+                &session_id,
+                Some(&prepared.turn.id),
+                "tool",
+                serde_json::to_value(&tool_msg)?,
+                0,
+                "tail",
+            )
+            .await?;
+        rt.context.push_turn_message(msg_rec.seq, tool_msg);
+        Ok(())
+    }
+
+    async fn persist_approval_decision(
+        &self,
+        session_id: &SessionId,
+        workspace_root: &std::path::Path,
+        tool: &str,
+        pattern: &str,
+        resp: &ApprovalRespondParams,
+    ) -> Result<(), AgentError> {
+        let decision_str = match resp.decision {
+            ApprovalDecision::Allow => "allow",
+            ApprovalDecision::Deny => "deny",
+        };
+        let scope_str = match resp.scope {
+            ApprovalScope::Once => "once",
+            ApprovalScope::Session => "session",
+            ApprovalScope::Project => "project",
+        };
+
+        self.store
+            .record_approval(ApprovalRecord {
+                id: resp.request_id.clone(),
+                session_id: Some(session_id.clone()),
+                tool: tool.to_owned(),
+                pattern: pattern.to_owned(),
+                decision: decision_str.to_owned(),
+                scope: scope_str.to_owned(),
+                created_at: Utc::now(),
+            })
+            .await?;
+
+        let policy_decision = match resp.decision {
+            ApprovalDecision::Allow => PolicyDecision::Allow,
+            ApprovalDecision::Deny => PolicyDecision::Deny,
+        };
+
+        match resp.scope {
+            ApprovalScope::Once => {}
+            ApprovalScope::Session => {
+                if let Ok(mut policy) = self.policy.write() {
+                    policy.record_session_approval(session_id, tool, pattern, policy_decision);
+                }
+            }
+            ApprovalScope::Project => {
+                if let Ok(mut policy) = self.policy.write() {
+                    policy.record_project_approval(
+                        workspace_root,
+                        tool,
+                        pattern,
+                        policy_decision,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_or_init_session(
+        &self,
+        session: &SessionSummary,
+    ) -> Result<Arc<AsyncMutex<SessionRuntime>>, AgentError> {
+        let mut guard = self.sessions.lock().await;
+        if let Some(existing) = guard.get(&session.id) {
+            return Ok(Arc::clone(existing));
+        }
+
+        let skills = self.skill_pointers()?;
+        let mcp_ptrs = self.mcp.list_pointers().await;
+        let mut context = ContextEngine::initialize(
+            &session.workspace_root,
+            session.mode,
+            self.context_cfg.clone(),
+            self.tools.specs(),
+            &skills,
+            &mcp_ptrs,
+        );
+
+        let existing_msgs = self.store.list_messages(&session.id, 0, 10_000).await?;
+        let existing_cmp = self
+            .store
+            .latest_compaction(&session.id)
+            .await?
+            .and_then(|c| serde_json::from_value(c.summary_json).ok());
+        if !existing_msgs.is_empty() || existing_cmp.is_some() {
+            let lite = existing_msgs
+                .into_iter()
+                .filter_map(|m| {
+                    let msg = serde_json::from_value::<Message>(m.content_json).ok()?;
+                    Some(MessageRecordLite {
+                        seq: m.seq,
+                        message: msg,
+                    })
+                })
+                .collect();
+            context.restore_after_rewind(lite, existing_cmp, &skills, &mcp_ptrs);
+        }
+
+        let rt = Arc::new(AsyncMutex::new(SessionRuntime {
+            summary: session.clone(),
+            context,
+            read_tracker: StdMutex::new(ReadTracker::new()),
+            disclosed_agents: HashSet::new(),
+        }));
+        guard.insert(session.id.clone(), Arc::clone(&rt));
+        Ok(rt)
+    }
+
+    fn skill_pointers(&self) -> Result<Vec<crate::skills::SkillPointer>, AgentError> {
+        let guard = self
+            .skills
+            .read()
+            .map_err(|_| AgentError::Skill("skill registry lock poisoned".into()))?;
+        Ok(guard.pointers())
+    }
+
+    async fn stream_model_step(
+        &self,
+        provider: &dyn Provider,
+        req: &axvel_inference::providers::ChatRequest,
+        session_id: &SessionId,
+        cancel: &CancellationToken,
+    ) -> Result<StreamStepOutput, AgentError> {
+        let mut stream = provider.stream(req.clone(), cancel.clone()).await?;
+        let mut text = String::new();
+        let mut partials: HashMap<String, (String, String)> = HashMap::new();
+        let mut tool_calls = Vec::new();
+        let mut usage: Option<TokenUsage> = None;
+
+        while let Some(ev_res) = stream.next().await {
+            let ev = ev_res?;
+            match ev {
+                ChatEvent::TextDelta(delta) => {
+                    text.push_str(&delta);
+                    let payload = serde_json::to_value(MessageDeltaData { text: delta })?;
+                    self.event_bus
+                        .publish(Some(session_id.clone()), EventTopic::MessageDelta, payload)
+                        .await?;
+                }
+                ChatEvent::ReasoningDelta(delta) => {
+                    let payload = serde_json::to_value(MessageDeltaData { text: delta })?;
+                    self.event_bus
+                        .publish(
+                            Some(session_id.clone()),
+                            EventTopic::ReasoningDelta,
+                            payload,
+                        )
+                        .await?;
+                }
+                ChatEvent::ToolCallStart { id, name } => {
+                    partials.entry(id).or_insert_with(|| (name, String::new()));
+                }
+                ChatEvent::ToolCallArgsDelta { id, delta } => {
+                    if let Some((_, buf)) = partials.get_mut(&id) {
+                        buf.push_str(&delta);
+                    }
+                }
+                ChatEvent::ToolCallDone {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    partials.remove(&id);
+                    tool_calls.push(PendingToolCall {
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+                ChatEvent::Usage(u) => {
+                    usage = Some(u);
+                }
+                ChatEvent::Done { .. } => break,
+            }
+        }
+
+        // Flush any tool calls streamed via Start+ArgsDelta without an explicit Done event.
+        for (id, (name, raw_args)) in partials {
+            let arguments: Value = serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({}));
+            tool_calls.push(PendingToolCall {
+                id,
+                name,
+                arguments,
+            });
+        }
+
+        Ok(StreamStepOutput {
+            text,
+            tool_calls,
+            usage,
+        })
+    }
+}
+
+struct StreamStepOutput {
+    text: String,
+    tool_calls: Vec<PendingToolCall>,
+    usage: Option<TokenUsage>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    arguments: Value,
+}
+
+fn content_parts_to_message(parts: &[ContentPart]) -> Message {
+    let mut msg_parts = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            ContentPart::Text { text } => msg_parts.push(MessagePart::Text { text: text.clone() }),
+            ContentPart::FileRef { path } => msg_parts.push(MessagePart::Text {
+                text: format!("[Referenced file: {}]", path.display()),
+            }),
+            ContentPart::ImageBlob { blob, mime } => msg_parts.push(MessagePart::Text {
+                text: format!("[Image blob {blob} ({mime})]"),
+            }),
+        }
+    }
+    if msg_parts.is_empty() {
+        msg_parts.push(MessagePart::Text {
+            text: String::new(),
+        });
+    }
+    Message {
+        role: Role::User,
+        parts: msg_parts,
+    }
+}
+
+fn is_mutating_effect(effects: &Effects) -> bool {
+    match effects {
+        Effects::None | Effects::Read(_) => false,
+        Effects::Write(_) | Effects::Exec { .. } | Effects::Net(_) => true,
+        Effects::Composite(items) => items.iter().any(is_mutating_effect),
+    }
+}
+
+/// Tolerant fallback tool-call parser for providers without native tool calling (ADR 010).
+fn parse_fallback_tool_calls(text: &str) -> Result<Vec<PendingToolCall>, String> {
+    let mut calls = Vec::new();
+    let mut search_from = 0;
+
+    while let Some(start) = text[search_from..].find("<tool_call>") {
+        let abs_start = search_from + start + "<tool_call>".len();
+        let Some(end) = text[abs_start..].find("</tool_call>") else {
+            return Err("unclosed <tool_call> tag".to_owned());
+        };
+        let raw_json = text[abs_start..abs_start + end].trim();
+        let val: Value =
+            serde_json::from_str(raw_json).map_err(|e| format!("invalid tool_call JSON: {e}"))?;
+        let name = val
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "tool_call JSON missing 'name'".to_owned())?
+            .to_owned();
+        let arguments = val.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        calls.push(PendingToolCall {
+            id: format!("fallback_{}", calls.len() + 1),
+            name,
+            arguments,
+        });
+        search_from = abs_start + end + "</tool_call>".len();
+    }
+
+    let _ = parse_and_validate_compaction;
+    Ok(calls)
+}

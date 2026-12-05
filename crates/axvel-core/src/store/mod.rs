@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use axvel_protocol::events::{EventEnvelope, EventTopic};
-use axvel_protocol::ids::{SessionId, WorkspaceId};
+use axvel_protocol::ids::{
+    ApprovalId, CheckpointId, MessageId, ModelId, SessionId, ToolCallId, TurnId, WorkspaceId,
+};
 use axvel_protocol::methods::{SessionMode, SessionSummary};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -38,6 +40,149 @@ pub struct BlobRecord {
     pub mime: String,
     /// UTC creation timestamp.
     pub created_at: DateTime<Utc>,
+}
+
+/// Stored agent turn record (`turns` table).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnRecord {
+    /// Turn identifier.
+    pub id: TurnId,
+    /// Owning session identifier.
+    pub session_id: SessionId,
+    /// 1-based monotonic turn index within the session.
+    pub idx: u32,
+    /// Optional pre-turn checkpoint identifier.
+    pub checkpoint_id: Option<CheckpointId>,
+    /// Turn lifecycle status (`"running"`, `"completed"`, `"failed"`, `"cancelled"`).
+    pub status: String,
+    /// Optional token usage JSON summary.
+    pub usage_json: Option<Value>,
+    /// Start timestamp.
+    pub started_at: DateTime<Utc>,
+    /// Completion timestamp.
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// Stored persisted conversation message (`messages` table).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageRecord {
+    /// Message identifier.
+    pub id: MessageId,
+    /// Owning session identifier.
+    pub session_id: SessionId,
+    /// Associated turn identifier, if any.
+    pub turn_id: Option<TurnId>,
+    /// 1-based sequence number within the session.
+    pub seq: u64,
+    /// Role (`"system"`, `"user"`, `"assistant"`, `"tool"`).
+    pub role: String,
+    /// Serialized message content JSON.
+    pub content_json: Value,
+    /// Token count recorded for this message.
+    pub tokens: u32,
+    /// Context tier (`"prefix"`, `"compaction"`, `"tail"`).
+    pub tier: String,
+}
+
+/// Stored tool call execution record (`tool_calls` table).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallRecord {
+    /// Tool call identifier.
+    pub id: ToolCallId,
+    /// Owning turn identifier.
+    pub turn_id: TurnId,
+    /// Tool name.
+    pub name: String,
+    /// Arguments JSON payload.
+    pub args_json: Value,
+    /// Policy decision (`"allow"`, `"deny"`, `"ask_allow"`, `"ask_deny"`).
+    pub decision: String,
+    /// Whether execution succeeded.
+    pub ok: bool,
+    /// Optional BLAKE3 hash of spilled output blob.
+    pub output_blob: Option<String>,
+    /// Execution duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Stored compaction checkpoint (`compactions` table).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactionRecord {
+    /// Compaction row identifier.
+    pub id: String,
+    /// Owning session identifier.
+    pub session_id: SessionId,
+    /// Highest session message `seq` included in this compaction.
+    pub upto_seq: u64,
+    /// Structured JSON compaction summary.
+    pub summary_json: Value,
+    /// Estimated tokens before compaction.
+    pub tokens_before: u32,
+    /// Estimated tokens after compaction.
+    pub tokens_after: u32,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Stored workspace/chat checkpoint (`checkpoints` table).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointRecord {
+    /// Checkpoint identifier.
+    pub id: CheckpointId,
+    /// Owning session identifier.
+    pub session_id: SessionId,
+    /// Associated turn identifier, if any.
+    pub turn_id: Option<TurnId>,
+    /// Optional shadow git OID.
+    pub git_oid: Option<String>,
+    /// Session message sequence watermark.
+    pub msg_seq: u64,
+    /// Kind (`"turn"`, `"pre_rewind"`, `"manual"`).
+    pub kind: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Stored interactive approval decision (`approvals` table).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRecord {
+    /// Approval request identifier.
+    pub id: ApprovalId,
+    /// Optional session identifier.
+    pub session_id: Option<SessionId>,
+    /// Tool name.
+    pub tool: String,
+    /// Matched rule/target pattern.
+    pub pattern: String,
+    /// Decision (`"allow"` or `"deny"`).
+    pub decision: String,
+    /// Scope (`"once"`, `"session"`, `"project"`).
+    pub scope: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Stored installed model entry (`installed_models` table).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstalledModelRecord {
+    /// Model identifier.
+    pub id: ModelId,
+    /// Source repository.
+    pub repo: String,
+    /// Model filename.
+    pub file: String,
+    /// On-disk path.
+    pub path: PathBuf,
+    /// Verified SHA-256 digest.
+    pub sha256: String,
+    /// File size in bytes.
+    pub bytes: u64,
+    /// Format (`"gguf"`, `"openvino"`).
+    pub format: String,
+    /// Quantization tag, if known.
+    pub quant: Option<String>,
+    /// Additional metadata JSON.
+    pub meta_json: Value,
 }
 
 enum DbCmd {
@@ -95,6 +240,106 @@ enum DbCmd {
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, CoreError>>,
     },
     LatestEventSeq(oneshot::Sender<Result<u64, CoreError>>),
+    CreateTurn {
+        session_id: SessionId,
+        checkpoint_id: Option<CheckpointId>,
+        reply: oneshot::Sender<Result<TurnRecord, CoreError>>,
+    },
+    CompleteTurn {
+        turn_id: TurnId,
+        status: String,
+        usage_json: Option<Value>,
+        reply: oneshot::Sender<Result<TurnRecord, CoreError>>,
+    },
+    GetTurn {
+        turn_id: TurnId,
+        reply: oneshot::Sender<Result<TurnRecord, CoreError>>,
+    },
+    ListTurns {
+        session_id: SessionId,
+        reply: oneshot::Sender<Result<Vec<TurnRecord>, CoreError>>,
+    },
+    AppendMessage {
+        session_id: SessionId,
+        turn_id: Option<TurnId>,
+        role: String,
+        content_json: Value,
+        tokens: u32,
+        tier: String,
+        reply: oneshot::Sender<Result<MessageRecord, CoreError>>,
+    },
+    ListMessages {
+        session_id: SessionId,
+        after_seq: u64,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<MessageRecord>, CoreError>>,
+    },
+    ListMessagesInRange {
+        session_id: SessionId,
+        from_seq: u64,
+        to_seq: u64,
+        reply: oneshot::Sender<Result<Vec<MessageRecord>, CoreError>>,
+    },
+    LatestMessageSeq {
+        session_id: SessionId,
+        reply: oneshot::Sender<Result<u64, CoreError>>,
+    },
+    TruncateMessagesAfter {
+        session_id: SessionId,
+        max_seq: u64,
+        reply: oneshot::Sender<Result<usize, CoreError>>,
+    },
+    RecordToolCall {
+        record: ToolCallRecord,
+        reply: oneshot::Sender<Result<ToolCallRecord, CoreError>>,
+    },
+    ListToolCalls {
+        turn_id: TurnId,
+        reply: oneshot::Sender<Result<Vec<ToolCallRecord>, CoreError>>,
+    },
+    RecordCompaction {
+        session_id: SessionId,
+        upto_seq: u64,
+        summary_json: Value,
+        tokens_before: u32,
+        tokens_after: u32,
+        reply: oneshot::Sender<Result<CompactionRecord, CoreError>>,
+    },
+    LatestCompaction {
+        session_id: SessionId,
+        reply: oneshot::Sender<Result<Option<CompactionRecord>, CoreError>>,
+    },
+    CreateCheckpoint {
+        session_id: SessionId,
+        turn_id: Option<TurnId>,
+        git_oid: Option<String>,
+        msg_seq: u64,
+        kind: String,
+        reply: oneshot::Sender<Result<CheckpointRecord, CoreError>>,
+    },
+    GetCheckpoint {
+        id: CheckpointId,
+        reply: oneshot::Sender<Result<CheckpointRecord, CoreError>>,
+    },
+    ListCheckpoints {
+        session_id: SessionId,
+        reply: oneshot::Sender<Result<Vec<CheckpointRecord>, CoreError>>,
+    },
+    RecordApproval {
+        record: ApprovalRecord,
+        reply: oneshot::Sender<Result<ApprovalRecord, CoreError>>,
+    },
+    ListApprovals {
+        session_id: Option<SessionId>,
+        reply: oneshot::Sender<Result<Vec<ApprovalRecord>, CoreError>>,
+    },
+    UpsertInstalledModel {
+        record: InstalledModelRecord,
+        reply: oneshot::Sender<Result<InstalledModelRecord, CoreError>>,
+    },
+    ListInstalledModels {
+        reply: oneshot::Sender<Result<Vec<InstalledModelRecord>, CoreError>>,
+    },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -218,6 +463,148 @@ impl Store {
                         }
                         DbCmd::LatestEventSeq(reply) => {
                             let _ = reply.send(latest_event_seq(&conn));
+                        }
+                        DbCmd::CreateTurn {
+                            session_id,
+                            checkpoint_id,
+                            reply,
+                        } => {
+                            let _ = reply.send(create_turn(
+                                &mut conn,
+                                &session_id,
+                                checkpoint_id.as_ref(),
+                            ));
+                        }
+                        DbCmd::CompleteTurn {
+                            turn_id,
+                            status,
+                            usage_json,
+                            reply,
+                        } => {
+                            let _ = reply.send(complete_turn(
+                                &mut conn,
+                                &turn_id,
+                                &status,
+                                usage_json.as_ref(),
+                            ));
+                        }
+                        DbCmd::GetTurn { turn_id, reply } => {
+                            let _ = reply.send(get_turn(&conn, &turn_id));
+                        }
+                        DbCmd::ListTurns { session_id, reply } => {
+                            let _ = reply.send(list_turns(&conn, &session_id));
+                        }
+                        DbCmd::AppendMessage {
+                            session_id,
+                            turn_id,
+                            role,
+                            content_json,
+                            tokens,
+                            tier,
+                            reply,
+                        } => {
+                            let _ = reply.send(append_message(
+                                &mut conn,
+                                &session_id,
+                                turn_id.as_ref(),
+                                &role,
+                                &content_json,
+                                tokens,
+                                &tier,
+                            ));
+                        }
+                        DbCmd::ListMessages {
+                            session_id,
+                            after_seq,
+                            limit,
+                            reply,
+                        } => {
+                            let _ = reply.send(list_messages(&conn, &session_id, after_seq, limit));
+                        }
+                        DbCmd::ListMessagesInRange {
+                            session_id,
+                            from_seq,
+                            to_seq,
+                            reply,
+                        } => {
+                            let _ = reply.send(list_messages_in_range(
+                                &conn,
+                                &session_id,
+                                from_seq,
+                                to_seq,
+                            ));
+                        }
+                        DbCmd::LatestMessageSeq { session_id, reply } => {
+                            let _ = reply.send(latest_message_seq(&conn, &session_id));
+                        }
+                        DbCmd::TruncateMessagesAfter {
+                            session_id,
+                            max_seq,
+                            reply,
+                        } => {
+                            let _ =
+                                reply.send(truncate_messages_after(&conn, &session_id, max_seq));
+                        }
+                        DbCmd::RecordToolCall { record, reply } => {
+                            let _ = reply.send(record_tool_call(&conn, record));
+                        }
+                        DbCmd::ListToolCalls { turn_id, reply } => {
+                            let _ = reply.send(list_tool_calls(&conn, &turn_id));
+                        }
+                        DbCmd::RecordCompaction {
+                            session_id,
+                            upto_seq,
+                            summary_json,
+                            tokens_before,
+                            tokens_after,
+                            reply,
+                        } => {
+                            let _ = reply.send(record_compaction(
+                                &conn,
+                                &session_id,
+                                upto_seq,
+                                &summary_json,
+                                tokens_before,
+                                tokens_after,
+                            ));
+                        }
+                        DbCmd::LatestCompaction { session_id, reply } => {
+                            let _ = reply.send(latest_compaction(&conn, &session_id));
+                        }
+                        DbCmd::CreateCheckpoint {
+                            session_id,
+                            turn_id,
+                            git_oid,
+                            msg_seq,
+                            kind,
+                            reply,
+                        } => {
+                            let _ = reply.send(create_checkpoint(
+                                &conn,
+                                &session_id,
+                                turn_id.as_ref(),
+                                git_oid.as_deref(),
+                                msg_seq,
+                                &kind,
+                            ));
+                        }
+                        DbCmd::GetCheckpoint { id, reply } => {
+                            let _ = reply.send(get_checkpoint(&conn, &id));
+                        }
+                        DbCmd::ListCheckpoints { session_id, reply } => {
+                            let _ = reply.send(list_checkpoints(&conn, &session_id));
+                        }
+                        DbCmd::RecordApproval { record, reply } => {
+                            let _ = reply.send(record_approval(&conn, record));
+                        }
+                        DbCmd::ListApprovals { session_id, reply } => {
+                            let _ = reply.send(list_approvals(&conn, session_id.as_ref()));
+                        }
+                        DbCmd::UpsertInstalledModel { record, reply } => {
+                            let _ = reply.send(upsert_installed_model(&conn, record));
+                        }
+                        DbCmd::ListInstalledModels { reply } => {
+                            let _ = reply.send(list_installed_models(&conn));
                         }
                         DbCmd::Shutdown(reply) => {
                             let _ = reply.send(());
@@ -379,6 +766,259 @@ impl Store {
     /// Return the highest persisted event `seq`, or `0` if the log is empty.
     pub async fn latest_event_seq(&self) -> Result<u64, CoreError> {
         self.call(DbCmd::LatestEventSeq).await
+    }
+
+    /// Create a new turn row for `session_id` with monotonic `idx`.
+    pub async fn create_turn(
+        &self,
+        session_id: &SessionId,
+        checkpoint_id: Option<&CheckpointId>,
+    ) -> Result<TurnRecord, CoreError> {
+        let session_id = session_id.clone();
+        let checkpoint_id = checkpoint_id.cloned();
+        self.call(|reply| DbCmd::CreateTurn {
+            session_id,
+            checkpoint_id,
+            reply,
+        })
+        .await
+    }
+
+    /// Mark an existing turn finished (`"completed"`, `"failed"`, or `"cancelled"`) and update `sessions.updated_at`.
+    pub async fn complete_turn(
+        &self,
+        turn_id: &TurnId,
+        status: impl Into<String>,
+        usage_json: Option<Value>,
+    ) -> Result<TurnRecord, CoreError> {
+        let turn_id = turn_id.clone();
+        let status = status.into();
+        self.call(|reply| DbCmd::CompleteTurn {
+            turn_id,
+            status,
+            usage_json,
+            reply,
+        })
+        .await
+    }
+
+    /// Retrieve a single turn by ID.
+    pub async fn get_turn(&self, turn_id: &TurnId) -> Result<TurnRecord, CoreError> {
+        let turn_id = turn_id.clone();
+        self.call(|reply| DbCmd::GetTurn { turn_id, reply }).await
+    }
+
+    /// List turns belonging to `session_id` in chronological order.
+    pub async fn list_turns(&self, session_id: &SessionId) -> Result<Vec<TurnRecord>, CoreError> {
+        let session_id = session_id.clone();
+        self.call(|reply| DbCmd::ListTurns { session_id, reply })
+            .await
+    }
+
+    /// Append a message row to `session_id`, assigning the next monotonic `seq`.
+    pub async fn append_message(
+        &self,
+        session_id: &SessionId,
+        turn_id: Option<&TurnId>,
+        role: impl Into<String>,
+        content_json: Value,
+        tokens: u32,
+        tier: impl Into<String>,
+    ) -> Result<MessageRecord, CoreError> {
+        let session_id = session_id.clone();
+        let turn_id = turn_id.cloned();
+        let role = role.into();
+        let tier = tier.into();
+        self.call(|reply| DbCmd::AppendMessage {
+            session_id,
+            turn_id,
+            role,
+            content_json,
+            tokens,
+            tier,
+            reply,
+        })
+        .await
+    }
+
+    /// List messages for `session_id` with `seq > after_seq`.
+    pub async fn list_messages(
+        &self,
+        session_id: &SessionId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, CoreError> {
+        let session_id = session_id.clone();
+        self.call(|reply| DbCmd::ListMessages {
+            session_id,
+            after_seq,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    /// List messages for `session_id` in inclusive sequence range `[from_seq, to_seq]`.
+    pub async fn list_messages_in_range(
+        &self,
+        session_id: &SessionId,
+        from_seq: u64,
+        to_seq: u64,
+    ) -> Result<Vec<MessageRecord>, CoreError> {
+        let session_id = session_id.clone();
+        self.call(|reply| DbCmd::ListMessagesInRange {
+            session_id,
+            from_seq,
+            to_seq,
+            reply,
+        })
+        .await
+    }
+
+    /// Return the highest persisted message `seq` for `session_id`, or `0` if empty.
+    pub async fn latest_message_seq(&self, session_id: &SessionId) -> Result<u64, CoreError> {
+        let session_id = session_id.clone();
+        self.call(|reply| DbCmd::LatestMessageSeq { session_id, reply })
+            .await
+    }
+
+    /// Delete messages with `seq > max_seq` for `session_id` (used by `turn.rewind`).
+    pub async fn truncate_messages_after(
+        &self,
+        session_id: &SessionId,
+        max_seq: u64,
+    ) -> Result<usize, CoreError> {
+        let session_id = session_id.clone();
+        self.call(|reply| DbCmd::TruncateMessagesAfter {
+            session_id,
+            max_seq,
+            reply,
+        })
+        .await
+    }
+
+    /// Persist a tool call execution record.
+    pub async fn record_tool_call(
+        &self,
+        record: ToolCallRecord,
+    ) -> Result<ToolCallRecord, CoreError> {
+        self.call(|reply| DbCmd::RecordToolCall { record, reply })
+            .await
+    }
+
+    /// List tool calls associated with `turn_id`.
+    pub async fn list_tool_calls(
+        &self,
+        turn_id: &TurnId,
+    ) -> Result<Vec<ToolCallRecord>, CoreError> {
+        let turn_id = turn_id.clone();
+        self.call(|reply| DbCmd::ListToolCalls { turn_id, reply })
+            .await
+    }
+
+    /// Persist a compaction checkpoint summary.
+    pub async fn record_compaction(
+        &self,
+        session_id: &SessionId,
+        upto_seq: u64,
+        summary_json: Value,
+        tokens_before: u32,
+        tokens_after: u32,
+    ) -> Result<CompactionRecord, CoreError> {
+        let session_id = session_id.clone();
+        self.call(|reply| DbCmd::RecordCompaction {
+            session_id,
+            upto_seq,
+            summary_json,
+            tokens_before,
+            tokens_after,
+            reply,
+        })
+        .await
+    }
+
+    /// Fetch the most recent compaction record for `session_id`, if any.
+    pub async fn latest_compaction(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<CompactionRecord>, CoreError> {
+        let session_id = session_id.clone();
+        self.call(|reply| DbCmd::LatestCompaction { session_id, reply })
+            .await
+    }
+
+    /// Create a workspace/chat checkpoint row.
+    pub async fn create_checkpoint(
+        &self,
+        session_id: &SessionId,
+        turn_id: Option<&TurnId>,
+        git_oid: Option<&str>,
+        msg_seq: u64,
+        kind: impl Into<String>,
+    ) -> Result<CheckpointRecord, CoreError> {
+        let session_id = session_id.clone();
+        let turn_id = turn_id.cloned();
+        let git_oid = git_oid.map(str::to_owned);
+        let kind = kind.into();
+        self.call(|reply| DbCmd::CreateCheckpoint {
+            session_id,
+            turn_id,
+            git_oid,
+            msg_seq,
+            kind,
+            reply,
+        })
+        .await
+    }
+
+    /// Fetch a checkpoint by ID.
+    pub async fn get_checkpoint(&self, id: &CheckpointId) -> Result<CheckpointRecord, CoreError> {
+        let id = id.clone();
+        self.call(|reply| DbCmd::GetCheckpoint { id, reply }).await
+    }
+
+    /// List checkpoints for `session_id` in chronological order.
+    pub async fn list_checkpoints(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<CheckpointRecord>, CoreError> {
+        let session_id = session_id.clone();
+        self.call(|reply| DbCmd::ListCheckpoints { session_id, reply })
+            .await
+    }
+
+    /// Record an interactive approval decision.
+    pub async fn record_approval(
+        &self,
+        record: ApprovalRecord,
+    ) -> Result<ApprovalRecord, CoreError> {
+        self.call(|reply| DbCmd::RecordApproval { record, reply })
+            .await
+    }
+
+    /// List recorded approvals, optionally filtered by `session_id`.
+    pub async fn list_approvals(
+        &self,
+        session_id: Option<&SessionId>,
+    ) -> Result<Vec<ApprovalRecord>, CoreError> {
+        let session_id = session_id.cloned();
+        self.call(|reply| DbCmd::ListApprovals { session_id, reply })
+            .await
+    }
+
+    /// Insert or update an installed model row.
+    pub async fn upsert_installed_model(
+        &self,
+        record: InstalledModelRecord,
+    ) -> Result<InstalledModelRecord, CoreError> {
+        self.call(|reply| DbCmd::UpsertInstalledModel { record, reply })
+            .await
+    }
+
+    /// List all installed models registered in SQLite.
+    pub async fn list_installed_models(&self) -> Result<Vec<InstalledModelRecord>, CoreError> {
+        self.call(|reply| DbCmd::ListInstalledModels { reply })
+            .await
     }
 
     /// Gracefully flush and stop the SQLite actor thread.
@@ -751,4 +1391,614 @@ fn str_to_mode(raw: &str) -> Result<SessionMode, CoreError> {
         "orchestrate" => Ok(SessionMode::Orchestrate),
         other => Err(CoreError::Config(format!("unknown session mode '{other}'"))),
     }
+}
+
+fn create_turn(
+    conn: &mut Connection,
+    session_id: &SessionId,
+    checkpoint_id: Option<&CheckpointId>,
+) -> Result<TurnRecord, CoreError> {
+    let tx = conn.transaction()?;
+    let next_idx: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(idx), 0) + 1 FROM turns WHERE session_id = ?1",
+        params![session_id.as_str()],
+        |r| r.get(0),
+    )?;
+    let id = TurnId::new();
+    let now = Utc::now();
+    let status = "running";
+    tx.execute(
+        "INSERT INTO turns (id, session_id, idx, checkpoint_id, status, usage_json, started_at, ended_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL)",
+        params![
+            id.as_str(),
+            session_id.as_str(),
+            next_idx,
+            checkpoint_id.map(CheckpointId::as_str),
+            status,
+            now.to_rfc3339()
+        ],
+    )?;
+    tx.commit()?;
+
+    Ok(TurnRecord {
+        id,
+        session_id: session_id.clone(),
+        idx: u32::try_from(next_idx.max(0)).unwrap_or(1),
+        checkpoint_id: checkpoint_id.cloned(),
+        status: status.to_owned(),
+        usage_json: None,
+        started_at: now,
+        ended_at: None,
+    })
+}
+
+fn complete_turn(
+    conn: &mut Connection,
+    turn_id: &TurnId,
+    status: &str,
+    usage_json: Option<&Value>,
+) -> Result<TurnRecord, CoreError> {
+    let now = Utc::now().to_rfc3339();
+    let usage_str = usage_json.map(serde_json::to_string).transpose()?;
+    let tx = conn.transaction()?;
+    let changed = tx.execute(
+        "UPDATE turns SET status = ?1, usage_json = ?2, ended_at = ?3 WHERE id = ?4",
+        params![status, usage_str, now, turn_id.as_str()],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::NotFound(format!("turn {turn_id}")));
+    }
+    tx.execute(
+        "UPDATE sessions SET updated_at = ?1 WHERE id = (SELECT session_id FROM turns WHERE id = ?2)",
+        params![now, turn_id.as_str()],
+    )?;
+    tx.commit()?;
+    get_turn(conn, turn_id)
+}
+
+fn get_turn(conn: &Connection, turn_id: &TurnId) -> Result<TurnRecord, CoreError> {
+    conn.query_row(
+        "SELECT id, session_id, idx, checkpoint_id, status, usage_json, started_at, ended_at
+         FROM turns WHERE id = ?1",
+        params![turn_id.as_str()],
+        row_to_turn_record,
+    )
+    .optional()?
+    .ok_or_else(|| CoreError::NotFound(format!("turn {turn_id}")))?
+}
+
+fn list_turns(conn: &Connection, session_id: &SessionId) -> Result<Vec<TurnRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, idx, checkpoint_id, status, usage_json, started_at, ended_at
+         FROM turns WHERE session_id = ?1 ORDER BY idx ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id.as_str()], row_to_turn_record)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item??);
+    }
+    Ok(out)
+}
+
+fn row_to_turn_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TurnRecord, CoreError>> {
+    let id_raw: String = row.get(0)?;
+    let sid_raw: String = row.get(1)?;
+    let idx: i64 = row.get(2)?;
+    let cp_raw: Option<String> = row.get(3)?;
+    let status: String = row.get(4)?;
+    let usage_raw: Option<String> = row.get(5)?;
+    let started_raw: String = row.get(6)?;
+    let ended_raw: Option<String> = row.get(7)?;
+
+    Ok((|| {
+        Ok(TurnRecord {
+            id: id_raw.parse()?,
+            session_id: sid_raw.parse()?,
+            idx: u32::try_from(idx.max(0)).unwrap_or(0),
+            checkpoint_id: cp_raw.map(|s| s.parse()).transpose()?,
+            status,
+            usage_json: usage_raw.map(|s| serde_json::from_str(&s)).transpose()?,
+            started_at: parse_ts(&started_raw)?,
+            ended_at: ended_raw.map(|s| parse_ts(&s)).transpose()?,
+        })
+    })())
+}
+
+fn append_message(
+    conn: &mut Connection,
+    session_id: &SessionId,
+    turn_id: Option<&TurnId>,
+    role: &str,
+    content_json: &Value,
+    tokens: u32,
+    tier: &str,
+) -> Result<MessageRecord, CoreError> {
+    let content_str = serde_json::to_string(content_json)?;
+    let tx = conn.transaction()?;
+    let next_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1",
+        params![session_id.as_str()],
+        |r| r.get(0),
+    )?;
+    let id = MessageId::new();
+    tx.execute(
+        "INSERT INTO messages (id, session_id, turn_id, seq, role, content_json, tokens, tier)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id.as_str(),
+            session_id.as_str(),
+            turn_id.map(TurnId::as_str),
+            next_seq,
+            role,
+            content_str,
+            i64::from(tokens),
+            tier
+        ],
+    )?;
+    tx.commit()?;
+
+    Ok(MessageRecord {
+        id,
+        session_id: session_id.clone(),
+        turn_id: turn_id.cloned(),
+        seq: u64::try_from(next_seq.max(0)).unwrap_or(1),
+        role: role.to_owned(),
+        content_json: content_json.clone(),
+        tokens,
+        tier: tier.to_owned(),
+    })
+}
+
+fn list_messages(
+    conn: &Connection,
+    session_id: &SessionId,
+    after_seq: u64,
+    limit: usize,
+) -> Result<Vec<MessageRecord>, CoreError> {
+    let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, turn_id, seq, role, content_json, tokens, tier
+         FROM messages
+         WHERE session_id = ?1 AND seq > ?2
+         ORDER BY seq ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![session_id.as_str(), after_i64, limit_i64],
+        row_to_message_record,
+    )?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item??);
+    }
+    Ok(out)
+}
+
+fn list_messages_in_range(
+    conn: &Connection,
+    session_id: &SessionId,
+    from_seq: u64,
+    to_seq: u64,
+) -> Result<Vec<MessageRecord>, CoreError> {
+    let from_i64 = i64::try_from(from_seq).unwrap_or(i64::MAX);
+    let to_i64 = i64::try_from(to_seq).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, turn_id, seq, role, content_json, tokens, tier
+         FROM messages
+         WHERE session_id = ?1 AND seq >= ?2 AND seq <= ?3
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![session_id.as_str(), from_i64, to_i64],
+        row_to_message_record,
+    )?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item??);
+    }
+    Ok(out)
+}
+
+fn latest_message_seq(conn: &Connection, session_id: &SessionId) -> Result<u64, CoreError> {
+    let max_seq: Option<i64> = conn.query_row(
+        "SELECT MAX(seq) FROM messages WHERE session_id = ?1",
+        params![session_id.as_str()],
+        |r| r.get(0),
+    )?;
+    Ok(u64::try_from(max_seq.unwrap_or(0).max(0)).unwrap_or(0))
+}
+
+fn truncate_messages_after(
+    conn: &Connection,
+    session_id: &SessionId,
+    max_seq: u64,
+) -> Result<usize, CoreError> {
+    let max_i64 = i64::try_from(max_seq).unwrap_or(i64::MAX);
+    let deleted = conn.execute(
+        "DELETE FROM messages WHERE session_id = ?1 AND seq > ?2",
+        params![session_id.as_str(), max_i64],
+    )?;
+    Ok(deleted)
+}
+
+fn row_to_message_record(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<MessageRecord, CoreError>> {
+    let id_raw: String = row.get(0)?;
+    let sid_raw: String = row.get(1)?;
+    let tid_raw: Option<String> = row.get(2)?;
+    let seq: i64 = row.get(3)?;
+    let role: String = row.get(4)?;
+    let content_raw: String = row.get(5)?;
+    let tokens: i64 = row.get(6)?;
+    let tier: String = row.get(7)?;
+
+    Ok((|| {
+        Ok(MessageRecord {
+            id: id_raw.parse()?,
+            session_id: sid_raw.parse()?,
+            turn_id: tid_raw.map(|s| s.parse()).transpose()?,
+            seq: u64::try_from(seq.max(0)).unwrap_or(0),
+            role,
+            content_json: serde_json::from_str(&content_raw)?,
+            tokens: u32::try_from(tokens.max(0)).unwrap_or(0),
+            tier,
+        })
+    })())
+}
+
+fn record_tool_call(
+    conn: &Connection,
+    record: ToolCallRecord,
+) -> Result<ToolCallRecord, CoreError> {
+    let args_str = serde_json::to_string(&record.args_json)?;
+    let duration_i64 = i64::try_from(record.duration_ms).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO tool_calls (id, turn_id, name, args_json, decision, ok, output_blob, duration_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            record.id.as_str(),
+            record.turn_id.as_str(),
+            record.name,
+            args_str,
+            record.decision,
+            i32::from(record.ok),
+            record.output_blob,
+            duration_i64
+        ],
+    )?;
+    Ok(record)
+}
+
+fn list_tool_calls(conn: &Connection, turn_id: &TurnId) -> Result<Vec<ToolCallRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, turn_id, name, args_json, decision, ok, output_blob, duration_ms
+         FROM tool_calls WHERE turn_id = ?1 ORDER BY rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![turn_id.as_str()], |r| {
+        let id_raw: String = r.get(0)?;
+        let tid_raw: String = r.get(1)?;
+        let name: String = r.get(2)?;
+        let args_raw: String = r.get(3)?;
+        let decision: String = r.get(4)?;
+        let ok_int: i32 = r.get(5)?;
+        let output_blob: Option<String> = r.get(6)?;
+        let duration: i64 = r.get(7)?;
+        Ok((
+            id_raw,
+            tid_raw,
+            name,
+            args_raw,
+            decision,
+            ok_int,
+            output_blob,
+            duration,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (id_raw, tid_raw, name, args_raw, decision, ok_int, output_blob, duration) = item?;
+        out.push(ToolCallRecord {
+            id: id_raw.parse()?,
+            turn_id: tid_raw.parse()?,
+            name,
+            args_json: serde_json::from_str(&args_raw)?,
+            decision,
+            ok: ok_int != 0,
+            output_blob,
+            duration_ms: u64::try_from(duration.max(0)).unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
+fn record_compaction(
+    conn: &Connection,
+    session_id: &SessionId,
+    upto_seq: u64,
+    summary_json: &Value,
+    tokens_before: u32,
+    tokens_after: u32,
+) -> Result<CompactionRecord, CoreError> {
+    let id = format!("cmp_{}", CheckpointId::new().as_str());
+    let now = Utc::now();
+    let summary_str = serde_json::to_string(summary_json)?;
+    conn.execute(
+        "INSERT INTO compactions (id, session_id, upto_seq, summary_json, tokens_before, tokens_after, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            id,
+            session_id.as_str(),
+            i64::try_from(upto_seq).unwrap_or(i64::MAX),
+            summary_str,
+            i64::from(tokens_before),
+            i64::from(tokens_after),
+            now.to_rfc3339()
+        ],
+    )?;
+    Ok(CompactionRecord {
+        id,
+        session_id: session_id.clone(),
+        upto_seq,
+        summary_json: summary_json.clone(),
+        tokens_before,
+        tokens_after,
+        created_at: now,
+    })
+}
+
+fn latest_compaction(
+    conn: &Connection,
+    session_id: &SessionId,
+) -> Result<Option<CompactionRecord>, CoreError> {
+    let row = conn
+        .query_row(
+            "SELECT id, session_id, upto_seq, summary_json, tokens_before, tokens_after, created_at
+             FROM compactions WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            params![session_id.as_str()],
+            |r| {
+                let id: String = r.get(0)?;
+                let sid_raw: String = r.get(1)?;
+                let upto_seq: i64 = r.get(2)?;
+                let summary_raw: String = r.get(3)?;
+                let tokens_before: i64 = r.get(4)?;
+                let tokens_after: i64 = r.get(5)?;
+                let ts_raw: String = r.get(6)?;
+                Ok((
+                    id,
+                    sid_raw,
+                    upto_seq,
+                    summary_raw,
+                    tokens_before,
+                    tokens_after,
+                    ts_raw,
+                ))
+            },
+        )
+        .optional()?;
+
+    match row {
+        Some((id, sid_raw, upto_seq, summary_raw, tokens_before, tokens_after, ts_raw)) => {
+            Ok(Some(CompactionRecord {
+                id,
+                session_id: sid_raw.parse()?,
+                upto_seq: u64::try_from(upto_seq.max(0)).unwrap_or(0),
+                summary_json: serde_json::from_str(&summary_raw)?,
+                tokens_before: u32::try_from(tokens_before.max(0)).unwrap_or(0),
+                tokens_after: u32::try_from(tokens_after.max(0)).unwrap_or(0),
+                created_at: parse_ts(&ts_raw)?,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+fn create_checkpoint(
+    conn: &Connection,
+    session_id: &SessionId,
+    turn_id: Option<&TurnId>,
+    git_oid: Option<&str>,
+    msg_seq: u64,
+    kind: &str,
+) -> Result<CheckpointRecord, CoreError> {
+    let id = CheckpointId::new();
+    let now = Utc::now();
+    conn.execute(
+        "INSERT INTO checkpoints (id, session_id, turn_id, git_oid, msg_seq, kind, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            id.as_str(),
+            session_id.as_str(),
+            turn_id.map(TurnId::as_str),
+            git_oid,
+            i64::try_from(msg_seq).unwrap_or(i64::MAX),
+            kind,
+            now.to_rfc3339()
+        ],
+    )?;
+    Ok(CheckpointRecord {
+        id,
+        session_id: session_id.clone(),
+        turn_id: turn_id.cloned(),
+        git_oid: git_oid.map(str::to_owned),
+        msg_seq,
+        kind: kind.to_owned(),
+        created_at: now,
+    })
+}
+
+fn get_checkpoint(conn: &Connection, id: &CheckpointId) -> Result<CheckpointRecord, CoreError> {
+    conn.query_row(
+        "SELECT id, session_id, turn_id, git_oid, msg_seq, kind, created_at
+         FROM checkpoints WHERE id = ?1",
+        params![id.as_str()],
+        row_to_checkpoint_record,
+    )
+    .optional()?
+    .ok_or_else(|| CoreError::NotFound(format!("checkpoint {id}")))?
+}
+
+fn list_checkpoints(
+    conn: &Connection,
+    session_id: &SessionId,
+) -> Result<Vec<CheckpointRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, turn_id, git_oid, msg_seq, kind, created_at
+         FROM checkpoints WHERE session_id = ?1 ORDER BY rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id.as_str()], row_to_checkpoint_record)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item??);
+    }
+    Ok(out)
+}
+
+fn row_to_checkpoint_record(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<CheckpointRecord, CoreError>> {
+    let id_raw: String = row.get(0)?;
+    let sid_raw: String = row.get(1)?;
+    let tid_raw: Option<String> = row.get(2)?;
+    let git_oid: Option<String> = row.get(3)?;
+    let msg_seq: i64 = row.get(4)?;
+    let kind: String = row.get(5)?;
+    let ts_raw: String = row.get(6)?;
+
+    Ok((|| {
+        Ok(CheckpointRecord {
+            id: id_raw.parse()?,
+            session_id: sid_raw.parse()?,
+            turn_id: tid_raw.map(|s| s.parse()).transpose()?,
+            git_oid,
+            msg_seq: u64::try_from(msg_seq.max(0)).unwrap_or(0),
+            kind,
+            created_at: parse_ts(&ts_raw)?,
+        })
+    })())
+}
+
+fn record_approval(conn: &Connection, record: ApprovalRecord) -> Result<ApprovalRecord, CoreError> {
+    conn.execute(
+        "INSERT INTO approvals (id, session_id, tool, pattern, decision, scope, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            record.id.as_str(),
+            record.session_id.as_ref().map(SessionId::as_str),
+            record.tool,
+            record.pattern,
+            record.decision,
+            record.scope,
+            record.created_at.to_rfc3339()
+        ],
+    )?;
+    Ok(record)
+}
+
+fn list_approvals(
+    conn: &Connection,
+    session_id: Option<&SessionId>,
+) -> Result<Vec<ApprovalRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, tool, pattern, decision, scope, created_at
+         FROM approvals
+         WHERE (?1 IS NULL OR session_id = ?1)
+         ORDER BY rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id.map(SessionId::as_str)], |r| {
+        let id_raw: String = r.get(0)?;
+        let sid_raw: Option<String> = r.get(1)?;
+        let tool: String = r.get(2)?;
+        let pattern: String = r.get(3)?;
+        let decision: String = r.get(4)?;
+        let scope: String = r.get(5)?;
+        let ts_raw: String = r.get(6)?;
+        Ok((id_raw, sid_raw, tool, pattern, decision, scope, ts_raw))
+    })?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        let (id_raw, sid_raw, tool, pattern, decision, scope, ts_raw) = item?;
+        out.push(ApprovalRecord {
+            id: id_raw.parse()?,
+            session_id: sid_raw.map(|s| s.parse()).transpose()?,
+            tool,
+            pattern,
+            decision,
+            scope,
+            created_at: parse_ts(&ts_raw)?,
+        });
+    }
+    Ok(out)
+}
+
+fn upsert_installed_model(
+    conn: &Connection,
+    record: InstalledModelRecord,
+) -> Result<InstalledModelRecord, CoreError> {
+    let meta_str = serde_json::to_string(&record.meta_json)?;
+    conn.execute(
+        "INSERT INTO installed_models (id, repo, file, path, sha256, bytes, format, quant, meta_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+            repo = excluded.repo,
+            file = excluded.file,
+            path = excluded.path,
+            sha256 = excluded.sha256,
+            bytes = excluded.bytes,
+            format = excluded.format,
+            quant = excluded.quant,
+            meta_json = excluded.meta_json",
+        params![
+            record.id.as_str(),
+            record.repo,
+            record.file,
+            record.path.to_string_lossy().into_owned(),
+            record.sha256,
+            i64::try_from(record.bytes).unwrap_or(i64::MAX),
+            record.format,
+            record.quant,
+            meta_str
+        ],
+    )?;
+    Ok(record)
+}
+
+fn list_installed_models(conn: &Connection) -> Result<Vec<InstalledModelRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, repo, file, path, sha256, bytes, format, quant, meta_json
+         FROM installed_models ORDER BY repo ASC, file ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let id_raw: String = r.get(0)?;
+        let repo: String = r.get(1)?;
+        let file: String = r.get(2)?;
+        let path_raw: String = r.get(3)?;
+        let sha256: String = r.get(4)?;
+        let bytes: i64 = r.get(5)?;
+        let format: String = r.get(6)?;
+        let quant: Option<String> = r.get(7)?;
+        let meta_raw: String = r.get(8)?;
+        Ok((
+            id_raw, repo, file, path_raw, sha256, bytes, format, quant, meta_raw,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (id_raw, repo, file, path_raw, sha256, bytes, format, quant, meta_raw) = item?;
+        out.push(InstalledModelRecord {
+            id: id_raw.parse()?,
+            repo,
+            file,
+            path: PathBuf::from(path_raw),
+            sha256,
+            bytes: u64::try_from(bytes.max(0)).unwrap_or(0),
+            format,
+            quant,
+            meta_json: serde_json::from_str(&meta_raw)?,
+        });
+    }
+    Ok(out)
 }

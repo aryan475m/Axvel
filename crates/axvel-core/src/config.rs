@@ -99,6 +99,14 @@ pub struct ContextConfig {
     pub hard_ceiling_pct: u8,
     /// Number of recent turns kept verbatim across compaction (default 4).
     pub keep_recent_turns: usize,
+    /// Active context window token limit (default 32768).
+    pub context_window: u32,
+    /// Token budget for the Tier 1 Repo Map snapshot (default 2048).
+    pub repo_map_budget_tokens: usize,
+    /// Byte threshold above which tool output is spilled to the blob store (default 8192).
+    pub spill_threshold_bytes: usize,
+    /// Maximum agent reasoning/tool steps per user turn (default 25).
+    pub max_steps_per_turn: usize,
 }
 
 impl Default for ContextConfig {
@@ -107,6 +115,10 @@ impl Default for ContextConfig {
             compact_at_pct: 75,
             hard_ceiling_pct: 90,
             keep_recent_turns: 4,
+            context_window: 32_768,
+            repo_map_budget_tokens: 2_048,
+            spill_threshold_bytes: 8_192,
+            max_steps_per_turn: 25,
         }
     }
 }

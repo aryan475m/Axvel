@@ -1,0 +1,40 @@
+[package]
+name = "axvel-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axvel-code.workspace = true
+axvel-core.workspace = true
+axvel-inference.workspace = true
+axvel-protocol.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+globset.workspace = true
+ignore.workspace = true
+reqwest.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process"] }
+wiremock.workspace = true
+
+[[test]]
+name = "skills_and_mcp"
+harness = false
