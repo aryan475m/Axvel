@@ -1,0 +1,13 @@
+{
+  "name": "axvel-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node ./run-tauri.mjs dev",
+    "build": "node ./run-tauri.mjs build",
+    "ui:dev": "npm --prefix ui run dev",
+    "ui:build": "npm --prefix ui run build",
+    "ui:check": "npm --prefix ui run check"
+  }
+}

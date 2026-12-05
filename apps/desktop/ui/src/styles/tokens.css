@@ -1,0 +1,52 @@
+:root {
+  color-scheme: dark;
+
+  /* Obsidian monochrome surface hierarchy */
+  --bg-chrome: #0c0c0e;
+  --bg-canvas: #000000;
+  --bg-context-bar: #101013;
+  --bg-surface: #141417;
+  --bg-hover: #1a1a1f;
+  --bg-elevated: #1d1d23;
+
+  /* Hairline borders */
+  --border-canvas: #1e1e22;
+  --border-subtle: #242429;
+  --border-strong: #32323a;
+  --border-focus: rgba(255, 255, 255, 0.34);
+
+  /* Neutral text hierarchy */
+  --text-primary: #f4f4f6;
+  --text-secondary: #9ca3af;
+  --text-muted: #63636e;
+
+  /* Primary monochrome CTA */
+  --cta-bg: #ffffff;
+  --cta-text: #09090b;
+  --cta-hover: #e4e4e7;
+
+  /* Muted semantic colors (status dots, diffs, file icons only) */
+  --status-ok: #4ade80;
+  --status-ok-bg: rgba(74, 222, 128, 0.1);
+  --status-warn: #fbbf24;
+  --status-warn-bg: rgba(251, 191, 36, 0.1);
+  --status-err: #f87171;
+  --status-err-bg: rgba(248, 113, 113, 0.1);
+
+  /* Typography */
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont,
+    system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+
+  /* Scale & Radii */
+  --ui-scale: 13px;
+  --radius-xs: 4px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-composer: 16px;
+}
+
+:root[data-density="compact"] {
+  --ui-scale: 12.5px;
+}

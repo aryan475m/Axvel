@@ -1,0 +1,36 @@
+[package]
+name = "axvel-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "axvel_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+anyhow = { workspace = true }
+axvel-agent = { path = "../../../crates/axvel-agent" }
+axvel-core = { workspace = true }
+axvel-daemon = { workspace = true }
+axvel-inference = { workspace = true }
+axvel-ipc = { workspace = true }
+axvel-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+ulid = { workspace = true }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

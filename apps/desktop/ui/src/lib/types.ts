@@ -1,0 +1,345 @@
+export type SessionMode = "plan" | "direct" | "orchestrate";
+
+export interface SessionSummary {
+  id: string;
+  workspace_id: string;
+  workspace_root: string;
+  title: string;
+  mode: SessionMode;
+  profile?: string | null;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ContentPart =
+  | { type: "text"; text: string }
+  | { type: "file_ref"; path: string }
+  | { type: "image_blob"; blob: string; mime: string };
+
+export type ApprovalDecision = "allow" | "deny";
+export type ApprovalScope = "once" | "session" | "project";
+export type RiskLevel = "low" | "medium" | "high";
+
+export type EventTopic =
+  | "turn.started"
+  | "turn.completed"
+  | "turn.failed"
+  | "message.delta"
+  | "reasoning.delta"
+  | "tool.started"
+  | "tool.finished"
+  | "approval.requested"
+  | "context.usage"
+  | "compaction.completed"
+  | "checkpoint.created"
+  | "artifact.updated"
+  | "task.updated"
+  | "hw.telemetry"
+  | "download.progress"
+  | "runtime.state"
+  | "runtime.log"
+  | "diagnostics.updated";
+
+export interface EventEnvelope {
+  seq: number;
+  ts: string;
+  session_id?: string | null;
+  topic: EventTopic;
+  data: unknown;
+}
+
+export interface MessageDeltaData {
+  text: string;
+}
+
+export interface ToolStartedData {
+  call_id: string;
+  name: string;
+  args: unknown;
+}
+
+export interface ToolFinishedData {
+  call_id: string;
+  ok: boolean;
+  summary: string;
+  blob?: string | null;
+}
+
+export interface ApprovalRequestedData {
+  request_id: string;
+  tool: string;
+  args: unknown;
+  reason: string;
+  risk: RiskLevel;
+}
+
+export interface ContextUsageData {
+  prefix: number;
+  compaction: number;
+  tail: number;
+  limit: number;
+  cache_hit_ratio: number;
+}
+
+export interface TurnStartedData {
+  turn_id: string;
+  idx: number;
+}
+
+export interface TurnCompletedData {
+  turn_id: string;
+  status: string;
+  usage?: unknown;
+}
+
+export interface TurnFailedData {
+  turn_id: string;
+  error: string;
+  cancelled: boolean;
+}
+
+export interface RuntimeStateData {
+  runtime_id: string;
+  state: string;
+  detail?: string | null;
+}
+
+export type ComputeBackend =
+  | "cuda"
+  | "ovms"
+  | "sycl"
+  | "metal"
+  | "rocm"
+  | "vulkan"
+  | "cpu";
+
+export type GpuVendor = "nvidia" | "amd" | "intel" | "apple" | "other";
+
+export interface CpuInfo {
+  brand: string;
+  physical_cores?: number | null;
+  logical_cores: number;
+  simd: {
+    avx2: boolean;
+    avx512f: boolean;
+    amx: boolean;
+    neon: boolean;
+  };
+}
+
+export interface MemoryInfo {
+  total_bytes: number;
+  available_bytes: number;
+}
+
+export interface GpuInfo {
+  index: number;
+  name: string;
+  vendor: GpuVendor;
+  pci_vendor_id?: number | null;
+  pci_device_id?: number | null;
+  vram_total_bytes: number;
+  shared_memory_bytes: number;
+  compute_capability?: string | null;
+  driver_version?: string | null;
+  rocm_available: boolean;
+  integrated: boolean;
+}
+
+export interface NpuInfo {
+  name: string;
+  vendor: GpuVendor;
+  device_path?: string | null;
+}
+
+export interface HardwareSnapshot {
+  captured_at: string;
+  os: string;
+  arch: string;
+  cpu: CpuInfo;
+  memory: MemoryInfo;
+  gpus: GpuInfo[];
+  npus: NpuInfo[];
+  recommended_backend: ComputeBackend;
+}
+
+export interface GpuTelemetry {
+  index: number;
+  name: string;
+  vram_used_bytes: number;
+  vram_total_bytes: number;
+  utilization_pct?: number | null;
+  temperature_c?: number | null;
+}
+
+export interface HardwareTelemetry {
+  ts: string;
+  cpu_utilization_pct: number;
+  ram_used_bytes: number;
+  ram_total_bytes: number;
+  gpus: GpuTelemetry[];
+}
+
+export interface RuntimeDescriptorDto {
+  id: string;
+  kind: string;
+  binary_name: string;
+  description: string;
+  supported_backends: string[];
+}
+
+export interface RuntimeStatusResult {
+  state: string;
+  base_url?: string | null;
+  detail?: string | null;
+  port?: number | null;
+  effective_kv_profile?: string | null;
+}
+
+export interface InstalledModelDto {
+  id: string;
+  repo: string;
+  file: string;
+  path: string;
+  sha256: string;
+  bytes: number;
+  format: string;
+  quant?: string | null;
+}
+
+export interface ModelRecommendationDto {
+  id: string;
+  repo: string;
+  file: string;
+  role: string;
+  quant: string;
+  quality_tier: number;
+  verdict: string;
+  total_required_bytes: number;
+  budget_bytes: number;
+  headroom_bytes: number;
+  utilization: number;
+}
+
+export interface ProviderEndpointDto {
+  id: string;
+  kind: string;
+  base_url?: string | null;
+  is_local: boolean;
+  default_model?: string | null;
+  models: string[];
+  healthy: boolean;
+  ewma_latency_ms?: number | null;
+}
+
+export interface SkillPointerDto {
+  name: string;
+  trigger: string;
+  source_path: string;
+}
+
+export interface SkillsReloadResult {
+  added: string[];
+  updated: string[];
+  removed: string[];
+}
+
+export interface McpServerDto {
+  name: string;
+  transport_kind: string;
+  connected: boolean;
+  schema_version: number;
+  tool_count: number;
+  last_error?: string | null;
+}
+
+export interface DoctorCheck {
+  name: string;
+  ok: boolean;
+  message: string;
+}
+
+export interface DaemonDoctorResult {
+  healthy: boolean;
+  checks: DoctorCheck[];
+}
+
+export interface ConnectionStatus {
+  connected: boolean;
+  mode: "attached" | "spawned" | "embedded" | "disconnected";
+  endpoint?: string | null;
+  daemon_version?: string | null;
+  capabilities: string[];
+  error?: string | null;
+}
+
+export type MainView = "session" | "skills_mcp";
+
+export type SettingsTab =
+  | "general"
+  | "models"
+  | "providers"
+  | "permissions"
+  | "appearance"
+  | "shortcuts";
+
+export interface ToolRunEntry {
+  sessionId: string;
+  callId: string;
+  name: string;
+  status: "running" | "ok" | "error";
+  summary?: string;
+  ts: string;
+}
+
+export type TimelineItem =
+  | {
+      kind: "user";
+      id: string;
+      text: string;
+      files?: string[];
+      ts: string;
+    }
+  | {
+      kind: "assistant";
+      id: string;
+      turnId?: string;
+      text: string;
+      reasoning: string;
+      streaming: boolean;
+      ts: string;
+    }
+  | {
+      kind: "tool";
+      id: string;
+      callId: string;
+      name: string;
+      args: unknown;
+      status: "running" | "ok" | "error";
+      summary?: string;
+      blob?: string | null;
+      ts: string;
+    }
+  | {
+      kind: "approval";
+      id: string;
+      requestId: string;
+      tool: string;
+      args: unknown;
+      reason: string;
+      risk: RiskLevel;
+      resolution?: {
+        decision: ApprovalDecision;
+        scope: ApprovalScope;
+      };
+      submitting?: boolean;
+      ts: string;
+    }
+  | {
+      kind: "notice";
+      id: string;
+      level: "info" | "error";
+      message: string;
+      ts: string;
+    };
