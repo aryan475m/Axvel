@@ -1,0 +1,845 @@
+<script lang="ts">
+  import { getFileBadge, splitFilePath } from "../lib/fileIcons";
+  import { store } from "../lib/store.svelte";
+  import type { WorkbenchTab } from "../lib/types";
+  import CheckpointsPanel from "./CheckpointsPanel.svelte";
+  import DiffViewer from "./DiffViewer.svelte";
+  import FileViewerTab from "./FileViewerTab.svelte";
+  import HardwarePanel from "./HardwarePanel.svelte";
+  import SideQuestionTab from "./SideQuestionTab.svelte";
+
+  interface Props {
+    widthStyle?: string;
+  }
+
+  let { widthStyle = "" }: Props = $props();
+
+  let launcherQuery = $state("");
+
+  let activeTab = $derived(store.activeWorkbenchTab);
+
+  let diffCount = $derived.by(() => {
+    const gitCount = store.gitDiff?.files.length ?? 0;
+    const sessCount = store.activeSessionDiff?.files.length ?? 0;
+    return Math.max(gitCount, sessCount);
+  });
+
+  let cpCount = $derived(store.activeCheckpoints.length);
+
+  interface LauncherAction {
+    id: string;
+    label: string;
+    subtitle: string;
+    hint: string;
+    run: () => void;
+  }
+
+  let launcherActions = $derived.by<LauncherAction[]>(() => [
+    {
+      id: "review",
+      label: "Review",
+      subtitle: "Inspect diffs, stage hunks, and commit changes",
+      hint: diffCount > 0 ? `${diffCount} changed` : "Clean",
+      run: () => store.openDiffReview(),
+    },
+    {
+      id: "open_file",
+      label: "Open File",
+      subtitle: "Fuzzy-find and read any workspace file",
+      hint: "Ctrl+P",
+      run: () => store.openQuickOpen(),
+    },
+    {
+      id: "checkpoints",
+      label: "Checkpoints",
+      subtitle: "Browse snapshots and rewind code or chat",
+      hint: `${cpCount}`,
+      run: () => store.openCheckpoints(),
+    },
+    {
+      id: "side_question",
+      label: "Side Question",
+      subtitle: "Ask a side question without touching the main KV prefix",
+      hint: "Isolated",
+      run: () => store.openSideQuestion(),
+    },
+    {
+      id: "hardware",
+      label: "Hardware & Runtime",
+      subtitle: "CPU/GPU telemetry, sidecar runtime, and diagnostics",
+      hint: store.runtimeStatus?.state ?? "stopped",
+      run: () => store.openHardwareTab(),
+    },
+  ]);
+
+  let filteredActions = $derived.by(() => {
+    const q = launcherQuery.trim().toLowerCase();
+    if (!q) return launcherActions;
+    return launcherActions.filter(
+      (a) =>
+        a.label.toLowerCase().includes(q) ||
+        a.subtitle.toLowerCase().includes(q) ||
+        a.hint.toLowerCase().includes(q),
+    );
+  });
+
+  let matchingFiles = $derived.by(() => {
+    const q = launcherQuery.trim().toLowerCase();
+    if (!q) return [];
+    return store.workspaceFiles
+      .filter((f) => f.path.toLowerCase().includes(q))
+      .slice(0, 6);
+  });
+
+  let filteredTasks = $derived.by(() => {
+    const q = launcherQuery.trim().toLowerCase();
+    if (!q) return store.backgroundTasks;
+    return store.backgroundTasks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        t.kind.toLowerCase().includes(q) ||
+        (t.detail && t.detail.toLowerCase().includes(q)),
+    );
+  });
+
+  function tabBadgeCount(tab: WorkbenchTab): number | null {
+    if (tab.kind === "review" && diffCount > 0) return diffCount;
+    if (tab.kind === "checkpoints" && cpCount > 0) return cpCount;
+    return null;
+  }
+
+  function handleLauncherSearchInput(): void {
+    if (launcherQuery.trim().length > 0 && store.workspaceFiles.length === 0) {
+      void store.refreshWorkspaceFiles();
+    }
+  }
+</script>
+
+<aside
+  class="workbench"
+  class:expanded={store.workbenchExpanded}
+  style={store.workbenchExpanded ? "" : widthStyle}
+>
+  <div class="wb-header">
+    <div class="tab-strip" role="tablist" aria-label="Workbench tabs">
+      {#each store.workbenchTabs as tab (tab.id)}
+        {@const active = tab.id === activeTab.id}
+        {@const count = tabBadgeCount(tab)}
+        <div
+          class="wb-tab"
+          class:active
+          role="tab"
+          aria-selected={active}
+          tabindex={0}
+          onclick={() => store.selectWorkbenchTab(tab.id)}
+          onkeydown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              store.selectWorkbenchTab(tab.id);
+            }
+          }}
+          onauxclick={(e) => {
+            if (e.button === 1) {
+              e.preventDefault();
+              store.closeWorkbenchTab(tab.id);
+            }
+          }}
+        >
+          {#if tab.kind === "file" && tab.filePath}
+            {@const fb = getFileBadge(tab.filePath)}
+            <span class="tab-dot" style={`background: ${fb.color}`}></span>
+          {:else if tab.kind === "review"}
+            <span class="tab-kind mono">±</span>
+          {:else if tab.kind === "side_question"}
+            <span class="tab-kind mono">?</span>
+          {:else if tab.kind === "checkpoints"}
+            <span class="tab-kind mono">↺</span>
+          {:else if tab.kind === "hardware"}
+            <span class="tab-kind mono">◈</span>
+          {/if}
+
+          <span class="tab-title" title={tab.filePath ?? tab.title}>{tab.title}</span>
+
+          {#if count !== null}
+            <span class="tab-count mono">{count}</span>
+          {/if}
+
+          {#if store.workbenchTabs.length > 1 || tab.kind !== "launcher"}
+            <button
+              type="button"
+              class="tab-close"
+              title="Close tab"
+              aria-label={`Close ${tab.title}`}
+              onclick={(e) => {
+                e.stopPropagation();
+                store.closeWorkbenchTab(tab.id);
+              }}
+            >
+              ×
+            </button>
+          {/if}
+        </div>
+      {/each}
+
+      <button
+        type="button"
+        class="new-tab-btn"
+        title="Open Workbench Launcher tab"
+        aria-label="New Workbench tab"
+        onclick={() => store.openNewLauncherTab()}
+      >
+        +
+      </button>
+    </div>
+
+    <div class="wb-controls">
+      <button
+        type="button"
+        class="wb-ctrl-btn"
+        class:active={store.workbenchExpanded}
+        title={store.workbenchExpanded ? "Restore split view" : "Fullscreen expand"}
+        aria-label={store.workbenchExpanded ? "Restore split view" : "Fullscreen expand"}
+        onclick={() => store.toggleWorkbenchExpanded()}
+      >
+        {#if store.workbenchExpanded}
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              d="M6 2.5V6H2.5M10 2.5V6H13.5M6 13.5V10H2.5M10 13.5V10H13.5"
+              stroke="currentColor"
+              stroke-width="1.35"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        {:else}
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              d="M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10V13.5H6M13.5 10V13.5H10"
+              stroke="currentColor"
+              stroke-width="1.35"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        class="wb-ctrl-btn"
+        title="Close Workbench pane (Ctrl+I)"
+        aria-label="Close Workbench pane"
+        onclick={() => store.closeWorkbench()}
+      >
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path
+            d="M4 4L12 12M12 4L4 12"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+          />
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="wb-body">
+    {#if activeTab.kind === "review"}
+      <DiffViewer />
+    {:else if activeTab.kind === "file"}
+      <FileViewerTab filePath={activeTab.filePath ?? ""} />
+    {:else if activeTab.kind === "side_question"}
+      <SideQuestionTab tabId={activeTab.id} />
+    {:else if activeTab.kind === "checkpoints"}
+      <CheckpointsPanel />
+    {:else if activeTab.kind === "hardware"}
+      <HardwarePanel />
+    {:else}
+      <div class="launcher-scroll">
+        <div class="launcher-center">
+          <div class="launcher-head">
+            <div class="launcher-title">Workbench</div>
+            <div class="launcher-sub">
+              Review diffs, inspect project files, track background tasks, or ask a side question.
+            </div>
+          </div>
+
+          <div class="launcher-search">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.3" />
+              <path
+                d="M10.5 10.5L13.5 13.5"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linecap="round"
+              />
+            </svg>
+            <input
+              type="text"
+              bind:value={launcherQuery}
+              placeholder="Search files, actions, or commands…"
+              aria-label="Search Workbench"
+              oninput={handleLauncherSearchInput}
+              onkeydown={(e) => {
+                if (e.key === "Enter") {
+                  if (matchingFiles.length > 0) {
+                    store.openFileTab(matchingFiles[0].path);
+                  } else if (filteredActions.length > 0) {
+                    filteredActions[0].run();
+                  }
+                }
+              }}
+            />
+          </div>
+
+          {#if matchingFiles.length > 0}
+            <div class="launcher-section">
+              <div class="section-label">Matching Files</div>
+              <div class="action-card">
+                {#each matchingFiles as mf (mf.path)}
+                  {@const p = splitFilePath(mf.path)}
+                  {@const fb = getFileBadge(mf.path)}
+                  <button
+                    type="button"
+                    class="launcher-row"
+                    onclick={() => store.openFileTab(mf.path)}
+                  >
+                    <div class="row-left">
+                      <span class="file-dot" style={`background: ${fb.color}`}></span>
+                      <span class="row-title mono">{p.base}</span>
+                      {#if p.dir}
+                        <span class="row-sub mono">{p.dir}</span>
+                      {/if}
+                    </div>
+                    <span class="row-hint mono">Open</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+
+          <div class="launcher-section">
+            <div class="section-label">Actions</div>
+            <div class="action-card">
+              {#if filteredActions.length === 0}
+                <div class="empty-block">No matching actions.</div>
+              {:else}
+                {#each filteredActions as act (act.id)}
+                  <button type="button" class="launcher-row" onclick={act.run}>
+                    <div class="row-left-col">
+                      <span class="row-title">{act.label}</span>
+                      <span class="row-sub">{act.subtitle}</span>
+                    </div>
+                    <span class="row-hint mono">{act.hint}</span>
+                  </button>
+                {/each}
+              {/if}
+            </div>
+          </div>
+
+          <div class="launcher-section">
+            <div class="section-head-row">
+              <span class="section-label">Background Tasks</span>
+              <span class="task-count mono">{filteredTasks.length}</span>
+            </div>
+
+            <div class="tasks-list">
+              {#if filteredTasks.length === 0}
+                <div class="empty-block">No active or recent background tasks.</div>
+              {:else}
+                {#each filteredTasks as task (task.id)}
+                  <div class="task-row">
+                    <span
+                      class="task-dot"
+                      class:running={task.status === "running"}
+                      class:ok={task.status === "ok"}
+                      class:err={task.status === "error"}
+                    ></span>
+                    <div class="task-body">
+                      <div class="task-top">
+                        <span class="task-name mono">{task.title}</span>
+                        {#if task.cancellableId}
+                          <button
+                            type="button"
+                            class="task-cancel mono"
+                            onclick={() => void store.cancelDownload(task.cancellableId ?? "")}
+                          >
+                            Cancel
+                          </button>
+                        {:else}
+                          <span class="task-kind mono">{task.kind}</span>
+                        {/if}
+                      </div>
+                      {#if task.detail}
+                        <div class="task-detail">{task.detail}</div>
+                      {/if}
+                      {#if task.progressPct !== null && task.progressPct !== undefined}
+                        <div class="task-bar">
+                          <div class="task-fill" style={`width: ${task.progressPct}%`}></div>
+                        </div>
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              {/if}
+            </div>
+          </div>
+        </div>
+      </div>
+    {/if}
+  </div>
+</aside>
+
+<style>
+  .workbench {
+    min-width: 380px;
+    flex-shrink: 0;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-canvas);
+    border-radius: var(--radius-lg);
+    margin: 0 8px 8px 0;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .workbench.expanded {
+    flex: 1;
+    width: auto !important;
+    min-width: 0;
+    margin-left: 8px;
+  }
+
+  .wb-header {
+    height: 38px;
+    padding: 0 6px;
+    background: var(--bg-chrome);
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .tab-strip {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .tab-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .wb-tab {
+    height: 27px;
+    max-width: 190px;
+    padding: 0 8px 0 9px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+  }
+
+  .wb-tab:hover {
+    background: var(--bg-hover);
+    color: var(--text-secondary);
+  }
+
+  .wb-tab.active {
+    background: var(--bg-surface);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .tab-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .tab-kind {
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .wb-tab.active .tab-kind {
+    color: var(--text-secondary);
+  }
+
+  .tab-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tab-count {
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--bg-chrome);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .tab-close {
+    width: 16px;
+    height: 16px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    flex-shrink: 0;
+  }
+
+  .tab-close:hover {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  .new-tab-btn {
+    width: 24px;
+    height: 24px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 15px;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .new-tab-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .wb-controls {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .wb-ctrl-btn {
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+  }
+
+  .wb-ctrl-btn:hover,
+  .wb-ctrl-btn.active {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .wb-body {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Centered obsidian launcher */
+  .launcher-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 28px 20px;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+  }
+
+  .launcher-center {
+    width: 100%;
+    max-width: 480px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .launcher-head {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .launcher-title {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--text-primary);
+  }
+
+  .launcher-sub {
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
+  .launcher-search {
+    height: 38px;
+    padding: 0 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--text-muted);
+  }
+
+  .launcher-search input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13px;
+    outline: none;
+  }
+
+  .launcher-search input::placeholder {
+    color: var(--text-muted);
+  }
+
+  .launcher-section {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .section-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .section-label {
+    padding: 0 2px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .task-count {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .action-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .launcher-row {
+    padding: 8px 10px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    text-align: left;
+    transition: background-color 110ms ease;
+  }
+
+  .launcher-row:hover {
+    background: var(--bg-hover);
+  }
+
+  .row-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .row-left-col {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .file-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .row-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .row-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .row-hint {
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chrome);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .tasks-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .empty-block {
+    padding: 12px 10px;
+    font-size: 12px;
+    color: var(--text-muted);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+  }
+
+  .action-card .empty-block {
+    border: none;
+    background: transparent;
+  }
+
+  .task-row {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+  }
+
+  .task-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    margin-top: 5px;
+    flex-shrink: 0;
+  }
+
+  .task-dot.running {
+    background: var(--text-primary);
+  }
+
+  .task-dot.ok {
+    background: var(--status-ok);
+  }
+
+  .task-dot.err {
+    background: var(--status-err);
+  }
+
+  .task-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .task-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .task-name {
+    font-size: 12px;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .task-kind {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .task-cancel {
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    background: var(--bg-chrome);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    padding: 1px 6px;
+  }
+
+  .task-cancel:hover {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+
+  .task-detail {
+    font-size: 11px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .task-bar {
+    height: 3px;
+    border-radius: 999px;
+    background: var(--bg-chrome);
+    overflow: hidden;
+  }
+
+  .task-fill {
+    height: 100%;
+    background: var(--cta-bg);
+  }
+</style>

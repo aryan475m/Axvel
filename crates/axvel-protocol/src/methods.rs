@@ -719,6 +719,15 @@ pub struct FileDiffDto {
     pub removed: usize,
     /// Unified hunks.
     pub hunks: Vec<DiffHunkDto>,
+    /// Whether this file has staged changes in the Git index.
+    #[serde(default)]
+    pub staged: bool,
+    /// Whether this file has unstaged or untracked changes in the working tree.
+    #[serde(default)]
+    pub unstaged: bool,
+    /// Compact single-character Git status badge (`"M"`, `"A"`, `"D"`, `"?"`, `"R"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_status: Option<String>,
 }
 
 /// Aggregated diff summary and hunks returned by `checkpoint.diff`.
@@ -1603,6 +1612,252 @@ impl RpcMethod for GitWorktreeRemove {
     const METHOD: &'static str = "git.worktree.remove";
     type Params = GitWorktreeRemoveParams;
     type Result = AckResult;
+}
+
+/// `git.diff` RPC method.
+pub struct GitDiff;
+
+/// Parameters for `git.diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitDiffParams {
+    /// Workspace directory path.
+    pub workspace: PathBuf,
+}
+
+impl RpcMethod for GitDiff {
+    const METHOD: &'static str = "git.diff";
+    type Params = GitDiffParams;
+    type Result = SessionDiffResult;
+}
+
+/// `git.stage` RPC method.
+pub struct GitStage;
+
+/// Parameters for `git.stage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitStageParams {
+    /// Workspace directory path.
+    pub workspace: PathBuf,
+    /// Relative paths to stage or unstage.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Unstage instead of stage.
+    #[serde(default)]
+    pub unstage: bool,
+    /// Stage or unstage all changes in the repository.
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Result of `git.stage` and `git.revert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitStageResult {
+    /// Whether the operation succeeded.
+    pub ok: bool,
+    /// Updated Git repository status.
+    pub status: GitStatusResult,
+}
+
+impl RpcMethod for GitStage {
+    const METHOD: &'static str = "git.stage";
+    type Params = GitStageParams;
+    type Result = GitStageResult;
+}
+
+/// `git.revert` RPC method.
+pub struct GitRevert;
+
+/// Parameters for `git.revert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitRevertParams {
+    /// Workspace directory path.
+    pub workspace: PathBuf,
+    /// Relative paths to revert to `HEAD` (or remove if untracked).
+    pub paths: Vec<String>,
+}
+
+impl RpcMethod for GitRevert {
+    const METHOD: &'static str = "git.revert";
+    type Params = GitRevertParams;
+    type Result = GitStageResult;
+}
+
+/// `git.commit` RPC method.
+pub struct GitCommit;
+
+/// Parameters for `git.commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitCommitParams {
+    /// Workspace directory path.
+    pub workspace: PathBuf,
+    /// Commit message.
+    pub message: String,
+    /// Stage all modified/untracked changes before committing (`git add -A`).
+    #[serde(default)]
+    pub stage_all: bool,
+}
+
+/// Result of `git.commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitCommitResult {
+    /// Short OID of the created commit.
+    pub commit_oid: String,
+    /// First line of the commit message.
+    pub summary: String,
+    /// Updated Git repository status.
+    pub status: GitStatusResult,
+}
+
+impl RpcMethod for GitCommit {
+    const METHOD: &'static str = "git.commit";
+    type Params = GitCommitParams;
+    type Result = GitCommitResult;
+}
+
+// ---------------------------------------------------------------------------
+// workspace.*
+// ---------------------------------------------------------------------------
+
+/// `workspace.list_files` RPC method.
+pub struct WorkspaceListFiles;
+
+/// Parameters for `workspace.list_files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceListFilesParams {
+    /// Workspace root directory.
+    pub workspace: PathBuf,
+    /// Optional fuzzy/substring filter query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Maximum number of entries to return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// File entry returned by `workspace.list_files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceFileEntry {
+    /// Workspace-relative normalized path (`/` separators).
+    pub path: String,
+    /// File size in bytes.
+    pub size_bytes: u64,
+    /// Lowercase file extension, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
+}
+
+/// Result of `workspace.list_files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceListFilesResult {
+    /// Discovered workspace files.
+    pub files: Vec<WorkspaceFileEntry>,
+    /// Whether results were capped before exhausting the workspace.
+    pub truncated: bool,
+}
+
+impl RpcMethod for WorkspaceListFiles {
+    const METHOD: &'static str = "workspace.list_files";
+    type Params = WorkspaceListFilesParams;
+    type Result = WorkspaceListFilesResult;
+}
+
+/// `workspace.read_file` RPC method.
+pub struct WorkspaceReadFile;
+
+/// Parameters for `workspace.read_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceReadFileParams {
+    /// Workspace root directory.
+    pub workspace: PathBuf,
+    /// Target file path (relative to workspace or contained absolute path).
+    pub path: String,
+    /// Optional 1-based inclusive start line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    /// Optional 1-based inclusive end line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+}
+
+/// Result of `workspace.read_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceReadFileResult {
+    /// Normalized workspace-relative file path.
+    pub path: String,
+    /// UTF-8 file text (or requested line slice; empty when `binary == true`).
+    pub content: String,
+    /// Total lines in the read buffer.
+    pub total_lines: usize,
+    /// File size on disk in bytes.
+    pub size_bytes: u64,
+    /// Whether content was truncated at the server byte cap.
+    pub truncated: bool,
+    /// Whether the file appears to be binary.
+    pub binary: bool,
+    /// Detected language identifier for syntax highlighting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl RpcMethod for WorkspaceReadFile {
+    const METHOD: &'static str = "workspace.read_file";
+    type Params = WorkspaceReadFileParams;
+    type Result = WorkspaceReadFileResult;
+}
+
+// ---------------------------------------------------------------------------
+// side_question.*
+// ---------------------------------------------------------------------------
+
+/// Conversation turn inside an isolated `side_question.ask` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SideQuestionMessage {
+    /// Message role (`"user"` or `"assistant"`).
+    pub role: String,
+    /// Plain-text content.
+    pub content: String,
+}
+
+/// `side_question.ask` RPC method.
+pub struct SideQuestionAsk;
+
+/// Parameters for `side_question.ask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SideQuestionAskParams {
+    /// User prompt for the side question.
+    pub prompt: String,
+    /// Prior messages within this isolated side-question tab only.
+    #[serde(default)]
+    pub history: Vec<SideQuestionMessage>,
+    /// Optional provider/model override (`"endpoint_id::model"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Optional workspace path hint for lightweight context label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+}
+
+/// Result of `side_question.ask`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SideQuestionAskResult {
+    /// Assistant answer text.
+    pub answer: String,
+    /// Optional reasoning/thinking trace emitted by the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    /// Resolved model identifier.
+    pub model: String,
+    /// Resolved provider endpoint identifier.
+    pub provider_id: String,
+    /// Optional token usage payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+}
+
+impl RpcMethod for SideQuestionAsk {
+    const METHOD: &'static str = "side_question.ask";
+    type Params = SideQuestionAskParams;
+    type Result = SideQuestionAskResult;
 }
 
 // ---------------------------------------------------------------------------

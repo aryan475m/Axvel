@@ -127,12 +127,20 @@ pub fn diff_workspace_against_snapshot(
         }
         total_added += added;
         total_removed += removed;
+        let git_status = match status {
+            "added" => "A",
+            "deleted" => "D",
+            _ => "M",
+        };
         files.push(FileDiffDto {
             path: rel,
             status: status.to_owned(),
             added,
             removed,
             hunks,
+            staged: false,
+            unstaged: true,
+            git_status: Some(git_status.to_owned()),
         });
     }
 

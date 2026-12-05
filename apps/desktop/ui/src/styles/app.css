@@ -329,3 +329,37 @@ select:focus-visible {
   border-top: 1px solid var(--border-subtle);
   margin: 1em 0;
 }
+
+/* Lightweight syntax highlighting tokens for DiffViewer & FileViewerTab */
+.tok-kw {
+  color: #c4b5fd;
+}
+
+.tok-str {
+  color: #86efac;
+}
+
+.tok-num {
+  color: #fcd34d;
+}
+
+.tok-cmt {
+  color: #6b7280;
+  font-style: italic;
+}
+
+.tok-type {
+  color: #7dd3fc;
+}
+
+.tok-fn {
+  color: #f4f4f6;
+}
+
+.tok-key {
+  color: #93c5fd;
+}
+
+.tok-attr {
+  color: #fda4af;
+}

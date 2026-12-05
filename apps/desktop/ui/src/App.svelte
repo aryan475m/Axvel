@@ -2,26 +2,38 @@
   import { onDestroy, onMount } from "svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
   import Composer from "./components/Composer.svelte";
-  import InspectorDrawer from "./components/InspectorDrawer.svelte";
   import ModelsRuntimeView from "./components/ModelsRuntimeView.svelte";
+  import QuickOpenModal from "./components/QuickOpenModal.svelte";
   import SettingsModal from "./components/SettingsModal.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import SkillsMcpView from "./components/SkillsMcpView.svelte";
   import Timeline from "./components/Timeline.svelte";
   import Titlebar from "./components/Titlebar.svelte";
+  import WorkbenchPane from "./components/WorkbenchPane.svelte";
   import { store } from "./lib/store.svelte";
+
+  let splitEl: HTMLDivElement | undefined = $state();
+  let draggingSplit = $state(false);
 
   function handleGlobalKeydown(e: KeyboardEvent): void {
     const mod = e.ctrlKey || e.metaKey;
-    if (mod && e.key.toLowerCase() === "k") {
+    const key = e.key.toLowerCase();
+    if (mod && key === "k") {
       e.preventDefault();
       store.commandPaletteOpen = !store.commandPaletteOpen;
-    } else if (mod && e.key.toLowerCase() === "b") {
+    } else if (mod && key === "p") {
+      e.preventDefault();
+      if (store.quickOpenOpen) {
+        store.closeQuickOpen();
+      } else {
+        store.openQuickOpen();
+      }
+    } else if (mod && key === "b") {
       e.preventDefault();
       store.toggleSidebar();
-    } else if (mod && e.key.toLowerCase() === "i") {
+    } else if (mod && key === "i") {
       e.preventDefault();
-      store.toggleInspector();
+      store.toggleWorkbench();
     } else if (mod && e.key === ",") {
       e.preventDefault();
       if (store.settingsOpen) {
@@ -29,19 +41,61 @@
       } else {
         store.openSettings("general");
       }
-    } else if (mod && e.key.toLowerCase() === "n") {
+    } else if (mod && key === "n") {
       e.preventDefault();
       void store.createNewSession();
     } else if (e.key === "Escape") {
-      if (store.commandPaletteOpen) {
+      if (store.quickOpenOpen) {
+        store.closeQuickOpen();
+      } else if (store.commandPaletteOpen) {
         store.commandPaletteOpen = false;
       } else if (store.settingsOpen) {
         store.closeSettings();
-      } else if (store.inspectorExpanded) {
-        store.inspectorExpanded = false;
+      } else if (store.workbenchExpanded) {
+        store.workbenchExpanded = false;
       }
     }
   }
+
+  function startSplitDrag(e: PointerEvent): void {
+    if (!splitEl) return;
+    e.preventDefault();
+    draggingSplit = true;
+    const handle = e.currentTarget as HTMLElement;
+    handle.setPointerCapture(e.pointerId);
+
+    const onMove = (ev: PointerEvent) => {
+      if (!splitEl) return;
+      const rect = splitEl.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const minWb = 380;
+      const minMain = 320;
+      const rawWbPx = rect.right - ev.clientX;
+      const maxWb = Math.max(minWb, rect.width - minMain);
+      const clampedPx = Math.max(minWb, Math.min(maxWb, rawWbPx));
+      store.setWorkbenchWidthPct((clampedPx / rect.width) * 100);
+    };
+
+    const onEnd = (ev: PointerEvent) => {
+      draggingSplit = false;
+      try {
+        handle.releasePointerCapture(ev.pointerId);
+      } catch {
+        // Ignore if already released
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+  }
+
+  let workbenchWidthStyle = $derived(
+    `width: clamp(380px, ${store.workbenchWidthPct}%, calc(100% - 320px));`,
+  );
 
   onMount(() => {
     void store.init();
@@ -54,7 +108,7 @@
 
 <svelte:window onkeydown={handleGlobalKeydown} />
 
-<div class="workstation">
+<div class="workstation" class:dragging-split={draggingSplit}>
   <Titlebar />
 
   <div class="shell-body">
@@ -62,65 +116,82 @@
       <Sidebar />
     {/if}
 
-    {#if !(store.inspectorOpen && store.inspectorExpanded)}
-      <main
-        class="main-canvas"
-        class:sidebar-closed={!store.sidebarOpen}
-        class:inspector-open={store.inspectorOpen}
-      >
-        {#if !store.connection.connected && !store.connecting}
-          <div class="conn-banner" role="alert">
-            <div class="conn-msg">
-              <span class="conn-dot"></span>
-              <span>{store.connection.error ?? "Could not reach axveld daemon over IPC."}</span>
-            </div>
-            <button type="button" class="conn-retry" onclick={() => store.reconnect()}>
-              Reconnect
-            </button>
-          </div>
-        {/if}
-
-        {#if store.globalError}
-          <div class="err-banner mono" role="alert">
-            <span class="err-text">{store.globalError}</span>
-            <div class="err-actions">
-              {#if store.isConnectionIssue}
-                <button
-                  type="button"
-                  class="conn-retry"
-                  disabled={store.connecting}
-                  onclick={() => store.reconnect()}
-                >
-                  {store.connecting ? "Reconnecting…" : "Reconnect"}
-                </button>
-              {/if}
-              <button
-                type="button"
-                class="err-dismiss"
-                title="Dismiss error"
-                aria-label="Dismiss error"
-                onclick={() => store.clearError()}
-              >
-                ×
+    <div class="workspace-split" bind:this={splitEl}>
+      {#if !(store.workbenchOpen && store.workbenchExpanded)}
+        <main
+          class="main-canvas"
+          class:sidebar-closed={!store.sidebarOpen}
+          class:workbench-open={store.workbenchOpen}
+        >
+          {#if !store.connection.connected && !store.connecting}
+            <div class="conn-banner" role="alert">
+              <div class="conn-msg">
+                <span class="conn-dot"></span>
+                <span>{store.connection.error ?? "Could not reach axveld daemon over IPC."}</span>
+              </div>
+              <button type="button" class="conn-retry" onclick={() => store.reconnect()}>
+                Reconnect
               </button>
             </div>
-          </div>
-        {/if}
+          {/if}
 
-        {#if store.activeView === "skills_mcp"}
-          <SkillsMcpView />
-        {:else if store.activeView === "models_runtime"}
-          <ModelsRuntimeView />
-        {:else}
-          <Timeline />
-          <Composer />
-        {/if}
-      </main>
-    {/if}
+          {#if store.globalError}
+            <div class="err-banner mono" role="alert">
+              <span class="err-text">{store.globalError}</span>
+              <div class="err-actions">
+                {#if store.isConnectionIssue}
+                  <button
+                    type="button"
+                    class="conn-retry"
+                    disabled={store.connecting}
+                    onclick={() => store.reconnect()}
+                  >
+                    {store.connecting ? "Reconnecting…" : "Reconnect"}
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="err-dismiss"
+                  title="Dismiss error"
+                  aria-label="Dismiss error"
+                  onclick={() => store.clearError()}
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+          {/if}
 
-    {#if store.inspectorOpen}
-      <InspectorDrawer />
-    {/if}
+          {#if store.activeView === "skills_mcp"}
+            <SkillsMcpView />
+          {:else if store.activeView === "models_runtime"}
+            <ModelsRuntimeView />
+          {:else}
+            <Timeline />
+            <Composer />
+          {/if}
+        </main>
+      {/if}
+
+      {#if store.workbenchOpen && !store.workbenchExpanded}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          class="split-handle"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize Workbench pane"
+          title="Drag to resize · Double-click to reset (52%)"
+          onpointerdown={startSplitDrag}
+          ondblclick={() => store.setWorkbenchWidthPct(52)}
+        >
+          <span class="split-grip"></span>
+        </div>
+      {/if}
+
+      {#if store.workbenchOpen}
+        <WorkbenchPane widthStyle={workbenchWidthStyle} />
+      {/if}
+    </div>
   </div>
 
   {#if store.settingsOpen}
@@ -129,6 +200,10 @@
 
   {#if store.commandPaletteOpen}
     <CommandPalette />
+  {/if}
+
+  {#if store.quickOpenOpen}
+    <QuickOpenModal />
   {/if}
 </div>
 
@@ -143,10 +218,22 @@
     overflow: hidden;
   }
 
+  .workstation.dragging-split {
+    cursor: col-resize;
+  }
+
   .shell-body {
     flex: 1;
     min-height: 0;
     display: flex;
+  }
+
+  .workspace-split {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    align-items: stretch;
   }
 
   .main-canvas {
@@ -166,8 +253,32 @@
     margin-left: 8px;
   }
 
-  .main-canvas.inspector-open {
-    margin-right: 4px;
+  .main-canvas.workbench-open {
+    margin-right: 0;
+  }
+
+  .split-handle {
+    width: 8px;
+    flex-shrink: 0;
+    margin-bottom: 8px;
+    cursor: col-resize;
+    display: grid;
+    place-items: center;
+    touch-action: none;
+  }
+
+  .split-grip {
+    width: 2px;
+    height: 36px;
+    border-radius: 999px;
+    background: transparent;
+    transition: background-color 120ms ease, height 120ms ease;
+  }
+
+  .split-handle:hover .split-grip,
+  .workstation.dragging-split .split-grip {
+    height: 64px;
+    background: var(--border-strong);
   }
 
   .conn-banner {

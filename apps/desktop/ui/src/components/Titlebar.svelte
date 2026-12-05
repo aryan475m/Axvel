@@ -101,8 +101,8 @@
     <button
       type="button"
       class="telemetry-pill mono"
-      title="Toggle Hardware & Activity Inspector (Ctrl+I)"
-      onclick={() => store.toggleInspector()}
+      title="Open Hardware & Runtime in Workbench"
+      onclick={() => store.openHardwareTab()}
     >
       <span
         class="dot"
@@ -116,10 +116,10 @@
     <button
       type="button"
       class="icon-btn"
-      class:active={store.inspectorOpen}
-      title="Toggle Inspector Drawer (Ctrl+I)"
-      aria-label="Toggle Inspector Drawer"
-      onclick={() => store.toggleInspector()}
+      class:active={store.workbenchOpen}
+      title="Toggle Workbench Pane (Ctrl+I)"
+      aria-label="Toggle Workbench Pane"
+      onclick={() => store.toggleWorkbench()}
     >
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
         <rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.3" />

@@ -274,7 +274,11 @@
               <kbd class="kbd mono">Ctrl + B</kbd>
             </div>
             <div class="setting-row">
-              <div class="setting-info"><div class="setting-name">Toggle Inspector Drawer</div></div>
+              <div class="setting-info"><div class="setting-name">Quick Open File</div></div>
+              <kbd class="kbd mono">Ctrl + P</kbd>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info"><div class="setting-name">Toggle Workbench Pane</div></div>
               <kbd class="kbd mono">Ctrl + I</kbd>
             </div>
             <div class="setting-row">

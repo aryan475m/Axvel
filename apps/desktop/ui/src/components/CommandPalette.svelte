@@ -39,11 +39,24 @@
         run: () => store.toggleSidebar(),
       },
       {
-        id: "toggle-inspector",
-        label: store.inspectorOpen ? "Hide Inspector Drawer" : "Show Inspector Drawer",
+        id: "open-file",
+        label: "Open File in Workbench…",
+        group: "Actions",
+        hint: "Ctrl+P",
+        run: () => store.openQuickOpen(),
+      },
+      {
+        id: "toggle-workbench",
+        label: store.workbenchOpen ? "Hide Workbench Pane" : "Show Workbench Pane",
         group: "Actions",
         hint: "Ctrl+I",
-        run: () => store.toggleInspector(),
+        run: () => store.toggleWorkbench(),
+      },
+      {
+        id: "side-question",
+        label: "Ask Isolated Side Question",
+        group: "Actions",
+        run: () => store.openSideQuestion(true),
       },
       {
         id: "mode-auto",
@@ -68,6 +81,12 @@
         label: "Open Checkpoints Timeline",
         group: "Navigation",
         run: () => store.openCheckpoints(),
+      },
+      {
+        id: "hardware-runtime",
+        label: "Open Hardware & Telemetry",
+        group: "Navigation",
+        run: () => store.openHardwareTab(),
       },
       {
         id: "models-runtime",

@@ -1,7 +1,9 @@
 import {
+  askSideQuestion,
   attachGitWorktree,
   cancelModelDownload,
   cancelTurn,
+  commitGitChanges,
   connectEventStream,
   createCheckpoint,
   createGitWorktree,
@@ -11,6 +13,7 @@ import {
   fetchCheckpointDiff,
   fetchCheckpoints,
   fetchDoctor,
+  fetchGitDiff,
   fetchGitStatus,
   fetchGitWorktrees,
   fetchHardwareSnapshot,
@@ -31,6 +34,7 @@ import {
   getWorkspaceGitBranch,
   isConnectionError,
   listSessions,
+  listWorkspaceFiles,
   onConnectionStatusChange,
   pickFileRef,
   pickGgufFiles,
@@ -45,10 +49,12 @@ import {
   respondApproval,
   restartMcpServer,
   restartRuntime,
+  revertGitFiles,
   rewindTurn,
   scanLocalModels,
   setPolicy,
   setProviderRouting,
+  stageGitFiles,
   startModelDownload,
   startRuntime,
   stopRuntime,
@@ -58,6 +64,7 @@ import {
   updateSession,
   upsertProvider,
 } from "./ipc";
+import { splitFilePath } from "./fileIcons";
 import type {
   ApprovalDecision,
   ApprovalRequestedData,
@@ -77,7 +84,6 @@ import type {
   GitWorktreeDto,
   HardwareSnapshot,
   HardwareTelemetry,
-  InspectorTab,
   InstalledModelDto,
   MainView,
   McpServerDto,
@@ -97,6 +103,8 @@ import type {
   SessionMode,
   SessionSummary,
   SettingsTab,
+  SideQuestionMessage,
+  SideQuestionTabState,
   SkillPointerDto,
   TaskUpdatedData,
   TimelineItem,
@@ -105,10 +113,15 @@ import type {
   ToolStartedData,
   TurnFailedData,
   TurnStartedData,
+  WorkbenchTab,
+  WorkbenchTabKind,
+  WorkspaceFileEntry,
 } from "./types";
 
 const PINNED_STORAGE_KEY = "axvel.pinned_sessions.v1";
 const DENSITY_STORAGE_KEY = "axvel.ui_density.v1";
+const WORKBENCH_WIDTH_STORAGE_KEY = "axvel.workbench_width_pct.v1";
+const RECENT_FILES_STORAGE_KEY = "axvel.recent_files.v1";
 
 let nextLocalId = 1;
 function uid(prefix: string): string {
@@ -133,6 +146,26 @@ function loadDensity(): "comfortable" | "compact" {
   return val === "compact" ? "compact" : "comfortable";
 }
 
+function loadWorkbenchWidthPct(): number {
+  if (typeof localStorage === "undefined") return 52;
+  const raw = Number(localStorage.getItem(WORKBENCH_WIDTH_STORAGE_KEY));
+  if (!Number.isFinite(raw) || raw < 25 || raw > 80) return 52;
+  return raw;
+}
+
+function loadRecentFiles(): string[] {
+  if (typeof localStorage === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(RECENT_FILES_STORAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === "string").slice(0, 30)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 function toUiMode(mode: SessionMode): "auto" | "plan" {
   return mode === "plan" ? "plan" : "auto";
 }
@@ -148,9 +181,14 @@ class AxvelStore {
 
   /* Shell layout & overlays */
   sidebarOpen = $state(true);
-  inspectorOpen = $state(false);
-  inspectorTab = $state<InspectorTab>("overview");
-  inspectorExpanded = $state(false);
+  workbenchOpen = $state(false);
+  workbenchExpanded = $state(false);
+  workbenchWidthPct = $state<number>(loadWorkbenchWidthPct());
+  workbenchTabs = $state<WorkbenchTab[]>([
+    { id: "tab_launcher", kind: "launcher", title: "Workbench" },
+  ]);
+  activeWorkbenchTabId = $state<string>("tab_launcher");
+  quickOpenOpen = $state(false);
   activeView = $state<MainView>("session");
   settingsOpen = $state(false);
   settingsTab = $state<SettingsTab>("general");
@@ -162,7 +200,13 @@ class AxvelStore {
   activeWorkspace = $state<string>("");
   gitBranch = $state<string | null>(null);
   gitStatus = $state<GitStatusResult | null>(null);
+  gitDiff = $state<SessionDiffResult | null>(null);
   worktrees = $state<GitWorktreeDto[]>([]);
+  workspaceFiles = $state<WorkspaceFileEntry[]>([]);
+  workspaceFilesTruncated = $state(false);
+  workspaceFilesLoading = $state(false);
+  recentFiles = $state<string[]>(loadRecentFiles());
+  sideQuestions = $state<Record<string, SideQuestionTabState>>({});
   sessions = $state<SessionSummary[]>([]);
   activeSessionId = $state<string | null>(null);
   pinnedSessionIds = $state<string[]>(loadPinned());
@@ -215,6 +259,12 @@ class AxvelStore {
 
   activeSession = $derived.by(
     () => this.sessions.find((s) => s.id === this.activeSessionId) ?? null,
+  );
+
+  activeWorkbenchTab = $derived.by<WorkbenchTab>(
+    () =>
+      this.workbenchTabs.find((t) => t.id === this.activeWorkbenchTabId) ??
+      this.workbenchTabs[0] ?? { id: "tab_launcher", kind: "launcher", title: "Workbench" },
   );
 
   workspaceSessions = $derived.by(() => {
@@ -614,31 +664,205 @@ class AxvelStore {
     this.sidebarOpen = !this.sidebarOpen;
   }
 
-  toggleInspector(): void {
-    this.inspectorOpen = !this.inspectorOpen;
-    if (this.inspectorOpen && this.activeSessionId) {
-      void this.refreshSessionDiff();
-      void this.refreshCheckpoints();
+  toggleWorkbench(): void {
+    this.workbenchOpen = !this.workbenchOpen;
+    if (this.workbenchOpen) {
+      const tab = this.activeWorkbenchTab;
+      if (tab.kind === "review") {
+        void this.refreshReviewDiff();
+      } else if (tab.kind === "checkpoints" && this.activeSessionId) {
+        void this.refreshCheckpoints();
+      } else if (tab.kind === "hardware") {
+        void this.refreshTelemetry();
+      }
     }
   }
 
-  toggleInspectorExpanded(): void {
-    this.inspectorExpanded = !this.inspectorExpanded;
+  closeWorkbench(): void {
+    this.workbenchOpen = false;
+    this.workbenchExpanded = false;
+  }
+
+  toggleWorkbenchExpanded(): void {
+    if (!this.workbenchOpen) {
+      this.workbenchOpen = true;
+    }
+    this.workbenchExpanded = !this.workbenchExpanded;
+  }
+
+  setWorkbenchWidthPct(pct: number): void {
+    const clamped = Math.max(25, Math.min(80, Math.round(pct * 10) / 10));
+    this.workbenchWidthPct = clamped;
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(WORKBENCH_WIDTH_STORAGE_KEY, String(clamped));
+    }
+  }
+
+  private ensureWorkbenchTab(
+    kind: WorkbenchTabKind,
+    title: string,
+    opts?: { filePath?: string; forceNew?: boolean },
+  ): WorkbenchTab {
+    const existing = opts?.forceNew
+      ? undefined
+      : this.workbenchTabs.find((t) =>
+          kind === "file" ? t.kind === "file" && t.filePath === opts?.filePath : t.kind === kind,
+        );
+    if (existing) {
+      this.activeWorkbenchTabId = existing.id;
+      this.workbenchOpen = true;
+      return existing;
+    }
+
+    const tab: WorkbenchTab = {
+      id: uid("wbtab"),
+      kind,
+      title,
+      filePath: opts?.filePath,
+    };
+
+    // If the currently active tab is a clean launcher tab and not forced new, replace it or append
+    const active = this.activeWorkbenchTab;
+    if (!opts?.forceNew && active.kind === "launcher" && this.workbenchTabs.length === 1) {
+      this.workbenchTabs = [tab];
+    } else {
+      this.workbenchTabs = [...this.workbenchTabs, tab];
+    }
+    this.activeWorkbenchTabId = tab.id;
+    this.workbenchOpen = true;
+    return tab;
+  }
+
+  openNewLauncherTab(): void {
+    const existingLauncher = this.workbenchTabs.find((t) => t.kind === "launcher");
+    if (existingLauncher) {
+      this.activeWorkbenchTabId = existingLauncher.id;
+      this.workbenchOpen = true;
+      return;
+    }
+    const tab: WorkbenchTab = {
+      id: uid("wbtab"),
+      kind: "launcher",
+      title: "Workbench",
+    };
+    this.workbenchTabs = [...this.workbenchTabs, tab];
+    this.activeWorkbenchTabId = tab.id;
+    this.workbenchOpen = true;
+  }
+
+  selectWorkbenchTab(tabId: string): void {
+    const found = this.workbenchTabs.find((t) => t.id === tabId);
+    if (!found) return;
+    this.activeWorkbenchTabId = tabId;
+    this.workbenchOpen = true;
+    if (found.kind === "review") {
+      void this.refreshReviewDiff();
+    } else if (found.kind === "checkpoints" && this.activeSessionId) {
+      void this.refreshCheckpoints();
+    } else if (found.kind === "hardware") {
+      void this.refreshTelemetry();
+    }
+  }
+
+  closeWorkbenchTab(tabId: string): void {
+    const idx = this.workbenchTabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const target = this.workbenchTabs[idx];
+    const remaining = this.workbenchTabs.filter((t) => t.id !== tabId);
+
+    if (target.kind === "side_question") {
+      const nextSq = { ...this.sideQuestions };
+      delete nextSq[tabId];
+      this.sideQuestions = nextSq;
+    }
+
+    if (remaining.length === 0) {
+      const launcher: WorkbenchTab = {
+        id: uid("wbtab"),
+        kind: "launcher",
+        title: "Workbench",
+      };
+      this.workbenchTabs = [launcher];
+      this.activeWorkbenchTabId = launcher.id;
+      return;
+    }
+
+    this.workbenchTabs = remaining;
+    if (this.activeWorkbenchTabId === tabId) {
+      const nextIdx = Math.min(idx, remaining.length - 1);
+      this.activeWorkbenchTabId = remaining[nextIdx].id;
+    }
   }
 
   openDiffReview(): void {
-    this.inspectorOpen = true;
-    this.inspectorTab = "diff";
-    if (this.activeSessionId) {
-      void this.refreshSessionDiff();
-    }
+    this.ensureWorkbenchTab("review", "Review");
+    void this.refreshReviewDiff();
   }
 
   openCheckpoints(): void {
-    this.inspectorOpen = true;
-    this.inspectorTab = "checkpoints";
+    this.ensureWorkbenchTab("checkpoints", "Checkpoints");
     if (this.activeSessionId) {
       void this.refreshCheckpoints();
+    }
+  }
+
+  openHardwareTab(): void {
+    this.ensureWorkbenchTab("hardware", "Hardware");
+    if (this.connection.connected) {
+      void this.refreshTelemetry();
+    }
+  }
+
+  openSideQuestion(forceNew = false): void {
+    const tab = this.ensureWorkbenchTab("side_question", "Side Question", { forceNew });
+    if (!this.sideQuestions[tab.id]) {
+      this.sideQuestions = {
+        ...this.sideQuestions,
+        [tab.id]: { messages: [], profile: null, busy: false },
+      };
+    }
+  }
+
+  openFileTab(filePath: string): void {
+    const clean = filePath.trim();
+    if (!clean) return;
+    const { base } = splitFilePath(clean);
+    this.recordRecentFile(clean);
+    this.ensureWorkbenchTab("file", base || clean, { filePath: clean });
+  }
+
+  private recordRecentFile(filePath: string): void {
+    const next = [filePath, ...this.recentFiles.filter((f) => f !== filePath)].slice(0, 30);
+    this.recentFiles = next;
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(RECENT_FILES_STORAGE_KEY, JSON.stringify(next));
+    }
+  }
+
+  openQuickOpen(): void {
+    this.quickOpenOpen = true;
+    void this.refreshWorkspaceFiles();
+  }
+
+  closeQuickOpen(): void {
+    this.quickOpenOpen = false;
+  }
+
+  async refreshWorkspaceFiles(query?: string): Promise<void> {
+    if (!this.activeWorkspace || !this.connection.connected) return;
+    this.workspaceFilesLoading = true;
+    try {
+      const res = await listWorkspaceFiles({
+        workspace: this.activeWorkspace,
+        query: query?.trim() || undefined,
+        limit: 2000,
+      });
+      this.workspaceFiles = res.files;
+      this.workspaceFilesTruncated = res.truncated;
+    } catch {
+      // Ignore transient errors
+    } finally {
+      this.workspaceFilesLoading = false;
     }
   }
 
@@ -739,7 +963,10 @@ class AxvelStore {
       this.refreshModelsAndRuntime(),
     ]);
     if (this.activeWorkspace) {
-      await this.refreshGitState(this.activeWorkspace);
+      await Promise.all([
+        this.refreshGitState(this.activeWorkspace),
+        this.refreshGitDiff(this.activeWorkspace),
+      ]);
     }
     if (this.activeSessionId) {
       await Promise.all([
@@ -1090,6 +1317,191 @@ class AxvelStore {
     this.gitBranch = await getWorkspaceGitBranch(path).catch(() => null);
   }
 
+  async refreshGitDiff(workspace?: string): Promise<void> {
+    const ws = workspace ?? this.activeWorkspace;
+    if (!ws || !this.connection.connected) return;
+    try {
+      this.gitDiff = await fetchGitDiff(ws);
+    } catch {
+      // Ignore transient git diff errors
+    }
+  }
+
+  async refreshReviewDiff(): Promise<void> {
+    await Promise.all([
+      this.refreshGitDiff(),
+      this.activeSessionId ? this.refreshSessionDiff(this.activeSessionId) : Promise.resolve(),
+      this.activeWorkspace ? this.refreshGitState(this.activeWorkspace) : Promise.resolve(),
+    ]);
+  }
+
+  async stageFiles(paths: string[], unstage = false): Promise<void> {
+    if (!this.activeWorkspace || !this.connection.connected || paths.length === 0) return;
+    const res = await stageGitFiles({
+      workspace: this.activeWorkspace,
+      paths,
+      unstage,
+      all: false,
+    });
+    this.gitStatus = res.status;
+    await this.refreshReviewDiff();
+  }
+
+  async stageAllFiles(unstage = false): Promise<void> {
+    if (!this.activeWorkspace || !this.connection.connected) return;
+    const res = await stageGitFiles({
+      workspace: this.activeWorkspace,
+      paths: [],
+      unstage,
+      all: true,
+    });
+    this.gitStatus = res.status;
+    await this.refreshReviewDiff();
+  }
+
+  async revertFile(path: string): Promise<void> {
+    if (!this.activeWorkspace || !this.connection.connected || !path) return;
+    const res = await revertGitFiles({
+      workspace: this.activeWorkspace,
+      paths: [path],
+    });
+    this.gitStatus = res.status;
+    await this.refreshReviewDiff();
+  }
+
+  async commitChanges(
+    message: string,
+    stageAll = false,
+  ): Promise<{ commit_oid: string; summary: string }> {
+    if (!this.activeWorkspace || !this.connection.connected) {
+      throw new Error("No active workspace or daemon connection.");
+    }
+    const res = await commitGitChanges({
+      workspace: this.activeWorkspace,
+      message,
+      stageAll,
+    });
+    this.gitStatus = res.status;
+    await this.refreshReviewDiff();
+    return { commit_oid: res.commit_oid, summary: res.summary };
+  }
+
+  setSideQuestionProfile(tabId: string, profile: string | null): void {
+    const cur = this.sideQuestions[tabId] ?? { messages: [], profile: null, busy: false };
+    this.sideQuestions = {
+      ...this.sideQuestions,
+      [tabId]: { ...cur, profile },
+    };
+  }
+
+  clearSideQuestion(tabId: string): void {
+    const cur = this.sideQuestions[tabId] ?? { messages: [], profile: null, busy: false };
+    this.sideQuestions = {
+      ...this.sideQuestions,
+      [tabId]: { ...cur, messages: [], busy: false },
+    };
+  }
+
+  async sendSideQuestion(tabId: string, rawPrompt: string): Promise<void> {
+    const prompt = rawPrompt.trim();
+    if (!prompt) return;
+
+    if (!this.connection.connected) {
+      const ok = await this.recoverConnection();
+      if (!ok) {
+        const cur = this.sideQuestions[tabId] ?? { messages: [], profile: null, busy: false };
+        this.sideQuestions = {
+          ...this.sideQuestions,
+          [tabId]: {
+            ...cur,
+            messages: [
+              ...cur.messages,
+              {
+                id: uid("sq_err"),
+                role: "error",
+                content: this.connection.error ?? "Not connected to axveld daemon.",
+                ts: new Date().toISOString(),
+              },
+            ],
+          },
+        };
+        return;
+      }
+    }
+
+    const cur = this.sideQuestions[tabId] ?? { messages: [], profile: null, busy: false };
+    if (cur.busy) return;
+
+    const history: SideQuestionMessage[] = cur.messages
+      .filter((m): m is typeof m & { role: "user" | "assistant" } =>
+        m.role === "user" || m.role === "assistant",
+      )
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    const userMsg = {
+      id: uid("sq_u"),
+      role: "user" as const,
+      content: prompt,
+      ts: new Date().toISOString(),
+    };
+
+    this.sideQuestions = {
+      ...this.sideQuestions,
+      [tabId]: {
+        ...cur,
+        busy: true,
+        messages: [...cur.messages, userMsg],
+      },
+    };
+
+    try {
+      const profileToUse = cur.profile ?? this.selectedProfile ?? null;
+      const res = await askSideQuestion({
+        prompt,
+        history,
+        profile: profileToUse,
+        workspace: this.activeWorkspace || null,
+      });
+      const latest = this.sideQuestions[tabId] ?? { messages: [userMsg], profile: cur.profile, busy: false };
+      this.sideQuestions = {
+        ...this.sideQuestions,
+        [tabId]: {
+          ...latest,
+          busy: false,
+          messages: [
+            ...latest.messages,
+            {
+              id: uid("sq_a"),
+              role: "assistant",
+              content: res.answer,
+              reasoning: res.reasoning ?? null,
+              model: res.model,
+              ts: new Date().toISOString(),
+            },
+          ],
+        },
+      };
+    } catch (err) {
+      const latest = this.sideQuestions[tabId] ?? { messages: [userMsg], profile: cur.profile, busy: false };
+      this.sideQuestions = {
+        ...this.sideQuestions,
+        [tabId]: {
+          ...latest,
+          busy: false,
+          messages: [
+            ...latest.messages,
+            {
+              id: uid("sq_err"),
+              role: "error",
+              content: formatErr(err),
+              ts: new Date().toISOString(),
+            },
+          ],
+        },
+      };
+    }
+  }
+
   async createAndAttachWorktree(branch: string, baseRef?: string): Promise<void> {
     if (!this.connection.connected || !this.activeWorkspace) return;
     const res = await createGitWorktree({
@@ -1246,7 +1658,9 @@ class AxvelStore {
   setActiveWorkspace(path: string): void {
     this.addWorkspace(path);
     this.activeWorkspace = path;
+    this.workspaceFiles = [];
     void this.refreshGitState(path);
+    void this.refreshGitDiff(path);
     const first = this.workspaceSessions[0] ?? null;
     this.activeSessionId = first ? first.id : null;
     if (first) {
@@ -1590,6 +2004,7 @@ class AxvelStore {
           );
           if (found.kind === "tool" && (found.name === "edit_file" || found.name === "write_file")) {
             void this.refreshSessionDiff(sessionId);
+            void this.refreshGitDiff();
           }
         }
         break;
@@ -1624,6 +2039,7 @@ class AxvelStore {
         void this.refreshCheckpoints(sessionId);
         if (this.activeWorkspace) {
           void this.refreshGitState(this.activeWorkspace);
+          void this.refreshGitDiff(this.activeWorkspace);
         }
         break;
       }

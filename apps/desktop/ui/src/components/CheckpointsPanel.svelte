@@ -143,6 +143,7 @@
     gap: 10px;
     flex: 1;
     min-height: 0;
+    padding: 14px 16px;
   }
 
   .cp-toolbar {

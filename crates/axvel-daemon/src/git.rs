@@ -1,7 +1,7 @@
 //! Git status, worktree lifecycle, and working-tree diff helpers for `axvel-daemon`.
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use axvel_agent::build_hunks;
@@ -335,36 +335,106 @@ pub async fn git_worktree_remove(
     Ok(())
 }
 
-/// Compute unified diffs of the current Git working tree relative to `HEAD` (used as fallback when
-/// a session has no checkpoint snapshots yet).
+#[derive(Debug, Clone, Copy)]
+struct PorcelainFlags {
+    staged: bool,
+    unstaged: bool,
+    badge: &'static str,
+}
+
+fn validate_git_rel_path(raw: &str) -> Result<String, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(DaemonError::Git(format!("invalid repository path '{raw}'")));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(DaemonError::Git(format!(
+                    "path traversal or absolute path rejected: '{raw}'"
+                )));
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+async fn has_git_head(workspace: &Path) -> bool {
+    run_git(workspace, &["rev-parse", "--verify", "HEAD"])
+        .await
+        .is_ok_and(|o| o.status.success())
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    let target = raw.split(" -> ").last().unwrap_or(raw).trim();
+    target.trim_matches('"').replace('\\', "/")
+}
+
+fn classify_porcelain_xy(x: char, y: char) -> PorcelainFlags {
+    if x == '?' && y == '?' {
+        return PorcelainFlags {
+            staged: false,
+            unstaged: true,
+            badge: "?",
+        };
+    }
+    let staged = x != ' ' && x != '?';
+    let unstaged = y != ' ';
+    let badge = if x == 'R' || y == 'R' {
+        "R"
+    } else if x == 'A' || y == 'A' {
+        "A"
+    } else if x == 'D' || y == 'D' {
+        "D"
+    } else {
+        "M"
+    };
+    PorcelainFlags {
+        staged,
+        unstaged,
+        badge,
+    }
+}
+
+/// Compute unified diffs of the current Git working tree relative to `HEAD` (with per-file
+/// staged/unstaged flags and status badges).
 pub async fn git_working_tree_diff(workspace: &Path) -> Result<SessionDiffResult, DaemonError> {
     let status = git_status(workspace).await;
     if !status.is_repo || !status.dirty {
         return Ok(SessionDiffResult::default());
     }
 
-    let raw = run_git_ok(workspace, &["status", "--porcelain"]).await?;
-    let mut paths = BTreeSet::new();
+    let raw = run_git_ok(workspace, &["status", "--porcelain=v1", "-uall"]).await?;
+    let mut entries: BTreeMap<String, PorcelainFlags> = BTreeMap::new();
     for line in raw.lines() {
         if line.len() < 4 {
             continue;
         }
-        let path_part = line[3..].trim();
-        let target = path_part
-            .split(" -> ")
-            .last()
-            .unwrap_or(path_part)
-            .trim_matches('"');
-        if !target.is_empty() {
-            paths.insert(target.to_owned());
+        let mut chars = line.chars();
+        let x = chars.next().unwrap_or(' ');
+        let y = chars.next().unwrap_or(' ');
+        let path_part = &line[3..];
+        let target = unquote_git_path(path_part);
+        if target.is_empty() {
+            continue;
         }
+        let flags = classify_porcelain_xy(x, y);
+        entries
+            .entry(target)
+            .and_modify(|prev| {
+                prev.staged = prev.staged || flags.staged;
+                prev.unstaged = prev.unstaged || flags.unstaged;
+            })
+            .or_insert(flags);
     }
 
     let mut files = Vec::new();
     let mut total_added = 0_usize;
     let mut total_removed = 0_usize;
 
-    for rel in paths.into_iter().take(64) {
+    for (rel, flags) in entries.into_iter().take(64) {
         let head_spec = format!("HEAD:{rel}");
         let old_out = run_git(workspace, &["show", &head_spec]).await.ok();
         let old_text = old_out
@@ -390,7 +460,7 @@ pub async fn git_working_tree_diff(workspace: &Path) -> Result<SessionDiffResult
         };
 
         let (hunks, added, removed) = build_hunks(&old_s, &new_s);
-        if added == 0 && removed == 0 {
+        if added == 0 && removed == 0 && status_label == "modified" {
             continue;
         }
         total_added += added;
@@ -401,6 +471,9 @@ pub async fn git_working_tree_diff(workspace: &Path) -> Result<SessionDiffResult
             added,
             removed,
             hunks,
+            staged: flags.staged,
+            unstaged: flags.unstaged,
+            git_status: Some(flags.badge.to_owned()),
         });
     }
 
@@ -411,6 +484,142 @@ pub async fn git_working_tree_diff(workspace: &Path) -> Result<SessionDiffResult
     })
 }
 
+/// Stage or unstage specific files (or all changes) in the Git repository at `workspace`.
+pub async fn git_stage(
+    workspace: &Path,
+    paths: &[String],
+    unstage: bool,
+    all: bool,
+) -> Result<GitStatusResult, DaemonError> {
+    let status = git_status(workspace).await;
+    if !status.is_repo {
+        return Err(DaemonError::Git(format!(
+            "'{}' is not inside a Git repository",
+            workspace.display()
+        )));
+    }
+
+    let validated: Vec<String> = paths
+        .iter()
+        .map(|p| validate_git_rel_path(p))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let head_exists = has_git_head(workspace).await;
+
+    if unstage {
+        if all || validated.is_empty() {
+            if head_exists {
+                run_git_ok(workspace, &["reset", "--quiet", "HEAD", "--"]).await?;
+            } else {
+                let _ = run_git(workspace, &["rm", "--cached", "-r", "--quiet", "--", "."]).await?;
+            }
+        } else if head_exists {
+            let mut args = vec!["reset", "--quiet", "HEAD", "--"];
+            for p in &validated {
+                args.push(p.as_str());
+            }
+            run_git_ok(workspace, &args).await?;
+        } else {
+            let mut args = vec!["rm", "--cached", "--quiet", "--"];
+            for p in &validated {
+                args.push(p.as_str());
+            }
+            run_git_ok(workspace, &args).await?;
+        }
+    } else if all || validated.is_empty() {
+        run_git_ok(workspace, &["add", "-A"]).await?;
+    } else {
+        let mut args = vec!["add", "--"];
+        for p in &validated {
+            args.push(p.as_str());
+        }
+        run_git_ok(workspace, &args).await?;
+    }
+
+    Ok(git_status(workspace).await)
+}
+
+/// Revert working-tree and index changes for `paths` back to `HEAD` (or delete untracked files).
+pub async fn git_revert(
+    workspace: &Path,
+    paths: &[String],
+) -> Result<GitStatusResult, DaemonError> {
+    let status = git_status(workspace).await;
+    if !status.is_repo {
+        return Err(DaemonError::Git(format!(
+            "'{}' is not inside a Git repository",
+            workspace.display()
+        )));
+    }
+    if paths.is_empty() {
+        return Err(DaemonError::Git(
+            "git.revert requires at least one relative path".into(),
+        ));
+    }
+
+    let validated: Vec<String> = paths
+        .iter()
+        .map(|p| validate_git_rel_path(p))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let head_exists = has_git_head(workspace).await;
+    for rel in &validated {
+        let tracked = run_git(workspace, &["ls-files", "--error-unmatch", "--", rel])
+            .await
+            .is_ok_and(|o| o.status.success());
+
+        if tracked {
+            if head_exists {
+                let co = run_git(workspace, &["checkout", "HEAD", "--", rel]).await?;
+                if !co.status.success() {
+                    run_git_ok(workspace, &["rm", "-f", "--", rel]).await?;
+                }
+            } else {
+                run_git_ok(workspace, &["rm", "-f", "--", rel]).await?;
+            }
+        } else {
+            let contained = axvel_code::resolve_contained_path(workspace, Path::new(rel))?;
+            if contained.is_file() {
+                tokio::fs::remove_file(&contained).await?;
+            }
+        }
+    }
+
+    Ok(git_status(workspace).await)
+}
+
+/// Create a Git commit in `workspace`, optionally staging all changes first.
+pub async fn git_commit(
+    workspace: &Path,
+    message: &str,
+    stage_all: bool,
+) -> Result<(String, String, GitStatusResult), DaemonError> {
+    let status = git_status(workspace).await;
+    if !status.is_repo {
+        return Err(DaemonError::Git(format!(
+            "'{}' is not inside a Git repository",
+            workspace.display()
+        )));
+    }
+
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err(DaemonError::Git("commit message must not be empty".into()));
+    }
+
+    if stage_all {
+        run_git_ok(workspace, &["add", "-A"]).await?;
+    }
+
+    run_git_ok(workspace, &["commit", "-m", trimmed]).await?;
+    let oid = run_git_ok(workspace, &["rev-parse", "--short", "HEAD"])
+        .await?
+        .trim()
+        .to_owned();
+    let summary = trimmed.lines().next().unwrap_or(trimmed).to_owned();
+    Ok((oid, summary, git_status(workspace).await))
+}
+
 fn resolve_rel_path(base: &Path, raw: &str) -> PathBuf {
     let p = PathBuf::from(raw);
     if p.is_absolute() { p } else { base.join(p) }
@@ -418,4 +627,121 @@ fn resolve_rel_path(base: &Path, raw: &str) -> PathBuf {
 
 fn canonical_or_raw(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn init_git_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("git cmd");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "user.email", "test@axvel.local"]);
+        run(&["config", "user.name", "Axvel Test"]);
+        fs::write(dir.join("tracked.txt"), "line1\nline2\n").expect("write tracked");
+        run(&["add", "tracked.txt"]);
+        run(&["commit", "-m", "initial"]);
+    }
+
+    #[tokio::test]
+    async fn git_stage_unstage_commit_and_diff_lifecycle() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = tmp.path();
+        init_git_repo(ws);
+
+        fs::write(ws.join("tracked.txt"), "line1\nline2-edited\n").expect("modify");
+        fs::write(ws.join("new_file.rs"), "pub fn hi() {}\n").expect("create untracked");
+
+        // Reject unsafe path arguments
+        assert!(
+            git_stage(ws, &["../escape.txt".to_owned()], false, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            git_stage(ws, &["--all".to_owned()], false, false)
+                .await
+                .is_err()
+        );
+
+        let diff0 = git_working_tree_diff(ws).await.expect("diff0");
+        assert_eq!(diff0.files.len(), 2);
+        let tracked = diff0
+            .files
+            .iter()
+            .find(|f| f.path == "tracked.txt")
+            .expect("tracked diff");
+        assert!(!tracked.staged);
+        assert!(tracked.unstaged);
+        assert_eq!(tracked.git_status.as_deref(), Some("M"));
+
+        let untracked = diff0
+            .files
+            .iter()
+            .find(|f| f.path == "new_file.rs")
+            .expect("new_file diff");
+        assert!(!untracked.staged);
+        assert!(untracked.unstaged);
+        assert_eq!(untracked.git_status.as_deref(), Some("?"));
+
+        // Stage tracked.txt only
+        let st1 = git_stage(ws, &["tracked.txt".to_owned()], false, false)
+            .await
+            .expect("stage tracked");
+        assert_eq!(st1.staged_count, 1);
+        assert_eq!(st1.untracked_count, 1);
+
+        let diff1 = git_working_tree_diff(ws).await.expect("diff1");
+        let tracked1 = diff1
+            .files
+            .iter()
+            .find(|f| f.path == "tracked.txt")
+            .expect("tracked1");
+        assert!(tracked1.staged);
+        assert!(!tracked1.unstaged);
+
+        // Unstage tracked.txt
+        let st2 = git_stage(ws, &["tracked.txt".to_owned()], true, false)
+            .await
+            .expect("unstage tracked");
+        assert_eq!(st2.staged_count, 0);
+
+        // Empty commit message rejected
+        assert!(git_commit(ws, "   ", true).await.is_err());
+
+        // Stage all & commit
+        let (oid, summary, st3) = git_commit(ws, "feat: add new_file and update tracked", true)
+            .await
+            .expect("commit");
+        assert!(!oid.is_empty());
+        assert_eq!(summary, "feat: add new_file and update tracked");
+        assert!(!st3.dirty);
+
+        // Modify again and revert
+        fs::write(ws.join("tracked.txt"), "reverted-check\n").expect("modify2");
+        let st4 = git_revert(ws, &["tracked.txt".to_owned()])
+            .await
+            .expect("revert");
+        assert!(!st4.dirty);
+        assert_eq!(
+            fs::read_to_string(ws.join("tracked.txt")).expect("read after revert"),
+            "line1\nline2-edited\n"
+        );
+    }
 }

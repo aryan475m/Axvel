@@ -19,8 +19,9 @@ use axvel_protocol::methods::{
     ApprovalDecision, ApprovalRespond, ApprovalRespondParams, ApprovalScope, AutonomyLevel,
     CheckpointCreate, CheckpointCreateParams, CheckpointDiff, CheckpointDiffParams, CheckpointList,
     CheckpointListParams, CheckpointSummary, ClientKind, CodeRepoMap, CodeRepoMapParams,
-    ContentPart, DaemonDoctor, EmptyParams, EventsSubscribe, EventsSubscribeParams, GitStatus,
-    GitStatusParams, GitStatusResult, GitWorktreeCreate, GitWorktreeCreateParams, GitWorktreeList,
+    ContentPart, DaemonDoctor, EmptyParams, EventsSubscribe, EventsSubscribeParams, GitCommit,
+    GitCommitParams, GitDiff, GitDiffParams, GitStage, GitStageParams, GitStatus, GitStatusParams,
+    GitStatusResult, GitWorktreeCreate, GitWorktreeCreateParams, GitWorktreeList,
     GitWorktreeListParams, GitWorktreeRemove, GitWorktreeRemoveParams, HwSnapshot, ModelDownload,
     ModelDownloadParams, ModelDownloads, ModelListInstalled, ModelListInstalledResult,
     ModelRecommend, ModelRecommendParams, ModelScanLocal, ModelScanLocalParams,
@@ -30,8 +31,9 @@ use axvel_protocol::methods::{
     ProviderSyncModelsParams, ProviderSyncModelsResult, ProviderTest, ProviderTestParams,
     ProviderTestResult, ProviderUpsert, ProviderUpsertParams, RewindScope, SessionCreate,
     SessionCreateParams, SessionDiffResult, SessionMessages, SessionMessagesParams, SessionMode,
-    SessionSummary, SessionUpdate, SessionUpdateParams, TurnRewind, TurnRewindParams, TurnSubmit,
-    TurnSubmitParams,
+    SessionSummary, SessionUpdate, SessionUpdateParams, SideQuestionAsk, SideQuestionAskParams,
+    TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams, WorkspaceListFiles,
+    WorkspaceListFilesParams, WorkspaceReadFile, WorkspaceReadFileParams,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -1100,6 +1102,223 @@ async fn e2e_provider_auto_sync_and_local_gguf_scan() {
         .expect("model.list_installed");
     assert_eq!(listed.models.len(), 1);
     assert_eq!(listed.models[0].name.as_deref(), Some("Qwen2.5-Coder-7B"));
+
+    drop(client);
+    service.shutdown().await;
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn e2e_workbench_git_stage_commit_workspace_files_and_isolated_side_question() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("axvel-home");
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("secret.txt");
+    fs::create_dir_all(ws.join("src")).expect("mkdir ws");
+    fs::write(&outside, "outside secret").expect("write outside");
+    fs::write(ws.join(".gitignore"), "*.tmp\n").expect("write gitignore");
+    fs::write(ws.join("ignored.tmp"), "ignored").expect("write ignored");
+    fs::write(ws.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").expect("write lib.rs");
+
+    let init_out = std::process::Command::new("git")
+        .args(["-C", &ws.to_string_lossy(), "init"])
+        .output()
+        .expect("git init");
+    assert!(init_out.status.success());
+    let _ = std::process::Command::new("git")
+        .args([
+            "-C",
+            &ws.to_string_lossy(),
+            "config",
+            "user.email",
+            "test@axvel.local",
+        ])
+        .output();
+    let _ = std::process::Command::new("git")
+        .args([
+            "-C",
+            &ws.to_string_lossy(),
+            "config",
+            "user.name",
+            "Axvel Test",
+        ])
+        .output();
+    let _ = std::process::Command::new("git")
+        .args(["-C", &ws.to_string_lossy(), "add", "."])
+        .output();
+    let _ = std::process::Command::new("git")
+        .args(["-C", &ws.to_string_lossy(), "commit", "-m", "init"])
+        .output();
+
+    // Modify file so working tree diff + stage + commit can run over IPC.
+    fs::write(ws.join("src/lib.rs"), "pub fn v() -> i32 { 42 }\n").expect("modify lib.rs");
+
+    let mock = Arc::new(MockProvider::new(
+        "mock-side",
+        vec![ScriptedResponse::Events(vec![
+            ChatEvent::TextDelta("42 is the answer.".to_owned()),
+            ChatEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            },
+        ])],
+    ));
+    let router = Arc::new(ProviderRouter::new(RoutingPolicy::PreferLocal));
+    router.upsert(
+        EndpointConfig {
+            id: "mock-side".to_owned(),
+            kind: EndpointKind::Mock,
+            base_url: None,
+            key_ref: None,
+            is_local: true,
+            default_model: Some("mock-mini".to_owned()),
+            models: vec!["mock-mini".to_owned()],
+        },
+        mock.clone(),
+    );
+
+    let paths = AxvelPaths::from_root(home);
+    let service = Arc::new(
+        DaemonService::new(
+            paths.clone(),
+            AxvelConfig::default(),
+            DaemonOptions {
+                router: Some(router),
+                secrets: Some(Arc::new(MemorySecretStore::new())),
+                policy: PolicyConfig::default(),
+                workspace: Some(ws.clone()),
+                socket_name: Some(format!("wb-{}", Ulid::generate())),
+                in_memory_store: true,
+            },
+        )
+        .await
+        .expect("daemon"),
+    );
+
+    let endpoint =
+        IpcEndpoint::from_runtime_dir(&paths.run_dir(), &format!("wb-{}", Ulid::generate()));
+    let (server, bound_ep, bound_tok) = service
+        .bind_ipc(Some(endpoint), Some(AuthToken::generate()))
+        .expect("bind");
+    let shutdown = service.shutdown_token().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve(shutdown).await;
+    });
+
+    let (client, _events) = IpcClient::connect(&bound_ep, &bound_tok, ClientKind::Desktop)
+        .await
+        .expect("connect");
+
+    // 1. workspace.list_files respects .gitignore and lists src/lib.rs
+    let listed = client
+        .call::<WorkspaceListFiles>(WorkspaceListFilesParams {
+            workspace: ws.clone(),
+            query: None,
+            limit: Some(100),
+        })
+        .await
+        .expect("workspace.list_files");
+    assert!(listed.files.iter().any(|f| f.path == "src/lib.rs"));
+    assert!(!listed.files.iter().any(|f| f.path == "ignored.tmp"));
+
+    // 2. workspace.read_file reads valid files and rejects traversal
+    let read_ok = client
+        .call::<WorkspaceReadFile>(WorkspaceReadFileParams {
+            workspace: ws.clone(),
+            path: "src/lib.rs".to_owned(),
+            start_line: None,
+            end_line: None,
+        })
+        .await
+        .expect("workspace.read_file");
+    assert_eq!(read_ok.language.as_deref(), Some("rust"));
+    assert!(read_ok.content.contains("42"));
+
+    let traversal_err = client
+        .call::<WorkspaceReadFile>(WorkspaceReadFileParams {
+            workspace: ws.clone(),
+            path: "../secret.txt".to_owned(),
+            start_line: None,
+            end_line: None,
+        })
+        .await
+        .expect_err("traversal should fail");
+    assert!(
+        matches!(
+            traversal_err,
+            axvel_ipc::IpcError::Rpc {
+                code: axvel_protocol::jsonrpc::error_codes::POLICY_DENIED,
+                ..
+            }
+        ),
+        "expected POLICY_DENIED, got {traversal_err:?}"
+    );
+
+    // 3. git.diff -> git.stage -> git.commit
+    let diff = client
+        .call::<GitDiff>(GitDiffParams {
+            workspace: ws.clone(),
+        })
+        .await
+        .expect("git.diff");
+    assert_eq!(diff.files.len(), 1);
+    assert!(!diff.files[0].staged);
+    assert!(diff.files[0].unstaged);
+
+    let staged = client
+        .call::<GitStage>(GitStageParams {
+            workspace: ws.clone(),
+            paths: vec!["src/lib.rs".to_owned()],
+            unstage: false,
+            all: false,
+        })
+        .await
+        .expect("git.stage");
+    assert_eq!(staged.status.staged_count, 1);
+
+    let committed = client
+        .call::<GitCommit>(GitCommitParams {
+            workspace: ws.clone(),
+            message: "feat: return 42".to_owned(),
+            stage_all: false,
+        })
+        .await
+        .expect("git.commit");
+    assert!(!committed.commit_oid.is_empty());
+    assert!(!committed.status.dirty);
+
+    // 4. side_question.ask answers directly without appending to main session messages
+    let session = client
+        .call::<SessionCreate>(SessionCreateParams {
+            workspace: ws.clone(),
+            mode: SessionMode::Auto,
+            title: Some("Main Session".to_owned()),
+            profile: None,
+        })
+        .await
+        .expect("session.create");
+
+    let sq = client
+        .call::<SideQuestionAsk>(SideQuestionAskParams {
+            prompt: "What does v() return?".to_owned(),
+            history: vec![],
+            profile: None,
+            workspace: Some(ws.clone()),
+        })
+        .await
+        .expect("side_question.ask");
+    assert_eq!(sq.answer, "42 is the answer.");
+    assert_eq!(sq.model, "mock-mini");
+
+    let msgs = client
+        .call::<SessionMessages>(SessionMessagesParams {
+            session_id: session.id,
+        })
+        .await
+        .expect("session.messages");
+    assert!(
+        msgs.messages.is_empty(),
+        "side question must not append turns to main session"
+    );
 
     drop(client);
     service.shutdown().await;

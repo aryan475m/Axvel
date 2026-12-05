@@ -235,7 +235,7 @@
         if (!store.connection.connected) {
           void store.reconnect();
         } else {
-          store.toggleInspector();
+          store.openHardwareTab();
         }
       }}
     >

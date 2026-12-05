@@ -350,12 +350,69 @@ export interface FileDiffDto {
   added: number;
   removed: number;
   hunks: DiffHunkDto[];
+  staged?: boolean;
+  unstaged?: boolean;
+  git_status?: string | null;
 }
 
 export interface SessionDiffResult {
   files: FileDiffDto[];
   total_added: number;
   total_removed: number;
+}
+
+export interface GitStageResult {
+  ok: boolean;
+  status: GitStatusResult;
+}
+
+export interface GitCommitResult {
+  commit_oid: string;
+  summary: string;
+  status: GitStatusResult;
+}
+
+export interface WorkspaceFileEntry {
+  path: string;
+  size_bytes: number;
+  extension?: string | null;
+}
+
+export interface WorkspaceListFilesResult {
+  files: WorkspaceFileEntry[];
+  truncated: boolean;
+}
+
+export interface WorkspaceReadFileResult {
+  path: string;
+  content: string;
+  total_lines: number;
+  size_bytes: number;
+  truncated: boolean;
+  binary: boolean;
+  language?: string | null;
+}
+
+export interface SideQuestionMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface SideQuestionAskResult {
+  answer: string;
+  reasoning?: string | null;
+  model: string;
+  provider_id: string;
+  usage?: unknown;
+}
+
+export interface SideQuestionEntry {
+  id: string;
+  role: "user" | "assistant" | "error";
+  content: string;
+  reasoning?: string | null;
+  model?: string;
+  ts: string;
 }
 
 export interface DownloadStatusDto {
@@ -454,7 +511,26 @@ export interface ConnectionStatus {
 }
 
 export type MainView = "session" | "skills_mcp" | "models_runtime";
-export type InspectorTab = "overview" | "diff" | "checkpoints";
+export type WorkbenchTabKind =
+  | "launcher"
+  | "review"
+  | "file"
+  | "side_question"
+  | "checkpoints"
+  | "hardware";
+
+export interface WorkbenchTab {
+  id: string;
+  kind: WorkbenchTabKind;
+  title: string;
+  filePath?: string;
+}
+
+export interface SideQuestionTabState {
+  messages: SideQuestionEntry[];
+  profile: string | null;
+  busy: boolean;
+}
 
 export interface BackgroundTaskEntry {
   id: string;

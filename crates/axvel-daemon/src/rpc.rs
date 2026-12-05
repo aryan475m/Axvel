@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axvel_agent::{AgentError, ApprovePolicy, McpServerStatus};
-use axvel_code::{RepoMapIndex, SearchOptions, search_workspace};
+use axvel_code::{CodeError, RepoMapIndex, SearchOptions, search_workspace};
 use axvel_core::{InstalledModelRecord, StoredEndpointRecord};
 use axvel_inference::models::{
     DownloadProgress, DownloadRequest, FitVerdict, GgufMetadata, ModelCandidate, ModelRole,
@@ -17,8 +17,9 @@ use axvel_inference::models::{
     resolve_hf_lfs_sha256, score_model_fit,
 };
 use axvel_inference::providers::{
-    EndpointConfig, EndpointKind, EndpointStatus, OpenAiCompatConfig, OpenAiCompatProvider,
-    ProviderCaps, RoutingPolicy, discover_local_servers,
+    ChatEvent, ChatRequest, EndpointConfig, EndpointKind, EndpointStatus, Message,
+    OpenAiCompatConfig, OpenAiCompatProvider, ProviderCaps, Role, RoutingPolicy,
+    discover_local_servers,
 };
 use axvel_inference::runtime::{KvCacheProfile, RuntimeKind, RuntimeLaunchSpec, RuntimeState};
 use axvel_ipc::{ConnectionContext, RpcHandler};
@@ -34,15 +35,17 @@ use axvel_protocol::methods::{
     CodeRepoMapResult, CodeSearch, CodeSearchMatch, CodeSearchParams, CodeSearchResult,
     DaemonDoctor, DaemonDoctorResult, DaemonShutdown, DiscoveredLocalServerDto, DoctorCheck,
     DownloadStatusDto, EventsSubscribe, EventsSubscribeParams, EventsSubscribeResult,
-    EventsUnsubscribe, EventsUnsubscribeParams, GitStatus, GitStatusParams, GitWorktreeAttach,
-    GitWorktreeAttachParams, GitWorktreeCreate, GitWorktreeCreateParams, GitWorktreeCreateResult,
-    GitWorktreeList, GitWorktreeListParams, GitWorktreeListResult, GitWorktreeRemove,
-    GitWorktreeRemoveParams, HwSnapshot, InstalledModelDto, McpList, McpListResult, McpRestart,
-    McpRestartParams, McpServerDto, ModelCancelDownload, ModelCancelDownloadParams, ModelDownload,
-    ModelDownloadParams, ModelDownloadResult, ModelDownloads, ModelDownloadsResult,
-    ModelListInstalled, ModelListInstalledResult, ModelRecommend, ModelRecommendParams,
-    ModelRecommendResult, ModelScanLocal, ModelScanLocalParams, ModelScanLocalResult, PolicyGet,
-    PolicyGetParams, PolicySet, PolicySetParams, PolicyStatusResult, ProviderDiscoverLocal,
+    EventsUnsubscribe, EventsUnsubscribeParams, GitCommit, GitCommitParams, GitCommitResult,
+    GitDiff, GitDiffParams, GitRevert, GitRevertParams, GitStage, GitStageParams, GitStageResult,
+    GitStatus, GitStatusParams, GitWorktreeAttach, GitWorktreeAttachParams, GitWorktreeCreate,
+    GitWorktreeCreateParams, GitWorktreeCreateResult, GitWorktreeList, GitWorktreeListParams,
+    GitWorktreeListResult, GitWorktreeRemove, GitWorktreeRemoveParams, HwSnapshot,
+    InstalledModelDto, McpList, McpListResult, McpRestart, McpRestartParams, McpServerDto,
+    ModelCancelDownload, ModelCancelDownloadParams, ModelDownload, ModelDownloadParams,
+    ModelDownloadResult, ModelDownloads, ModelDownloadsResult, ModelListInstalled,
+    ModelListInstalledResult, ModelRecommend, ModelRecommendParams, ModelRecommendResult,
+    ModelScanLocal, ModelScanLocalParams, ModelScanLocalResult, PolicyGet, PolicyGetParams,
+    PolicySet, PolicySetParams, PolicyStatusResult, ProviderDiscoverLocal,
     ProviderDiscoverLocalResult, ProviderEndpointDto, ProviderGetRouting, ProviderGetRoutingResult,
     ProviderList, ProviderListResult, ProviderRemove, ProviderRemoveParams, ProviderSetRouting,
     ProviderSetRoutingParams, ProviderSyncModels, ProviderSyncModelsParams,
@@ -52,11 +55,13 @@ use axvel_protocol::methods::{
     RuntimeStop, SessionCreate, SessionCreateParams, SessionDelete, SessionDeleteParams,
     SessionGet, SessionGetParams, SessionList, SessionListParams, SessionListResult,
     SessionMessageDto, SessionMessages, SessionMessagesParams, SessionMessagesResult,
-    SessionRename, SessionRenameParams, SessionUpdate, SessionUpdateParams, SkillPointerDto,
-    SkillsList, SkillsListResult, SkillsReload, SkillsReloadResult, TurnCancel, TurnCancelParams,
-    TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams, TurnSubmitResult,
+    SessionRename, SessionRenameParams, SessionUpdate, SessionUpdateParams, SideQuestionAsk,
+    SideQuestionAskParams, SideQuestionAskResult, SkillPointerDto, SkillsList, SkillsListResult,
+    SkillsReload, SkillsReloadResult, TurnCancel, TurnCancelParams, TurnRewind, TurnRewindParams,
+    TurnSubmit, TurnSubmitParams, TurnSubmitResult, WorkspaceListFiles, WorkspaceListFilesParams,
+    WorkspaceReadFile, WorkspaceReadFileParams,
 };
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -66,10 +71,13 @@ use tracing::{error, warn};
 use ulid::Ulid;
 
 use crate::catalog::{load_runtime_catalog, recommend_models};
+use crate::error::DaemonError;
 use crate::git::{
-    git_status, git_working_tree_diff, git_worktree_create, git_worktree_list, git_worktree_remove,
+    git_commit, git_revert, git_stage, git_status, git_working_tree_diff, git_worktree_create,
+    git_worktree_list, git_worktree_remove,
 };
 use crate::service::{DaemonService, TrackedDownload, build_provider_from_record};
+use crate::workspace::{list_workspace_files, read_workspace_file};
 
 /// JSON-RPC handler wired to a [`DaemonService`].
 pub struct DaemonRpcHandler {
@@ -247,6 +255,34 @@ impl DaemonRpcHandler {
             },
             GitWorktreeRemove::METHOD => match parse_params::<GitWorktreeRemoveParams>(params) {
                 Ok(p) => self.handle_git_worktree_remove(p).await,
+                Err(e) => Err(e),
+            },
+            GitDiff::METHOD => match parse_params::<GitDiffParams>(params) {
+                Ok(p) => self.handle_git_diff(p).await,
+                Err(e) => Err(e),
+            },
+            GitStage::METHOD => match parse_params::<GitStageParams>(params) {
+                Ok(p) => self.handle_git_stage(p).await,
+                Err(e) => Err(e),
+            },
+            GitRevert::METHOD => match parse_params::<GitRevertParams>(params) {
+                Ok(p) => self.handle_git_revert(p).await,
+                Err(e) => Err(e),
+            },
+            GitCommit::METHOD => match parse_params::<GitCommitParams>(params) {
+                Ok(p) => self.handle_git_commit(p).await,
+                Err(e) => Err(e),
+            },
+            WorkspaceListFiles::METHOD => match parse_params::<WorkspaceListFilesParams>(params) {
+                Ok(p) => self.handle_workspace_list_files(p).await,
+                Err(e) => Err(e),
+            },
+            WorkspaceReadFile::METHOD => match parse_params::<WorkspaceReadFileParams>(params) {
+                Ok(p) => self.handle_workspace_read_file(p).await,
+                Err(e) => Err(e),
+            },
+            SideQuestionAsk::METHOD => match parse_params::<SideQuestionAskParams>(params) {
+                Ok(p) => self.handle_side_question_ask(p).await,
                 Err(e) => Err(e),
             },
             SkillsList::METHOD => self.handle_skills_list(),
@@ -1630,6 +1666,184 @@ impl DaemonRpcHandler {
         ok_json(AckResult { ok: true })
     }
 
+    async fn handle_git_diff(&self, params: GitDiffParams) -> Result<Value, JsonRpcError> {
+        let diff = git_working_tree_diff(&params.workspace)
+            .await
+            .map_err(daemon_to_rpc)?;
+        ok_json(diff)
+    }
+
+    async fn handle_git_stage(&self, params: GitStageParams) -> Result<Value, JsonRpcError> {
+        let status = git_stage(&params.workspace, &params.paths, params.unstage, params.all)
+            .await
+            .map_err(daemon_to_rpc)?;
+        ok_json(GitStageResult { ok: true, status })
+    }
+
+    async fn handle_git_revert(&self, params: GitRevertParams) -> Result<Value, JsonRpcError> {
+        let status = git_revert(&params.workspace, &params.paths)
+            .await
+            .map_err(daemon_to_rpc)?;
+        ok_json(GitStageResult { ok: true, status })
+    }
+
+    async fn handle_git_commit(&self, params: GitCommitParams) -> Result<Value, JsonRpcError> {
+        let (commit_oid, summary, status) =
+            git_commit(&params.workspace, &params.message, params.stage_all)
+                .await
+                .map_err(daemon_to_rpc)?;
+        ok_json(GitCommitResult {
+            commit_oid,
+            summary,
+            status,
+        })
+    }
+
+    async fn handle_workspace_list_files(
+        &self,
+        params: WorkspaceListFilesParams,
+    ) -> Result<Value, JsonRpcError> {
+        let res = tokio::task::spawn_blocking(move || {
+            list_workspace_files(&params.workspace, params.query.as_deref(), params.limit)
+        })
+        .await
+        .map_err(internal_err)?
+        .map_err(daemon_to_rpc)?;
+        ok_json(res)
+    }
+
+    async fn handle_workspace_read_file(
+        &self,
+        params: WorkspaceReadFileParams,
+    ) -> Result<Value, JsonRpcError> {
+        let res = tokio::task::spawn_blocking(move || {
+            read_workspace_file(
+                &params.workspace,
+                &params.path,
+                params.start_line,
+                params.end_line,
+            )
+        })
+        .await
+        .map_err(internal_err)?
+        .map_err(daemon_to_rpc)?;
+        ok_json(res)
+    }
+
+    async fn handle_side_question_ask(
+        &self,
+        params: SideQuestionAskParams,
+    ) -> Result<Value, JsonRpcError> {
+        let prompt = params.prompt.trim();
+        if prompt.is_empty() {
+            return Err(JsonRpcError::new(
+                error_codes::INVALID_PARAMS,
+                "side_question.ask prompt must not be empty".to_owned(),
+                None,
+            ));
+        }
+
+        let (provider, model) = self
+            .service
+            .router()
+            .select_with_profile(params.profile.as_deref(), None)
+            .map_err(|e| JsonRpcError::new(error_codes::PROVIDER_ERROR, e.to_string(), None))?;
+
+        let provider_id = provider.id().to_owned();
+        let ws_hint = params
+            .workspace
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|name| format!(" Active workspace: {name}."))
+            .unwrap_or_default();
+
+        let mut messages = Vec::with_capacity(params.history.len().min(20) + 2);
+        messages.push(Message::text(
+            Role::System,
+            format!(
+                "You are answering an isolated side question from the user without modifying files or touching the main session.{ws_hint} Be concise, direct, and accurate."
+            ),
+        ));
+
+        let skip = params.history.len().saturating_sub(20);
+        for item in params.history.iter().skip(skip) {
+            let trimmed = item.content.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let role = if item.role == "assistant" {
+                Role::Assistant
+            } else {
+                Role::User
+            };
+            messages.push(Message::text(role, trimmed));
+        }
+        messages.push(Message::text(Role::User, prompt));
+
+        let mut req = ChatRequest::new(model.clone(), messages);
+        req.slot = None;
+        req.tools = Arc::from([]);
+
+        let cancel = self.service.shutdown_token().child_token();
+        let mut stream = provider
+            .stream(req, cancel.clone())
+            .await
+            .map_err(|e| JsonRpcError::new(error_codes::PROVIDER_ERROR, e.to_string(), None))?;
+
+        let mut answer = String::new();
+        let mut reasoning = String::new();
+        let mut usage_val: Option<Value> = None;
+
+        let drain = async {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(ChatEvent::TextDelta(txt)) => answer.push_str(&txt),
+                    Ok(ChatEvent::ReasoningDelta(r)) => reasoning.push_str(&r),
+                    Ok(ChatEvent::Usage(u)) => {
+                        usage_val = serde_json::to_value(u).ok();
+                    }
+                    Ok(ChatEvent::Done { .. }) => break,
+                    Ok(_) => {}
+                    Err(err) => {
+                        return Err(JsonRpcError::new(
+                            error_codes::PROVIDER_ERROR,
+                            err.to_string(),
+                            None,
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        match tokio::time::timeout(std::time::Duration::from_secs(120), drain).await {
+            Ok(Ok(())) => {}
+            Ok(Err(rpc_err)) => return Err(rpc_err),
+            Err(_) => {
+                cancel.cancel();
+                return Err(JsonRpcError::new(
+                    error_codes::PROVIDER_ERROR,
+                    "side question request timed out after 120s".to_owned(),
+                    None,
+                ));
+            }
+        }
+
+        ok_json(SideQuestionAskResult {
+            answer,
+            reasoning: if reasoning.trim().is_empty() {
+                None
+            } else {
+                Some(reasoning)
+            },
+            model,
+            provider_id,
+            usage: usage_val,
+        })
+    }
+
     fn handle_skills_list(&self) -> Result<Value, JsonRpcError> {
         let guard = self
             .service
@@ -2149,6 +2363,21 @@ fn agent_to_rpc(err: AgentError) -> JsonRpcError {
         AgentError::Provider(_) => error_codes::PROVIDER_ERROR,
         AgentError::Tool(axvel_agent::ToolError::NotFound(_)) => error_codes::NOT_FOUND,
         AgentError::Core(axvel_core::CoreError::NotFound(_)) => error_codes::NOT_FOUND,
+        _ => error_codes::INTERNAL_ERROR,
+    };
+    JsonRpcError::new(code, err.to_string(), None)
+}
+
+fn daemon_to_rpc(err: DaemonError) -> JsonRpcError {
+    let code = match &err {
+        DaemonError::Code(CodeError::PathTraversal { .. }) => error_codes::POLICY_DENIED,
+        DaemonError::Code(CodeError::Io(io_err)) | DaemonError::Io(io_err)
+            if io_err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            error_codes::NOT_FOUND
+        }
+        DaemonError::Provider(_) => error_codes::PROVIDER_ERROR,
+        DaemonError::Git(_) => error_codes::INVALID_PARAMS,
         _ => error_codes::INTERNAL_ERROR,
     };
     JsonRpcError::new(code, err.to_string(), None)

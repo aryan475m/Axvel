@@ -13,6 +13,8 @@ import type {
   DiscoveredLocalServerDto,
   DownloadStatusDto,
   EventEnvelope,
+  GitCommitResult,
+  GitStageResult,
   GitStatusResult,
   GitWorktreeDto,
   HardwareSnapshot,
@@ -32,8 +34,12 @@ import type {
   SessionMessageDto,
   SessionMode,
   SessionSummary,
+  SideQuestionAskResult,
+  SideQuestionMessage,
   SkillPointerDto,
   SkillsReloadResult,
+  WorkspaceListFilesResult,
+  WorkspaceReadFileResult,
 } from "./types";
 
 export function isTauriRuntime(): boolean {
@@ -597,4 +603,84 @@ export async function removeGitWorktree(
     force,
   });
   return res.ok;
+}
+
+export async function fetchGitDiff(workspace: string): Promise<SessionDiffResult> {
+  return rpcCall<SessionDiffResult>("git.diff", { workspace });
+}
+
+export async function stageGitFiles(params: {
+  workspace: string;
+  paths?: string[];
+  unstage?: boolean;
+  all?: boolean;
+}): Promise<GitStageResult> {
+  return rpcCall<GitStageResult>("git.stage", {
+    workspace: params.workspace,
+    paths: params.paths ?? [],
+    unstage: params.unstage ?? false,
+    all: params.all ?? false,
+  });
+}
+
+export async function revertGitFiles(params: {
+  workspace: string;
+  paths: string[];
+}): Promise<GitStageResult> {
+  return rpcCall<GitStageResult>("git.revert", {
+    workspace: params.workspace,
+    paths: params.paths,
+  });
+}
+
+export async function commitGitChanges(params: {
+  workspace: string;
+  message: string;
+  stageAll?: boolean;
+}): Promise<GitCommitResult> {
+  return rpcCall<GitCommitResult>("git.commit", {
+    workspace: params.workspace,
+    message: params.message,
+    stage_all: params.stageAll ?? false,
+  });
+}
+
+export async function listWorkspaceFiles(params: {
+  workspace: string;
+  query?: string;
+  limit?: number;
+}): Promise<WorkspaceListFilesResult> {
+  return rpcCall<WorkspaceListFilesResult>("workspace.list_files", {
+    workspace: params.workspace,
+    query: params.query ?? null,
+    limit: params.limit ?? null,
+  });
+}
+
+export async function readWorkspaceFile(params: {
+  workspace: string;
+  path: string;
+  startLine?: number;
+  endLine?: number;
+}): Promise<WorkspaceReadFileResult> {
+  return rpcCall<WorkspaceReadFileResult>("workspace.read_file", {
+    workspace: params.workspace,
+    path: params.path,
+    start_line: params.startLine ?? null,
+    end_line: params.endLine ?? null,
+  });
+}
+
+export async function askSideQuestion(params: {
+  prompt: string;
+  history?: SideQuestionMessage[];
+  profile?: string | null;
+  workspace?: string | null;
+}): Promise<SideQuestionAskResult> {
+  return rpcCall<SideQuestionAskResult>("side_question.ask", {
+    prompt: params.prompt,
+    history: params.history ?? [],
+    profile: params.profile ?? null,
+    workspace: params.workspace ?? null,
+  });
 }
