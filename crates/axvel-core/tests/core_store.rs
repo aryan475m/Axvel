@@ -238,3 +238,75 @@ async fn store_sessions_blobs_and_event_bus_since_seq_replay() {
     assert!(store.delete_session(&created.id).await.expect("delete"));
     store.shutdown().await;
 }
+
+#[tokio::test]
+async fn prune_empty_sessions_removes_only_zero_message_zero_turn_rows() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Store::open(&dir.path().join("axvel.db"))
+        .await
+        .expect("open store");
+
+    let ws_a = dir.path().join("ws-a");
+    let ws_b = dir.path().join("ws-b");
+
+    let orphan_a = store
+        .create_session(&ws_a, "ws-a", SessionMode::Auto, None)
+        .await
+        .expect("orphan_a");
+    let orphan_b = store
+        .create_session(&ws_b, "ws-b", SessionMode::Auto, None)
+        .await
+        .expect("orphan_b");
+
+    let has_msg = store
+        .create_session(&ws_a, "has-msg", SessionMode::Auto, None)
+        .await
+        .expect("has_msg");
+    store
+        .append_message(
+            &has_msg.id,
+            None,
+            "user",
+            json!({"role": "user", "parts": [{"type": "text", "text": "hello"}]}),
+            3,
+            "tail",
+        )
+        .await
+        .expect("append msg");
+
+    let has_turn = store
+        .create_session(&ws_a, "has-turn", SessionMode::Auto, None)
+        .await
+        .expect("has_turn");
+    store
+        .create_turn(&has_turn.id, None)
+        .await
+        .expect("create turn");
+
+    // Workspace-scoped prune removes only orphan_a, keeping orphan_b and populated sessions.
+    let deleted_a = store
+        .prune_empty_sessions(Some(&ws_a))
+        .await
+        .expect("prune ws_a");
+    assert_eq!(deleted_a, 1);
+
+    let all_after_a = store.list_sessions(None).await.expect("list all");
+    let ids_after_a: Vec<_> = all_after_a.iter().map(|s| &s.id).collect();
+    assert!(!ids_after_a.contains(&&orphan_a.id));
+    assert!(ids_after_a.contains(&&orphan_b.id));
+    assert!(ids_after_a.contains(&&has_msg.id));
+    assert!(ids_after_a.contains(&&has_turn.id));
+
+    // Global prune removes orphan_b while preserving has_msg and has_turn.
+    let deleted_all = store.prune_empty_sessions(None).await.expect("prune all");
+    assert_eq!(deleted_all, 1);
+
+    let all_after_global = store.list_sessions(None).await.expect("list remaining");
+    let ids_after_global: Vec<_> = all_after_global.iter().map(|s| &s.id).collect();
+    assert!(!ids_after_global.contains(&&orphan_b.id));
+    assert_eq!(ids_after_global.len(), 2);
+    assert!(ids_after_global.contains(&&has_msg.id));
+    assert!(ids_after_global.contains(&&has_turn.id));
+
+    store.shutdown().await;
+}

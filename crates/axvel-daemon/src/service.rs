@@ -94,6 +94,14 @@ impl DaemonService {
         } else {
             Store::open(&paths.db_file()).await?
         };
+
+        // Prune leftover zero-message, zero-turn orphan sessions on startup.
+        match store.prune_empty_sessions(None).await {
+            Ok(0) => {}
+            Ok(pruned) => debug!(pruned, "pruned empty orphan sessions on startup"),
+            Err(err) => warn!("failed to prune empty orphan sessions on startup: {err}"),
+        }
+
         let blobs = BlobStore::new(paths.blobs_dir())?;
         let event_bus = EventBus::new(store.clone(), config.storage.event_log_max_rows);
         let hw_cache = Arc::new(HardwareProbeCache::new());

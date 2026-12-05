@@ -263,6 +263,14 @@ export async function deleteSession(sessionId: string): Promise<boolean> {
   return res.ok;
 }
 
+export async function pruneEmptySessions(workspace?: string): Promise<number> {
+  const res = await rpcCall<{ deleted: number }>(
+    "session.prune_empty",
+    workspace ? { workspace } : {},
+  );
+  return res.deleted;
+}
+
 export async function updateSession(params: {
   sessionId: string;
   mode?: SessionMode;

@@ -24,9 +24,11 @@ use axvel_inference::providers::{
 };
 use axvel_inference::runtime::{KvCacheProfile, RuntimeKind, RuntimeLaunchSpec, RuntimeState};
 use axvel_ipc::{ConnectionContext, RpcHandler};
-use axvel_protocol::events::{DownloadProgressData, EventTopic, RuntimeStateData, TurnFailedData};
+use axvel_protocol::events::{
+    DownloadProgressData, EventTopic, RuntimeStateData, SessionUpdatedData, TurnFailedData,
+};
 use axvel_protocol::hw::HardwareSnapshot;
-use axvel_protocol::ids::ModelId;
+use axvel_protocol::ids::{ModelId, SessionId};
 use axvel_protocol::jsonrpc::RpcMethod;
 use axvel_protocol::jsonrpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, error_codes};
 use axvel_protocol::methods::{
@@ -34,8 +36,8 @@ use axvel_protocol::methods::{
     CheckpointCreateParams, CheckpointDiff, CheckpointDiffParams, CheckpointList,
     CheckpointListParams, CheckpointListResult, CheckpointSummary, CodeRepoMap, CodeRepoMapParams,
     CodeRepoMapResult, CodeSearch, CodeSearchMatch, CodeSearchParams, CodeSearchResult,
-    DaemonDoctor, DaemonDoctorResult, DaemonShutdown, DiscoveredLocalServerDto, DoctorCheck,
-    DownloadStatusDto, EventsSubscribe, EventsSubscribeParams, EventsSubscribeResult,
+    ContentPart, DaemonDoctor, DaemonDoctorResult, DaemonShutdown, DiscoveredLocalServerDto,
+    DoctorCheck, DownloadStatusDto, EventsSubscribe, EventsSubscribeParams, EventsSubscribeResult,
     EventsUnsubscribe, EventsUnsubscribeParams, GitCommit, GitCommitParams, GitCommitResult,
     GitDiff, GitDiffParams, GitRevert, GitRevertParams, GitStage, GitStageParams, GitStageResult,
     GitStatus, GitStatusParams, GitWorktreeAttach, GitWorktreeAttachParams, GitWorktreeCreate,
@@ -56,7 +58,8 @@ use axvel_protocol::methods::{
     RuntimeStop, SessionCreate, SessionCreateParams, SessionDelete, SessionDeleteParams,
     SessionGet, SessionGetParams, SessionList, SessionListParams, SessionListResult,
     SessionMessageDto, SessionMessages, SessionMessagesParams, SessionMessagesResult,
-    SessionRename, SessionRenameParams, SessionUpdate, SessionUpdateParams, SideQuestionAsk,
+    SessionPruneEmpty, SessionPruneEmptyParams, SessionPruneEmptyResult, SessionRename,
+    SessionRenameParams, SessionSummary, SessionUpdate, SessionUpdateParams, SideQuestionAsk,
     SideQuestionAskParams, SideQuestionAskResult, SkillPointerDto, SkillsList, SkillsListResult,
     SkillsReload, SkillsReloadResult, TerminalClose, TerminalCloseParams, TerminalCreate,
     TerminalCreateParams, TerminalCreateResult, TerminalHistory, TerminalHistoryParams,
@@ -142,6 +145,12 @@ impl DaemonRpcHandler {
                 Ok(p) => self.handle_session_delete(p).await,
                 Err(e) => Err(e),
             },
+            SessionPruneEmpty::METHOD => {
+                match parse_params_default::<SessionPruneEmptyParams>(params) {
+                    Ok(p) => self.handle_session_prune_empty(p).await,
+                    Err(e) => Err(e),
+                }
+            }
             PolicyGet::METHOD => match parse_params_default::<PolicyGetParams>(params) {
                 Ok(p) => self.handle_policy_get(p),
                 Err(e) => Err(e),
@@ -468,6 +477,7 @@ impl DaemonRpcHandler {
             .rename_session(&params.session_id, params.title)
             .await
             .map_err(core_to_rpc)?;
+        self.publish_session_updated(&session).await;
         ok_json(session)
     }
 
@@ -563,6 +573,60 @@ impl DaemonRpcHandler {
         ok_json(AckResult { ok })
     }
 
+    async fn handle_session_prune_empty(
+        &self,
+        params: SessionPruneEmptyParams,
+    ) -> Result<Value, JsonRpcError> {
+        let deleted = self
+            .service
+            .store()
+            .prune_empty_sessions(params.workspace.as_deref())
+            .await
+            .map_err(core_to_rpc)?;
+        ok_json(SessionPruneEmptyResult { deleted })
+    }
+
+    async fn publish_session_updated(&self, session: &SessionSummary) {
+        if let Ok(payload) = serde_json::to_value(SessionUpdatedData {
+            session_id: session.id.clone(),
+            title: session.title.clone(),
+            updated_at: session.updated_at,
+        }) {
+            let _ = self
+                .service
+                .event_bus()
+                .publish(
+                    Some(session.id.clone()),
+                    EventTopic::SessionUpdated,
+                    payload,
+                )
+                .await;
+        }
+    }
+
+    async fn maybe_auto_title_session(&self, session_id: &SessionId, input: &[ContentPart]) {
+        let Ok(session) = self.service.store().get_session(session_id).await else {
+            return;
+        };
+        if !is_default_session_title(&session) {
+            return;
+        }
+        let Some(new_title) = summarize_prompt_title(input) else {
+            return;
+        };
+        if new_title == session.title {
+            return;
+        }
+        if let Ok(updated) = self
+            .service
+            .store()
+            .rename_session(session_id, new_title)
+            .await
+        {
+            self.publish_session_updated(&updated).await;
+        }
+    }
+
     async fn handle_turn_submit(&self, params: TurnSubmitParams) -> Result<Value, JsonRpcError> {
         let prepared = self
             .service
@@ -570,6 +634,11 @@ impl DaemonRpcHandler {
             .prepare_turn(&params.session_id)
             .await
             .map_err(agent_to_rpc)?;
+
+        if prepared.checkpoint.msg_seq == 0 && prepared.turn.idx == 1 {
+            self.maybe_auto_title_session(&params.session_id, &params.input)
+                .await;
+        }
 
         let turn_id = prepared.turn.id.clone();
         let turn_id_log = turn_id.clone();
@@ -2528,4 +2597,217 @@ fn daemon_to_rpc(err: DaemonError) -> JsonRpcError {
         _ => error_codes::INTERNAL_ERROR,
     };
     JsonRpcError::new(code, err.to_string(), None)
+}
+
+const MAX_AUTO_TITLE_CHARS: usize = 56;
+const MIN_WORD_BOUNDARY_CHARS: usize = 24;
+
+fn is_default_session_title(session: &SessionSummary) -> bool {
+    let trimmed = session.title.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("new session") {
+        return true;
+    }
+    match session.workspace_root.file_name().and_then(|s| s.to_str()) {
+        Some(folder) => trimmed.eq_ignore_ascii_case(folder.trim()),
+        None => trimmed.eq_ignore_ascii_case("workspace"),
+    }
+}
+
+fn summarize_prompt_title(input: &[ContentPart]) -> Option<String> {
+    let mut text_parts = Vec::new();
+    let mut first_file: Option<String> = None;
+
+    for part in input {
+        match part {
+            ContentPart::Text { text } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    text_parts.push(trimmed);
+                }
+            }
+            ContentPart::FileRef { path } => {
+                if first_file.is_none() {
+                    first_file = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            let s = path.to_string_lossy();
+                            let trimmed = s.trim();
+                            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                        });
+                }
+            }
+            ContentPart::ImageBlob { .. } => {}
+        }
+    }
+
+    let collapsed = text_parts
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let cleaned = strip_leading_markdown_and_punct(&collapsed);
+    let source = if cleaned.is_empty() {
+        first_file.as_deref()?
+    } else {
+        cleaned
+    };
+    let source = source.trim();
+    if source.is_empty() {
+        return None;
+    }
+
+    Some(truncate_title_cleanly(source, MAX_AUTO_TITLE_CHARS))
+}
+
+fn strip_leading_markdown_and_punct(input: &str) -> &str {
+    let mut s = input.trim_start();
+    loop {
+        let before = s;
+        s = s.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '#' | '>' | '-' | '*' | '+' | '•' | '~' | '`' | '_')
+        });
+        if s == "[ ]" || s == "[x]" || s == "[X]" {
+            s = "";
+        } else if let Some(rest) = s
+            .strip_prefix("[ ] ")
+            .or_else(|| s.strip_prefix("[x] "))
+            .or_else(|| s.strip_prefix("[X] "))
+        {
+            s = rest;
+        }
+        s = s.trim_start_matches(|c: char| {
+            c.is_whitespace()
+                || c.is_ascii_punctuation()
+                || matches!(c, '•' | '–' | '—' | '“' | '”' | '‘' | '’')
+        });
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
+fn truncate_title_cleanly(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_owned();
+    }
+    let budget = max_chars.saturating_sub(1);
+    let prefix: String = input.chars().take(budget).collect();
+    let sliced = match prefix.rfind(' ') {
+        Some(idx) if prefix[..idx].chars().count() >= MIN_WORD_BOUNDARY_CHARS => &prefix[..idx],
+        _ => prefix.as_str(),
+    };
+    let trimmed = sliced.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | ','
+                    | ':'
+                    | ';'
+                    | '!'
+                    | '?'
+                    | '-'
+                    | '_'
+                    | '/'
+                    | '\\'
+                    | '('
+                    | '['
+                    | '{'
+                    | '"'
+                    | '\''
+            )
+    });
+    let base = if trimmed.is_empty() {
+        prefix.trim_end()
+    } else {
+        trimmed
+    };
+    format!("{base}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axvel_protocol::ids::{SessionId, WorkspaceId};
+    use axvel_protocol::methods::SessionMode;
+
+    fn sample_session(title: &str, workspace_root: &str) -> SessionSummary {
+        serde_json::from_value(json!({
+            "id": SessionId::new(),
+            "workspace_id": WorkspaceId::new(),
+            "workspace_root": workspace_root,
+            "title": title,
+            "mode": SessionMode::Auto,
+            "status": "active",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .expect("sample session")
+    }
+
+    #[test]
+    fn detects_default_and_workspace_titles() {
+        assert!(is_default_session_title(&sample_session(
+            "",
+            "c:/work/Axvel"
+        )));
+        assert!(is_default_session_title(&sample_session(
+            "   ",
+            "c:/work/Axvel"
+        )));
+        assert!(is_default_session_title(&sample_session(
+            "New Session",
+            "c:/work/Axvel"
+        )));
+        assert!(is_default_session_title(&sample_session(
+            "new session",
+            "c:/work/Axvel"
+        )));
+        assert!(is_default_session_title(&sample_session(
+            "Axvel",
+            "c:/work/Axvel"
+        )));
+        assert!(is_default_session_title(&sample_session(
+            "axvel",
+            "c:/work/Axvel"
+        )));
+        assert!(!is_default_session_title(&sample_session(
+            "Fix sidebar duplicate sessions",
+            "c:/work/Axvel"
+        )));
+    }
+
+    #[test]
+    fn summarize_prompt_title_collapses_strips_and_truncates_cleanly() {
+        let md_prompt = vec![ContentPart::Text {
+            text: "\n  ##  [x]  Fix   duplicate\n\nsessions   when clicking + New Session  "
+                .to_owned(),
+        }];
+        let title = summarize_prompt_title(&md_prompt).expect("title");
+        assert_eq!(title, "Fix duplicate sessions when clicking + New Session");
+
+        let long_prompt = vec![ContentPart::Text {
+            text: "Implement lazy draft session state and automatic title derivation across daemon and desktop UI components".to_owned(),
+        }];
+        let truncated = summarize_prompt_title(&long_prompt).expect("truncated");
+        assert!(truncated.ends_with('…'));
+        assert!(truncated.chars().count() <= MAX_AUTO_TITLE_CHARS);
+        assert!(truncated.chars().count() >= 40);
+
+        let file_only = vec![ContentPart::FileRef {
+            path: PathBuf::from("src/components/Sidebar.svelte"),
+        }];
+        assert_eq!(
+            summarize_prompt_title(&file_only).as_deref(),
+            Some("Sidebar.svelte")
+        );
+
+        let punct_only = vec![ContentPart::Text {
+            text: "### --- *** ```".to_owned(),
+        }];
+        assert_eq!(summarize_prompt_title(&punct_only), None);
+    }
 }

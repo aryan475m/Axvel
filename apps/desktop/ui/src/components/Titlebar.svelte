@@ -33,7 +33,17 @@
   let breadcrumbPage = $derived.by(() => {
     if (store.activeView === "skills_mcp") return "Skills & MCP";
     if (store.activeView === "models_runtime") return "Models & Runtime";
-    return store.activeSession?.title ?? "New Session";
+    const active = store.activeSession;
+    if (!active) return "New Session";
+    const title = active.title.trim();
+    if (
+      !title ||
+      (store.isSessionEmpty(active.id) &&
+        title.toLowerCase() === breadcrumbWorkspace.toLowerCase())
+    ) {
+      return "New Session";
+    }
+    return title;
   });
 
   let compactTelemetryLabel = $derived.by(() => {

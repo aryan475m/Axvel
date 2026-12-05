@@ -46,7 +46,7 @@
       }
     } else if (mod && key === "n") {
       e.preventDefault();
-      void store.createNewSession();
+      store.startNewSession();
     } else if (e.key === "Escape") {
       if (store.quickOpenOpen) {
         store.closeQuickOpen();

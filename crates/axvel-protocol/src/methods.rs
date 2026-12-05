@@ -437,6 +437,30 @@ impl RpcMethod for SessionMessages {
     type Result = SessionMessagesResult;
 }
 
+/// `session.prune_empty` RPC method.
+pub struct SessionPruneEmpty;
+
+/// Parameters for `session.prune_empty`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionPruneEmptyParams {
+    /// Optional filter by workspace root; when omitted prunes across all workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+}
+
+/// Result of `session.prune_empty`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionPruneEmptyResult {
+    /// Number of empty orphan sessions deleted.
+    pub deleted: usize,
+}
+
+impl RpcMethod for SessionPruneEmpty {
+    const METHOD: &'static str = "session.prune_empty";
+    type Params = SessionPruneEmptyParams;
+    type Result = SessionPruneEmptyResult;
+}
+
 // ---------------------------------------------------------------------------
 // policy.*
 // ---------------------------------------------------------------------------
@@ -2212,6 +2236,12 @@ mod tests {
         assert_eq!(
             "terminal.exit".parse::<EventTopic>().expect("parse exit"),
             EventTopic::TerminalExit
+        );
+        assert_eq!(
+            "session.updated"
+                .parse::<EventTopic>()
+                .expect("parse session.updated"),
+            EventTopic::SessionUpdated
         );
         assert!("nonexistent.topic".parse::<EventTopic>().is_err());
     }

@@ -45,6 +45,7 @@ import {
   pickModelFolder,
   pickRuntimeBinary,
   pickWorkspaceDir,
+  pruneEmptySessions,
   reconnectDaemon,
   reloadSkills,
   removeGitWorktree,
@@ -107,6 +108,7 @@ import type {
   SessionDiffResult,
   SessionMode,
   SessionSummary,
+  SessionUpdatedData,
   SettingsTab,
   SideQuestionMessage,
   SideQuestionTabState,
@@ -222,6 +224,9 @@ class AxvelStore {
   pinnedSessionIds = $state<string[]>(loadPinned());
   draftMode = $state<"auto" | "plan">("auto");
   draftProfile = $state<string | null>(null);
+  draftWorktreePath = $state<string | null>(null);
+  composerFocusSeq = $state<number>(0);
+  submittingTurn = $state<boolean>(false);
   autonomy = $state<AutonomyLevel>("ask");
   policyRulesCount = $state<number>(0);
   attachedFiles = $state<string[]>([]);
@@ -256,6 +261,9 @@ class AxvelStore {
 
   private initialized = false;
   private eventStreamAttached = false;
+  private draftExplicit = false;
+  private hasHydratedSessions = false;
+  private hasPrunedEmptySessions = false;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private unlistenStatus: (() => void) | null = null;
   private visibilityHandler: (() => void) | null = null;
@@ -1118,7 +1126,7 @@ class AxvelStore {
       this.eventStreamAttached = true;
     }
     await Promise.all([
-      this.loadSessions(),
+      this.pruneAndLoadSessions(),
       this.refreshTelemetry(),
       this.refreshPolicy(),
       this.refreshSkillsAndMcp(),
@@ -1680,6 +1688,8 @@ class AxvelStore {
     });
     if (res.session) {
       this.sessions = this.sessions.map((s) => (s.id === res.session?.id ? res.session : s));
+    } else if (!this.activeSessionId) {
+      this.draftWorktreePath = res.worktree.path;
     }
     this.addWorkspace(res.worktree.path);
     this.activeWorkspace = res.worktree.path;
@@ -1691,6 +1701,8 @@ class AxvelStore {
     if (this.activeSessionId && this.connection.connected) {
       const updated = await attachGitWorktree(this.activeSessionId, worktreePath);
       this.sessions = this.sessions.map((s) => (s.id === updated.id ? updated : s));
+    } else if (!this.activeSessionId) {
+      this.draftWorktreePath = worktreePath;
     }
     this.activeWorkspace = worktreePath;
     await this.refreshGitState(worktreePath);
@@ -1700,6 +1712,12 @@ class AxvelStore {
     if (!this.connection.connected || !this.activeWorkspace) return;
     const base = this.gitStatus?.repo_root ?? this.activeWorkspace;
     await removeGitWorktree(base, worktreePath, force);
+    if (
+      this.draftWorktreePath &&
+      normalizePath(this.draftWorktreePath) === normalizePath(worktreePath)
+    ) {
+      this.draftWorktreePath = null;
+    }
     if (normalizePath(this.activeWorkspace) === normalizePath(worktreePath)) {
       this.activeWorkspace = base;
     }
@@ -1787,6 +1805,14 @@ class AxvelStore {
     }
   }
 
+  private async pruneAndLoadSessions(): Promise<void> {
+    if (!this.hasPrunedEmptySessions) {
+      this.hasPrunedEmptySessions = true;
+      await pruneEmptySessions().catch(() => 0);
+    }
+    await this.loadSessions();
+  }
+
   async loadSessions(): Promise<void> {
     if (!this.connection.connected) return;
     const list = await listSessions();
@@ -1805,13 +1831,16 @@ class AxvelStore {
       this.activeSessionId = null;
     }
 
-    if (!this.activeSessionId) {
-      const match = this.workspaceSessions[0] ?? list[0] ?? null;
+    if (!this.hasHydratedSessions && !this.activeSessionId && !this.draftExplicit) {
+      const match = this.activeWorkspace
+        ? (this.workspaceSessions[0] ?? null)
+        : (list[0] ?? null);
       if (match) {
         this.activeSessionId = match.id;
         this.draftMode = toUiMode(match.mode);
       }
     }
+    this.hasHydratedSessions = true;
   }
 
   private addWorkspace(path: string): void {
@@ -1826,9 +1855,13 @@ class AxvelStore {
   setActiveWorkspace(path: string): void {
     this.addWorkspace(path);
     this.activeWorkspace = path;
+    this.draftWorktreePath = null;
     this.workspaceFiles = [];
     void this.refreshGitState(path);
     void this.refreshGitDiff(path);
+    if (this.activeSessionId === null) {
+      return;
+    }
     const first = this.workspaceSessions[0] ?? null;
     this.activeSessionId = first ? first.id : null;
     if (first) {
@@ -1836,6 +1869,8 @@ class AxvelStore {
       void this.loadSessionMessages(first.id);
       void this.refreshSessionDiff(first.id);
       void this.refreshCheckpoints(first.id);
+    } else {
+      this.draftMode = "auto";
     }
   }
 
@@ -1859,6 +1894,8 @@ class AxvelStore {
 
   selectSession(sessionId: string): void {
     this.activeSessionId = sessionId;
+    this.draftExplicit = false;
+    this.draftWorktreePath = null;
     this.activeView = "session";
     const found = this.sessions.find((s) => s.id === sessionId);
     if (found) {
@@ -1871,42 +1908,26 @@ class AxvelStore {
     }
   }
 
-  async createNewSession(mode?: SessionMode, title?: string): Promise<SessionSummary | null> {
-    if (!this.connection.connected) {
-      const ok = await this.recoverConnection();
-      if (!ok) {
-        this.globalError =
-          this.connection.error ?? "Could not reach axveld daemon to create a session.";
-        return null;
-      }
-    }
-    this.globalError = null;
-    const ws = this.activeWorkspace || (await getDefaultWorkspaceDir());
-    this.addWorkspace(ws);
-    this.activeWorkspace = ws;
-    void this.refreshGitState(ws);
+  focusComposer(): void {
+    this.composerFocusSeq += 1;
+  }
 
-    const chosenMode = mode ?? this.draftMode;
-    try {
-      const created = await createSession({
-        workspace: ws,
-        mode: chosenMode,
-        title,
-        profile: this.draftProfile ?? undefined,
-      });
-      this.sessions = [created, ...this.sessions];
-      this.activeSessionId = created.id;
-      this.activeView = "session";
-      this.draftMode = toUiMode(created.mode);
-      if (!this.timelines[created.id]) {
-        this.timelines = { ...this.timelines, [created.id]: [] };
-      }
-      return created;
-    } catch (err) {
-      await this.handleActionError(err);
-      this.globalError = formatErr(err);
-      return null;
+  isSessionEmpty(sessionId: string): boolean {
+    return (this.timelines[sessionId]?.length ?? 0) === 0 && !this.activeTurns[sessionId];
+  }
+
+  startNewSession(): void {
+    this.activeView = "session";
+    if (this.activeSessionId === null || this.isSessionEmpty(this.activeSessionId)) {
+      this.focusComposer();
+      return;
     }
+    this.activeSessionId = null;
+    this.draftExplicit = true;
+    this.draftMode = "auto";
+    this.draftWorktreePath = null;
+    this.attachedFiles = [];
+    this.focusComposer();
   }
 
   async renameActiveSession(title: string): Promise<void> {
@@ -1928,6 +1949,8 @@ class AxvelStore {
       this.activeSessionId = fallback ? fallback.id : null;
       if (fallback) {
         this.draftMode = toUiMode(fallback.mode);
+      } else {
+        this.draftMode = "auto";
       }
     }
   }
@@ -1944,56 +1967,102 @@ class AxvelStore {
     this.sessions = this.sessions.map((s) => (s.id === updated.id ? updated : s));
   }
 
-  async sendMessage(rawText: string): Promise<void> {
+  async sendMessage(rawText: string): Promise<boolean> {
     const text = rawText.trim();
     const files = [...this.attachedFiles];
-    if (!text && files.length === 0) return;
+    if ((!text && files.length === 0) || this.submittingTurn) return false;
     if (!this.connection.connected) {
       const ok = await this.recoverConnection();
       if (!ok) {
         this.globalError = this.connection.error ?? "Not connected to axveld daemon.";
-        return;
+        return false;
       }
     }
 
+    this.submittingTurn = true;
     this.globalError = null;
     this.activeView = "session";
+
+    let createdDraftSession: SessionSummary | null = null;
     let session = this.activeSession;
-    if (!session) {
-      session = await this.createNewSession(this.draftMode);
-    }
-    if (!session) return;
-
-    const sessionId = session.id;
-    this.attachedFiles = [];
-    this.appendTimelineItem(sessionId, {
-      kind: "user",
-      id: uid("usr"),
-      text,
-      files: files.length > 0 ? files : undefined,
-      ts: new Date().toISOString(),
-    });
-
-    const parts: ContentPart[] = [];
-    for (const path of files) {
-      parts.push({ type: "file_ref", path });
-    }
-    if (text) {
-      parts.push({ type: "text", text });
-    }
+    let sessionId: string | null = session?.id ?? null;
+    let optimisticUserId: string | null = null;
 
     try {
-      const res = await submitTurn(sessionId, parts);
-      this.activeTurns = { ...this.activeTurns, [sessionId]: res.turn_id };
-    } catch (err) {
-      await this.handleActionError(err);
-      this.appendTimelineItem(sessionId, {
-        kind: "notice",
-        id: uid("err"),
-        level: "error",
-        message: formatErr(err),
+      if (!session) {
+        const ws =
+          this.draftWorktreePath || this.activeWorkspace || (await getDefaultWorkspaceDir());
+        const initialTitle = deriveSessionTitle(text, files);
+        const created = await createSession({
+          workspace: ws,
+          mode: this.draftMode,
+          title: initialTitle,
+          profile: this.draftProfile ?? undefined,
+        });
+        createdDraftSession = created;
+        this.addWorkspace(created.workspace_root);
+        this.activeWorkspace = created.workspace_root;
+        this.draftWorktreePath = null;
+        this.draftExplicit = false;
+        void this.refreshGitState(created.workspace_root);
+        this.sessions = [created, ...this.sessions];
+        this.activeSessionId = created.id;
+        this.draftMode = toUiMode(created.mode);
+        this.timelines = { ...this.timelines, [created.id]: [] };
+        session = created;
+        sessionId = created.id;
+      }
+
+      const targetSessionId = session.id;
+      optimisticUserId = uid("usr");
+      this.appendTimelineItem(targetSessionId, {
+        kind: "user",
+        id: optimisticUserId,
+        text,
+        files: files.length > 0 ? files : undefined,
         ts: new Date().toISOString(),
       });
+
+      const parts: ContentPart[] = [];
+      for (const path of files) {
+        parts.push({ type: "file_ref", path });
+      }
+      if (text) {
+        parts.push({ type: "text", text });
+      }
+
+      const res = await submitTurn(targetSessionId, parts);
+      this.attachedFiles = [];
+      this.activeTurns = { ...this.activeTurns, [targetSessionId]: res.turn_id };
+      return true;
+    } catch (err) {
+      await this.handleActionError(err);
+      this.globalError = formatErr(err);
+
+      if (sessionId && optimisticUserId) {
+        const currentItems = this.timelines[sessionId] ?? [];
+        this.timelines = {
+          ...this.timelines,
+          [sessionId]: currentItems.filter((item) => item.id !== optimisticUserId),
+        };
+      }
+
+      if (createdDraftSession) {
+        const createdId = createdDraftSession.id;
+        this.sessions = this.sessions.filter((s) => s.id !== createdId);
+        const nextTimelines = { ...this.timelines };
+        delete nextTimelines[createdId];
+        this.timelines = nextTimelines;
+        if (this.activeSessionId === createdId) {
+          this.activeSessionId = null;
+          this.draftExplicit = true;
+        }
+        void deleteSession(createdId).catch(() => {});
+      }
+
+      return false;
+    } finally {
+      this.submittingTurn = false;
     }
   }
 
@@ -2255,6 +2324,20 @@ class AxvelStore {
         void this.refreshSessionDiff(sessionId);
         break;
       }
+      case "session.updated": {
+        const data = ev.data as SessionUpdatedData;
+        const exists = this.sessions.some((s) => s.id === data.session_id);
+        if (exists) {
+          this.sessions = this.sessions.map((s) =>
+            s.id === data.session_id
+              ? { ...s, title: data.title, updated_at: data.updated_at }
+              : s,
+          );
+        } else {
+          void this.loadSessions();
+        }
+        break;
+      }
       default:
         break;
     }
@@ -2336,6 +2419,44 @@ class AxvelStore {
       ),
     };
   }
+}
+
+function deriveSessionTitle(text: string, files: string[]): string | undefined {
+  let collapsed = text.replace(/\s+/g, " ").trim();
+  while (collapsed.length > 0) {
+    const before = collapsed;
+    collapsed = collapsed.replace(/^[\s#>*+•~`_]+/, "");
+    if (/^\[[ xX]\]$/.test(collapsed)) {
+      collapsed = "";
+    } else {
+      collapsed = collapsed.replace(/^\[[ xX]\]\s+/, "");
+    }
+    collapsed = collapsed.replace(/^[\s!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~•–—“”‘’]+/, "");
+    if (collapsed === before) break;
+  }
+
+  let source = collapsed;
+  if (!source && files.length > 0) {
+    const clean = files[0].replace(/\\/g, "/").replace(/\/+$/, "");
+    const parts = clean.split("/");
+    source = (parts[parts.length - 1] || files[0]).trim();
+  }
+  if (!source) return undefined;
+
+  const maxChars = 56;
+  const minWordBoundary = 24;
+  const chars = Array.from(source);
+  if (chars.length <= maxChars) return source;
+
+  const prefix = chars.slice(0, maxChars - 1).join("");
+  const lastSpace = prefix.lastIndexOf(" ");
+  const sliced =
+    lastSpace >= 0 && Array.from(prefix.slice(0, lastSpace)).length >= minWordBoundary
+      ? prefix.slice(0, lastSpace)
+      : prefix;
+  const trimmed = sliced.replace(/[\s.,:;!?_\-/\\(\[{"']+$/, "");
+  const base = trimmed || prefix.trimEnd();
+  return `${base}…`;
 }
 
 function normalizePath(p: string): string {

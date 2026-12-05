@@ -31,8 +31,7 @@
     <button
       type="button"
       class="new-session-btn"
-      disabled={store.connecting}
-      onclick={() => store.createNewSession()}
+      onclick={() => store.startNewSession()}
     >
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
         <path d="M8 3V13M3 8H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />

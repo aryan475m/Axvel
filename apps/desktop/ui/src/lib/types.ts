@@ -43,7 +43,8 @@ export type EventTopic =
   | "runtime.log"
   | "diagnostics.updated"
   | "terminal.output"
-  | "terminal.exit";
+  | "terminal.exit"
+  | "session.updated";
 
 export interface EventEnvelope {
   seq: number;
@@ -128,6 +129,12 @@ export interface TerminalOutputData {
 export interface TerminalExitData {
   id: string;
   exit_code?: number | null;
+}
+
+export interface SessionUpdatedData {
+  session_id: string;
+  title: string;
+  updated_at: string;
 }
 
 export interface TerminalSessionDto {

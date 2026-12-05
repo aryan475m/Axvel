@@ -13,7 +13,7 @@ use axvel_inference::providers::{
     RoutingPolicy, ScriptedResponse, SecretStore, StopReason, TokenUsage,
 };
 use axvel_ipc::{AuthToken, IpcClient, IpcEndpoint};
-use axvel_protocol::events::{ApprovalRequestedData, EventTopic};
+use axvel_protocol::events::{ApprovalRequestedData, EventTopic, SessionUpdatedData};
 use axvel_protocol::hw::HardwareSnapshot;
 use axvel_protocol::methods::{
     ApprovalDecision, ApprovalRespond, ApprovalRespondParams, ApprovalScope, AutonomyLevel,
@@ -30,12 +30,14 @@ use axvel_protocol::methods::{
     ProviderRemoveParams, ProviderSetRouting, ProviderSetRoutingParams, ProviderSyncModels,
     ProviderSyncModelsParams, ProviderSyncModelsResult, ProviderTest, ProviderTestParams,
     ProviderTestResult, ProviderUpsert, ProviderUpsertParams, RewindScope, SessionCreate,
-    SessionCreateParams, SessionDiffResult, SessionMessages, SessionMessagesParams, SessionMode,
-    SessionSummary, SessionUpdate, SessionUpdateParams, SideQuestionAsk, SideQuestionAskParams,
-    TerminalClose, TerminalCloseParams, TerminalCreate, TerminalCreateParams, TerminalHistory,
-    TerminalHistoryParams, TerminalList, TerminalResize, TerminalResizeParams, TerminalWrite,
-    TerminalWriteParams, TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams,
-    WorkspaceListFiles, WorkspaceListFilesParams, WorkspaceReadFile, WorkspaceReadFileParams,
+    SessionCreateParams, SessionDiffResult, SessionGet, SessionGetParams, SessionList,
+    SessionListParams, SessionMessages, SessionMessagesParams, SessionMode, SessionPruneEmpty,
+    SessionPruneEmptyParams, SessionSummary, SessionUpdate, SessionUpdateParams, SideQuestionAsk,
+    SideQuestionAskParams, TerminalClose, TerminalCloseParams, TerminalCreate,
+    TerminalCreateParams, TerminalHistory, TerminalHistoryParams, TerminalList, TerminalResize,
+    TerminalResizeParams, TerminalWrite, TerminalWriteParams, TurnRewind, TurnRewindParams,
+    TurnSubmit, TurnSubmitParams, WorkspaceListFiles, WorkspaceListFilesParams, WorkspaceReadFile,
+    WorkspaceReadFileParams,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde_json::json;
@@ -1500,4 +1502,338 @@ async fn e2e_terminal_pty_create_write_output_and_close() {
     drop(client);
     service.shutdown().await;
     let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn e2e_auto_titles_default_session_on_first_turn_and_prunes_empty_orphans() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("axvel-home");
+    let ws = tmp.path().join("Axvel");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let mock = Arc::new(MockProvider::new(
+        "mock-local",
+        vec![
+            ScriptedResponse::Events(vec![
+                ChatEvent::TextDelta("Done 1.".to_owned()),
+                ChatEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+            ScriptedResponse::Events(vec![
+                ChatEvent::TextDelta("Done 2.".to_owned()),
+                ChatEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+            ScriptedResponse::Events(vec![
+                ChatEvent::TextDelta("Done 3.".to_owned()),
+                ChatEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+            ScriptedResponse::Events(vec![
+                ChatEvent::TextDelta("Done 4.".to_owned()),
+                ChatEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+        ],
+    ));
+
+    let router = Arc::new(ProviderRouter::new(RoutingPolicy::PreferLocal));
+    router.upsert(
+        EndpointConfig {
+            id: "mock-local".to_owned(),
+            kind: EndpointKind::Mock,
+            base_url: None,
+            key_ref: None,
+            is_local: true,
+            default_model: Some("mock-1".to_owned()),
+            models: vec!["mock-1".to_owned()],
+        },
+        mock,
+    );
+
+    let paths = AxvelPaths::from_root(home.clone());
+    let service = Arc::new(
+        DaemonService::new(
+            paths.clone(),
+            AxvelConfig::default(),
+            DaemonOptions {
+                router: Some(router.clone()),
+                secrets: Some(Arc::new(MemorySecretStore::new())),
+                policy: PolicyConfig {
+                    approve_policy: ApprovePolicy::Auto,
+                    rules: Vec::new(),
+                },
+                workspace: Some(ws.clone()),
+                socket_name: Some(format!("autotitle-{}", Ulid::generate())),
+                in_memory_store: false,
+            },
+        )
+        .await
+        .expect("daemon service"),
+    );
+
+    let endpoint =
+        IpcEndpoint::from_runtime_dir(&paths.run_dir(), &format!("autotitle-{}", Ulid::generate()));
+    let (server, bound_ep, bound_tok) = service
+        .bind_ipc(Some(endpoint), Some(AuthToken::generate()))
+        .expect("bind ipc");
+    let shutdown = service.shutdown_token().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve(shutdown).await;
+    });
+
+    let (client, mut events) = IpcClient::connect(&bound_ep, &bound_tok, ClientKind::Desktop)
+        .await
+        .expect("connect");
+
+    let _sub = client
+        .call::<EventsSubscribe>(EventsSubscribeParams {
+            topics: vec![],
+            session_id: None,
+            since_seq: Some(0),
+        })
+        .await
+        .expect("subscribe");
+
+    // 1. Default workspace-named session (`title: None`) gets auto-titled on first turn.submit.
+    let ws_named = client
+        .call::<SessionCreate>(SessionCreateParams {
+            workspace: ws.clone(),
+            mode: SessionMode::Auto,
+            title: None,
+            profile: None,
+        })
+        .await
+        .expect("create ws_named");
+    assert_eq!(ws_named.title, "Axvel");
+
+    let _t1 = client
+        .call::<TurnSubmit>(TurnSubmitParams {
+            session_id: ws_named.id.clone(),
+            input: vec![ContentPart::Text {
+                text: "## Fix duplicate\n  sessions in sidebar".to_owned(),
+            }],
+        })
+        .await
+        .expect("turn 1");
+
+    let mut saw_updated_1 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timeout turn 1")
+            .expect("events closed");
+        if ev.session_id.as_ref() != Some(&ws_named.id) {
+            continue;
+        }
+        if ev.topic == EventTopic::SessionUpdated {
+            let data: SessionUpdatedData =
+                serde_json::from_value(ev.data).expect("parse session.updated");
+            assert_eq!(data.title, "Fix duplicate sessions in sidebar");
+            saw_updated_1 = true;
+        } else if ev.topic == EventTopic::TurnCompleted {
+            break;
+        }
+    }
+    assert!(saw_updated_1, "expected session.updated event");
+
+    let fetched_1 = client
+        .call::<SessionGet>(SessionGetParams {
+            session_id: ws_named.id.clone(),
+        })
+        .await
+        .expect("get ws_named");
+    assert_eq!(fetched_1.title, "Fix duplicate sessions in sidebar");
+
+    // Second turn must NOT overwrite the title.
+    let _t1b = client
+        .call::<TurnSubmit>(TurnSubmitParams {
+            session_id: ws_named.id.clone(),
+            input: vec![ContentPart::Text {
+                text: "Completely different follow-up question".to_owned(),
+            }],
+        })
+        .await
+        .expect("turn 1b");
+    loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timeout turn 1b")
+            .expect("events closed");
+        if ev.session_id.as_ref() == Some(&ws_named.id) && ev.topic == EventTopic::TurnCompleted {
+            break;
+        }
+    }
+    let fetched_1b = client
+        .call::<SessionGet>(SessionGetParams {
+            session_id: ws_named.id.clone(),
+        })
+        .await
+        .expect("get ws_named after 2nd turn");
+    assert_eq!(fetched_1b.title, "Fix duplicate sessions in sidebar");
+
+    // 2. `"New Session"` title gets auto-titled on first turn.submit.
+    let new_sess = client
+        .call::<SessionCreate>(SessionCreateParams {
+            workspace: ws.clone(),
+            mode: SessionMode::Auto,
+            title: Some("New Session".to_owned()),
+            profile: None,
+        })
+        .await
+        .expect("create new_sess");
+
+    let _t2 = client
+        .call::<TurnSubmit>(TurnSubmitParams {
+            session_id: new_sess.id.clone(),
+            input: vec![ContentPart::Text {
+                text: "Refactor IPC reconnect backoff".to_owned(),
+            }],
+        })
+        .await
+        .expect("turn 2");
+
+    let mut saw_updated_2 = false;
+    loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timeout turn 2")
+            .expect("events closed");
+        if ev.session_id.as_ref() != Some(&new_sess.id) {
+            continue;
+        }
+        if ev.topic == EventTopic::SessionUpdated {
+            let data: SessionUpdatedData =
+                serde_json::from_value(ev.data).expect("parse session.updated 2");
+            assert_eq!(data.title, "Refactor IPC reconnect backoff");
+            saw_updated_2 = true;
+        } else if ev.topic == EventTopic::TurnCompleted {
+            break;
+        }
+    }
+    assert!(saw_updated_2);
+
+    // 3. Explicit custom title is preserved.
+    let custom_sess = client
+        .call::<SessionCreate>(SessionCreateParams {
+            workspace: ws.clone(),
+            mode: SessionMode::Auto,
+            title: Some("Custom Pinned Title".to_owned()),
+            profile: None,
+        })
+        .await
+        .expect("create custom_sess");
+    let _t3 = client
+        .call::<TurnSubmit>(TurnSubmitParams {
+            session_id: custom_sess.id.clone(),
+            input: vec![ContentPart::Text {
+                text: "Should not overwrite custom title".to_owned(),
+            }],
+        })
+        .await
+        .expect("turn 3");
+    loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timeout turn 3")
+            .expect("events closed");
+        if ev.session_id.as_ref() == Some(&custom_sess.id) {
+            assert_ne!(ev.topic, EventTopic::SessionUpdated);
+            if ev.topic == EventTopic::TurnCompleted {
+                break;
+            }
+        }
+    }
+    let fetched_custom = client
+        .call::<SessionGet>(SessionGetParams {
+            session_id: custom_sess.id.clone(),
+        })
+        .await
+        .expect("get custom_sess");
+    assert_eq!(fetched_custom.title, "Custom Pinned Title");
+
+    // 4. Create orphan 0-message/0-turn sessions and prune via `session.prune_empty`.
+    let orphan_1 = client
+        .call::<SessionCreate>(SessionCreateParams {
+            workspace: ws.clone(),
+            mode: SessionMode::Auto,
+            title: None,
+            profile: None,
+        })
+        .await
+        .expect("orphan 1");
+    let orphan_2 = client
+        .call::<SessionCreate>(SessionCreateParams {
+            workspace: ws.clone(),
+            mode: SessionMode::Auto,
+            title: Some("New Session".to_owned()),
+            profile: None,
+        })
+        .await
+        .expect("orphan 2");
+
+    let prune_res = client
+        .call::<SessionPruneEmpty>(SessionPruneEmptyParams {
+            workspace: Some(ws.clone()),
+        })
+        .await
+        .expect("session.prune_empty");
+    assert_eq!(prune_res.deleted, 2);
+
+    let listed = client
+        .call::<SessionList>(SessionListParams { workspace: None })
+        .await
+        .expect("session.list");
+    let ids: Vec<_> = listed.sessions.iter().map(|s| &s.id).collect();
+    assert!(!ids.contains(&&orphan_1.id));
+    assert!(!ids.contains(&&orphan_2.id));
+    assert!(ids.contains(&&ws_named.id));
+    assert!(ids.contains(&&new_sess.id));
+    assert!(ids.contains(&&custom_sess.id));
+
+    // 5. Create another orphan and verify DaemonService::new startup prunes it automatically.
+    let orphan_startup = client
+        .call::<SessionCreate>(SessionCreateParams {
+            workspace: ws.clone(),
+            mode: SessionMode::Auto,
+            title: None,
+            profile: None,
+        })
+        .await
+        .expect("orphan startup");
+
+    drop(client);
+    service.shutdown().await;
+    let _ = server_task.await;
+
+    let restarted = DaemonService::new(
+        paths,
+        AxvelConfig::default(),
+        DaemonOptions {
+            router: Some(router),
+            secrets: Some(Arc::new(MemorySecretStore::new())),
+            policy: PolicyConfig::default(),
+            workspace: Some(ws.clone()),
+            socket_name: Some(format!("autotitle-restart-{}", Ulid::generate())),
+            in_memory_store: false,
+        },
+    )
+    .await
+    .expect("restarted daemon service");
+
+    let after_restart = restarted
+        .store()
+        .list_sessions(None)
+        .await
+        .expect("list after restart");
+    let restart_ids: Vec<_> = after_restart.iter().map(|s| &s.id).collect();
+    assert!(!restart_ids.contains(&&orphan_startup.id));
+    assert_eq!(restart_ids.len(), 3);
+
+    restarted.shutdown().await;
 }

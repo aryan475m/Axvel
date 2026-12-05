@@ -245,6 +245,10 @@ enum DbCmd {
         id: SessionId,
         reply: oneshot::Sender<Result<bool, CoreError>>,
     },
+    PruneEmptySessions {
+        workspace: Option<PathBuf>,
+        reply: oneshot::Sender<Result<usize, CoreError>>,
+    },
     RecordBlob {
         hash: String,
         bytes: u64,
@@ -482,6 +486,9 @@ impl Store {
                         }
                         DbCmd::DeleteSession { id, reply } => {
                             let _ = reply.send(delete_session(&conn, &id));
+                        }
+                        DbCmd::PruneEmptySessions { workspace, reply } => {
+                            let _ = reply.send(prune_empty_sessions(&conn, workspace.as_deref()));
                         }
                         DbCmd::RecordBlob {
                             hash,
@@ -809,6 +816,13 @@ impl Store {
     pub async fn delete_session(&self, id: &SessionId) -> Result<bool, CoreError> {
         let id = id.clone();
         self.call(|reply| DbCmd::DeleteSession { id, reply }).await
+    }
+
+    /// Delete sessions that have neither persisted messages nor persisted turns.
+    pub async fn prune_empty_sessions(&self, workspace: Option<&Path>) -> Result<usize, CoreError> {
+        let workspace = workspace.map(Path::to_path_buf);
+        self.call(|reply| DbCmd::PruneEmptySessions { workspace, reply })
+            .await
     }
 
     /// Record or update metadata for a stored content-addressed blob.
@@ -1375,6 +1389,27 @@ fn update_session_workspace(
 fn delete_session(conn: &Connection, id: &SessionId) -> Result<bool, CoreError> {
     let changed = conn.execute("DELETE FROM sessions WHERE id = ?1", params![id.as_str()])?;
     Ok(changed > 0)
+}
+
+fn prune_empty_sessions(conn: &Connection, workspace: Option<&Path>) -> Result<usize, CoreError> {
+    let deleted = if let Some(ws_root) = workspace {
+        let root_str = ws_root.to_string_lossy().into_owned();
+        conn.execute(
+            "DELETE FROM sessions
+             WHERE workspace_id IN (SELECT id FROM workspaces WHERE root = ?1)
+               AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)
+               AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = sessions.id)",
+            params![root_str],
+        )?
+    } else {
+        conn.execute(
+            "DELETE FROM sessions
+             WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)
+               AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = sessions.id)",
+            [],
+        )?
+    };
+    Ok(deleted)
 }
 
 fn record_blob(

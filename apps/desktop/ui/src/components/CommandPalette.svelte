@@ -29,7 +29,7 @@
         label: "New Session",
         group: "Actions",
         hint: "Ctrl+N",
-        run: () => void store.createNewSession(),
+        run: () => store.startNewSession(),
       },
       {
         id: "toggle-sidebar",

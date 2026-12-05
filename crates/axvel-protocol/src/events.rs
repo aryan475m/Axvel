@@ -74,6 +74,9 @@ pub enum EventTopic {
     /// Interactive PTY terminal session exited.
     #[serde(rename = "terminal.exit")]
     TerminalExit,
+    /// Session metadata (such as title) was updated.
+    #[serde(rename = "session.updated")]
+    SessionUpdated,
 }
 
 impl EventTopic {
@@ -101,6 +104,7 @@ impl EventTopic {
             Self::DiagnosticsUpdated => "diagnostics.updated",
             Self::TerminalOutput => "terminal.output",
             Self::TerminalExit => "terminal.exit",
+            Self::SessionUpdated => "session.updated",
         }
     }
 }
@@ -136,6 +140,7 @@ impl FromStr for EventTopic {
             "diagnostics.updated" => Ok(Self::DiagnosticsUpdated),
             "terminal.output" => Ok(Self::TerminalOutput),
             "terminal.exit" => Ok(Self::TerminalExit),
+            "session.updated" => Ok(Self::SessionUpdated),
             _ => Err(ProtocolError::UnknownEventTopic(s.to_owned())),
         }
     }
@@ -380,4 +385,15 @@ pub struct TerminalExitData {
     /// Process exit code if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+}
+
+/// Payload for `session.updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionUpdatedData {
+    /// Updated session identifier.
+    pub session_id: SessionId,
+    /// Updated human-readable session title.
+    pub title: String,
+    /// Timestamp of the update.
+    pub updated_at: DateTime<Utc>,
 }

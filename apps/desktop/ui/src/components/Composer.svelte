@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { store } from "../lib/store.svelte";
   import type { AutonomyLevel } from "../lib/types";
 
@@ -29,17 +30,31 @@
   }
 
   async function handleSubmit(): Promise<void> {
-    if ((!draft.trim() && store.attachedFiles.length === 0) || store.connecting) {
+    if (
+      (!draft.trim() && store.attachedFiles.length === 0) ||
+      store.connecting ||
+      store.submittingTurn
+    ) {
       return;
     }
     openMenu = null;
     const text = draft;
-    draft = "";
-    if (textareaEl) {
-      textareaEl.style.height = "auto";
+    const sent = await store.sendMessage(text);
+    if (sent) {
+      draft = "";
+      if (textareaEl) {
+        textareaEl.style.height = "auto";
+      }
     }
-    await store.sendMessage(text);
   }
+
+  $effect(() => {
+    if (store.composerFocusSeq > 0) {
+      void tick().then(() => {
+        textareaEl?.focus();
+      });
+    }
+  });
 
   function handleKeydown(e: KeyboardEvent): void {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -127,7 +142,9 @@
   });
 
   let canSend = $derived(
-    !store.connecting && (draft.trim().length > 0 || store.attachedFiles.length > 0),
+    !store.connecting &&
+      !store.submittingTurn &&
+      (draft.trim().length > 0 || store.attachedFiles.length > 0),
   );
 </script>
 
