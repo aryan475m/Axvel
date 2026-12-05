@@ -1,0 +1,245 @@
+//! Event topics, lossless event envelope, and typed event payloads.
+
+use std::fmt;
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::ProtocolError;
+use crate::ids::{ApprovalId, SessionId, ToolCallId};
+
+/// All daemon event topics emitted on the lossless event bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum EventTopic {
+    /// An agent turn started.
+    #[serde(rename = "turn.started")]
+    TurnStarted,
+    /// An agent turn completed successfully.
+    #[serde(rename = "turn.completed")]
+    TurnCompleted,
+    /// An agent turn terminated with an error.
+    #[serde(rename = "turn.failed")]
+    TurnFailed,
+    /// Incremental assistant text chunk.
+    #[serde(rename = "message.delta")]
+    MessageDelta,
+    /// Incremental reasoning/thinking chunk.
+    #[serde(rename = "reasoning.delta")]
+    ReasoningDelta,
+    /// A tool execution started.
+    #[serde(rename = "tool.started")]
+    ToolStarted,
+    /// A tool execution finished.
+    #[serde(rename = "tool.finished")]
+    ToolFinished,
+    /// Policy requires interactive user approval for a tool call.
+    #[serde(rename = "approval.requested")]
+    ApprovalRequested,
+    /// Context window token budget telemetry.
+    #[serde(rename = "context.usage")]
+    ContextUsage,
+    /// Context compaction checkpoint completed.
+    #[serde(rename = "compaction.completed")]
+    CompactionCompleted,
+    /// A workspace/chat checkpoint was created.
+    #[serde(rename = "checkpoint.created")]
+    CheckpointCreated,
+    /// An artifact was created or updated.
+    #[serde(rename = "artifact.updated")]
+    ArtifactUpdated,
+    /// An orchestrator task changed state.
+    #[serde(rename = "task.updated")]
+    TaskUpdated,
+    /// Live hardware utilization sample.
+    #[serde(rename = "hw.telemetry")]
+    HwTelemetry,
+    /// Model or runtime download progress update.
+    #[serde(rename = "download.progress")]
+    DownloadProgress,
+    /// Supervised runtime lifecycle state changed.
+    #[serde(rename = "runtime.state")]
+    RuntimeState,
+    /// Supervised runtime log line.
+    #[serde(rename = "runtime.log")]
+    RuntimeLog,
+    /// LSP or compiler diagnostics updated.
+    #[serde(rename = "diagnostics.updated")]
+    DiagnosticsUpdated,
+}
+
+impl EventTopic {
+    /// Canonical dotted topic string used on the wire and in SQLite.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TurnStarted => "turn.started",
+            Self::TurnCompleted => "turn.completed",
+            Self::TurnFailed => "turn.failed",
+            Self::MessageDelta => "message.delta",
+            Self::ReasoningDelta => "reasoning.delta",
+            Self::ToolStarted => "tool.started",
+            Self::ToolFinished => "tool.finished",
+            Self::ApprovalRequested => "approval.requested",
+            Self::ContextUsage => "context.usage",
+            Self::CompactionCompleted => "compaction.completed",
+            Self::CheckpointCreated => "checkpoint.created",
+            Self::ArtifactUpdated => "artifact.updated",
+            Self::TaskUpdated => "task.updated",
+            Self::HwTelemetry => "hw.telemetry",
+            Self::DownloadProgress => "download.progress",
+            Self::RuntimeState => "runtime.state",
+            Self::RuntimeLog => "runtime.log",
+            Self::DiagnosticsUpdated => "diagnostics.updated",
+        }
+    }
+}
+
+impl fmt::Display for EventTopic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EventTopic {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "turn.started" => Ok(Self::TurnStarted),
+            "turn.completed" => Ok(Self::TurnCompleted),
+            "turn.failed" => Ok(Self::TurnFailed),
+            "message.delta" => Ok(Self::MessageDelta),
+            "reasoning.delta" => Ok(Self::ReasoningDelta),
+            "tool.started" => Ok(Self::ToolStarted),
+            "tool.finished" => Ok(Self::ToolFinished),
+            "approval.requested" => Ok(Self::ApprovalRequested),
+            "context.usage" => Ok(Self::ContextUsage),
+            "compaction.completed" => Ok(Self::CompactionCompleted),
+            "checkpoint.created" => Ok(Self::CheckpointCreated),
+            "artifact.updated" => Ok(Self::ArtifactUpdated),
+            "task.updated" => Ok(Self::TaskUpdated),
+            "hw.telemetry" => Ok(Self::HwTelemetry),
+            "download.progress" => Ok(Self::DownloadProgress),
+            "runtime.state" => Ok(Self::RuntimeState),
+            "runtime.log" => Ok(Self::RuntimeLog),
+            "diagnostics.updated" => Ok(Self::DiagnosticsUpdated),
+            _ => Err(ProtocolError::UnknownEventTopic(s.to_owned())),
+        }
+    }
+}
+
+/// Lossless event envelope with monotonic sequence number.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EventEnvelope {
+    /// Monotonically increasing sequence number assigned by the event log.
+    pub seq: u64,
+    /// UTC timestamp when the event was emitted.
+    pub ts: DateTime<Utc>,
+    /// Optional owning session for session-scoped events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// Event topic identifier.
+    pub topic: EventTopic,
+    /// Topic-specific JSON payload.
+    pub data: Value,
+}
+
+/// Payload for `message.delta` and `reasoning.delta`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MessageDeltaData {
+    /// Incremental UTF-8 text fragment.
+    pub text: String,
+}
+
+/// Payload for `tool.started`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolStartedData {
+    /// Tool call identifier.
+    pub call_id: ToolCallId,
+    /// Tool name.
+    pub name: String,
+    /// Parsed tool arguments.
+    pub args: Value,
+}
+
+/// Payload for `tool.finished`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolFinishedData {
+    /// Tool call identifier.
+    pub call_id: ToolCallId,
+    /// Whether execution succeeded.
+    pub ok: bool,
+    /// Truncated summary for display.
+    pub summary: String,
+    /// Optional content-addressed blob hash if full output spilled to disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+}
+
+/// Risk classification surfaced on approval prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    /// Low-impact read or reversible action.
+    Low,
+    /// Workspace write or local execution.
+    Medium,
+    /// Destructive, privileged, or external network operation.
+    High,
+}
+
+/// Payload for `approval.requested`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalRequestedData {
+    /// Approval request identifier.
+    pub request_id: ApprovalId,
+    /// Tool requesting approval.
+    pub tool: String,
+    /// Tool call arguments.
+    pub args: Value,
+    /// Policy reason triggering the prompt.
+    pub reason: String,
+    /// Assessed risk level.
+    pub risk: RiskLevel,
+}
+
+/// Payload for `context.usage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContextUsageData {
+    /// Tokens consumed by tier 1 (frozen prefix).
+    pub prefix: u32,
+    /// Tokens consumed by tier 2 (compaction checkpoint).
+    pub compaction: u32,
+    /// Tokens consumed by tier 3 (active tail).
+    pub tail: u32,
+    /// Active context limit in tokens.
+    pub limit: u32,
+    /// Reported KV/prompt cache hit ratio (`0.0..=1.0`).
+    pub cache_hit_ratio: f32,
+}
+
+/// Payload for `download.progress`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DownloadProgressData {
+    /// Bytes downloaded so far.
+    pub bytes: u64,
+    /// Total expected bytes, if known.
+    pub total: Option<u64>,
+    /// Throughput in bytes per second.
+    pub rate: f64,
+}
+
+/// Payload for `runtime.state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeStateData {
+    /// Runtime identifier (e.g. `"llama-server"`).
+    pub runtime_id: String,
+    /// Current lifecycle status (e.g. `"starting"`, `"ready"`, `"stopped"`, `"failed"`).
+    pub state: String,
+    /// Optional detail or exit reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}

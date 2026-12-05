@@ -1,3 +1,19 @@
-//! Core configuration, persistence, blob storage, and event log for Axvel.
+//! Core paths, layered TOML configuration, structured logging, SQLite store,
+//! content-addressed blob storage, and lossless event bus for Axvel.
 
+pub mod blobs;
+pub mod config;
+pub mod error;
+pub mod events;
+pub mod logging;
+pub mod paths;
+pub mod store;
+
+pub use blobs::{BlobEntry, BlobStore};
+pub use config::AxvelConfig;
+pub use error::CoreError;
+pub use events::{EventBus, EventSubscription};
+pub use logging::{LogGuard, init_logging};
+pub use paths::AxvelPaths;
 pub use rusqlite;
+pub use store::{BlobRecord, Store, WorkspaceRecord};

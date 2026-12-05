@@ -1,0 +1,162 @@
+//! Layered TOML configuration (`defaults < global < workspace < AXVEL_* env < overrides`).
+
+use std::path::Path;
+
+use figment::Figment;
+use figment::providers::{Env, Format, Serialized, Toml};
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::paths::AxvelPaths;
+
+/// Top-level Axvel configuration schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+pub struct AxvelConfig {
+    /// Daemon process and IPC settings.
+    pub daemon: DaemonConfig,
+    /// Structured logging settings.
+    pub logging: LoggingConfig,
+    /// Local/remote inference defaults.
+    pub inference: InferenceConfig,
+    /// 3-tier context engine & compaction budgets.
+    pub context: ContextConfig,
+    /// SQLite & event log retention settings.
+    pub storage: StorageConfig,
+}
+
+/// Daemon process configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonConfig {
+    /// Logical socket/pipe name inside `run_dir`.
+    pub socket_name: String,
+    /// Hardware telemetry polling interval in milliseconds (default 1000 ms).
+    pub telemetry_interval_ms: u64,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            socket_name: "axveld".to_owned(),
+            telemetry_interval_ms: 1000,
+        }
+    }
+}
+
+/// Logging configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    /// Tracing filter directive (e.g. `"info,axvel=debug"`).
+    pub level: String,
+    /// Whether to write JSON logs to daily rolling files in `~/.axvel/logs/`.
+    pub json_file: bool,
+    /// Whether to also emit human-readable logs to stderr.
+    pub stderr: bool,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_owned(),
+            json_file: true,
+            stderr: false,
+        }
+    }
+}
+
+/// Inference runtime & download defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InferenceConfig {
+    /// Preferred local backend (`"auto"`, `"cuda"`, `"ovms"`, `"sycl"`, `"metal"`, `"rocm"`, `"vulkan"`, `"cpu"`).
+    pub backend: String,
+    /// Number of parallel range chunks when downloading model weights.
+    pub download_chunks: usize,
+    /// Maximum number of concurrent local inference slots.
+    pub parallel_slots: u32,
+}
+
+impl Default for InferenceConfig {
+    fn default() -> Self {
+        Self {
+            backend: "auto".to_owned(),
+            download_chunks: 4,
+            parallel_slots: 2,
+        }
+    }
+}
+
+/// Context window & compaction configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    /// Percentage of context window at which compaction triggers (default 75).
+    pub compact_at_pct: u8,
+    /// Hard ceiling percentage (default 90).
+    pub hard_ceiling_pct: u8,
+    /// Number of recent turns kept verbatim across compaction (default 4).
+    pub keep_recent_turns: usize,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            compact_at_pct: 75,
+            hard_ceiling_pct: 90,
+            keep_recent_turns: 4,
+        }
+    }
+}
+
+/// Storage & event log retention configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// Maximum number of rows retained in the SQLite `events` ring buffer.
+    pub event_log_max_rows: usize,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            event_log_max_rows: 50_000,
+        }
+    }
+}
+
+impl AxvelConfig {
+    /// Load layered configuration:
+    /// built-in defaults < `~/.axvel/config.toml` < `<workspace>/.axvel/config.toml` < `AXVEL_*` env < `overrides`.
+    pub fn load(
+        paths: &AxvelPaths,
+        workspace: Option<&Path>,
+        overrides: Option<Figment>,
+    ) -> Result<Self, CoreError> {
+        let mut figment = Figment::from(Serialized::defaults(Self::default()));
+
+        let global_file = paths.config_file();
+        if global_file.exists() {
+            figment = figment.merge(Toml::file(global_file));
+        }
+
+        if let Some(ws_root) = workspace {
+            let ws_file = AxvelPaths::workspace_config_file(ws_root);
+            if ws_file.exists() {
+                figment = figment.merge(Toml::file(ws_file));
+            }
+        }
+
+        figment = figment.merge(Env::prefixed("AXVEL_").split("__"));
+
+        if let Some(extra) = overrides {
+            figment = figment.merge(extra);
+        }
+
+        figment
+            .extract()
+            .map_err(|err| CoreError::Config(err.to_string()))
+    }
+}

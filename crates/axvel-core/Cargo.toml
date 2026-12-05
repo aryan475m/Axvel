@@ -9,7 +9,21 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+axvel-protocol.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+directories.workspace = true
+figment.workspace = true
 rusqlite.workspace = true
+rusqlite_migration.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+tokio.workspace = true
