@@ -11,6 +11,7 @@ use std::sync::Arc;
 use axvel_agent::{AgentError, ApprovePolicy, McpServerStatus};
 use axvel_code::{CodeError, RepoMapIndex, SearchOptions, search_workspace};
 use axvel_core::{InstalledModelRecord, StoredEndpointRecord};
+use axvel_exec::{ExecError, PtySpawnSpec};
 use axvel_inference::models::{
     DownloadProgress, DownloadRequest, FitVerdict, GgufMetadata, ModelCandidate, ModelRole,
     compute_file_sha256, download_with_resume, gguf_quant_label, parse_gguf_file_header,
@@ -57,10 +58,14 @@ use axvel_protocol::methods::{
     SessionMessageDto, SessionMessages, SessionMessagesParams, SessionMessagesResult,
     SessionRename, SessionRenameParams, SessionUpdate, SessionUpdateParams, SideQuestionAsk,
     SideQuestionAskParams, SideQuestionAskResult, SkillPointerDto, SkillsList, SkillsListResult,
-    SkillsReload, SkillsReloadResult, TurnCancel, TurnCancelParams, TurnRewind, TurnRewindParams,
-    TurnSubmit, TurnSubmitParams, TurnSubmitResult, WorkspaceListFiles, WorkspaceListFilesParams,
-    WorkspaceReadFile, WorkspaceReadFileParams,
+    SkillsReload, SkillsReloadResult, TerminalClose, TerminalCloseParams, TerminalCreate,
+    TerminalCreateParams, TerminalCreateResult, TerminalHistory, TerminalHistoryParams,
+    TerminalHistoryResult, TerminalList, TerminalListResult, TerminalResize, TerminalResizeParams,
+    TerminalSessionDto, TerminalWrite, TerminalWriteParams, TurnCancel, TurnCancelParams,
+    TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams, TurnSubmitResult,
+    WorkspaceListFiles, WorkspaceListFilesParams, WorkspaceReadFile, WorkspaceReadFileParams,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures_util::{FutureExt, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -292,6 +297,27 @@ impl DaemonRpcHandler {
                 Ok(p) => self.handle_mcp_restart(p).await,
                 Err(e) => Err(e),
             },
+            TerminalCreate::METHOD => match parse_params::<TerminalCreateParams>(params) {
+                Ok(p) => self.handle_terminal_create(p),
+                Err(e) => Err(e),
+            },
+            TerminalList::METHOD => self.handle_terminal_list(),
+            TerminalWrite::METHOD => match parse_params::<TerminalWriteParams>(params) {
+                Ok(p) => self.handle_terminal_write(p),
+                Err(e) => Err(e),
+            },
+            TerminalResize::METHOD => match parse_params::<TerminalResizeParams>(params) {
+                Ok(p) => self.handle_terminal_resize(p),
+                Err(e) => Err(e),
+            },
+            TerminalHistory::METHOD => match parse_params::<TerminalHistoryParams>(params) {
+                Ok(p) => self.handle_terminal_history(p),
+                Err(e) => Err(e),
+            },
+            TerminalClose::METHOD => match parse_params::<TerminalCloseParams>(params) {
+                Ok(p) => self.handle_terminal_close(p),
+                Err(e) => Err(e),
+            },
             other => Err(JsonRpcError::new(
                 error_codes::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),
@@ -340,6 +366,23 @@ impl DaemonRpcHandler {
             name: "providers".to_owned(),
             ok: true,
             message: format!("{} endpoint(s) registered", providers.len()),
+        });
+
+        let term_count = self
+            .service
+            .pty_manager()
+            .list()
+            .iter()
+            .filter(|t| t.running)
+            .count();
+        checks.push(DoctorCheck {
+            name: "process_isolation".to_owned(),
+            ok: true,
+            message: format!(
+                "{} · {} active PTY session(s)",
+                axvel_exec::default_isolation_level(),
+                term_count
+            ),
         });
 
         let healthy = checks.iter().all(|c| c.ok);
@@ -2051,6 +2094,110 @@ fn parse_params_default<T: DeserializeOwned + Default>(params: Value) -> Result<
         return Ok(T::default());
     }
     parse_params(params)
+}
+
+impl DaemonRpcHandler {
+    fn handle_terminal_create(&self, params: TerminalCreateParams) -> Result<Value, JsonRpcError> {
+        let cwd = match params.cwd {
+            Some(c) if c.is_absolute() => c,
+            Some(c) => params.workspace.join(c),
+            None => params.workspace,
+        };
+        let info = self
+            .service
+            .pty_manager()
+            .spawn(PtySpawnSpec {
+                cwd,
+                shell: params.shell,
+                args: Vec::new(),
+                cols: params.cols,
+                rows: params.rows,
+                env: Vec::new(),
+                max_memory_bytes: None,
+            })
+            .map_err(exec_to_rpc)?;
+        ok_json(TerminalCreateResult {
+            id: info.id,
+            shell: info.shell,
+            cwd: info.cwd,
+            pid: info.pid,
+            isolation: info.isolation,
+        })
+    }
+
+    fn handle_terminal_list(&self) -> Result<Value, JsonRpcError> {
+        let terminals = self
+            .service
+            .pty_manager()
+            .list()
+            .into_iter()
+            .map(TerminalSessionDto::from)
+            .collect();
+        ok_json(TerminalListResult {
+            terminals,
+            default_isolation: axvel_exec::default_isolation_level(),
+        })
+    }
+
+    fn handle_terminal_write(&self, params: TerminalWriteParams) -> Result<Value, JsonRpcError> {
+        let bytes = BASE64_STANDARD
+            .decode(params.data_b64.as_bytes())
+            .map_err(|err| {
+                JsonRpcError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("invalid base64 data_b64: {err}"),
+                    None,
+                )
+            })?;
+        self.service
+            .pty_manager()
+            .write(&params.id, &bytes)
+            .map_err(exec_to_rpc)?;
+        ok_json(AckResult { ok: true })
+    }
+
+    fn handle_terminal_resize(&self, params: TerminalResizeParams) -> Result<Value, JsonRpcError> {
+        self.service
+            .pty_manager()
+            .resize(&params.id, params.cols, params.rows)
+            .map_err(exec_to_rpc)?;
+        ok_json(AckResult { ok: true })
+    }
+
+    fn handle_terminal_history(
+        &self,
+        params: TerminalHistoryParams,
+    ) -> Result<Value, JsonRpcError> {
+        let bytes = self
+            .service
+            .pty_manager()
+            .history(&params.id)
+            .map_err(exec_to_rpc)?;
+        ok_json(TerminalHistoryResult {
+            id: params.id,
+            data_b64: BASE64_STANDARD.encode(&bytes),
+        })
+    }
+
+    fn handle_terminal_close(&self, params: TerminalCloseParams) -> Result<Value, JsonRpcError> {
+        let ok = self
+            .service
+            .pty_manager()
+            .close(&params.id)
+            .map_err(exec_to_rpc)?;
+        ok_json(AckResult { ok })
+    }
+}
+
+fn exec_to_rpc(err: ExecError) -> JsonRpcError {
+    let code = match &err {
+        ExecError::NotFound(_) => error_codes::NOT_FOUND,
+        ExecError::InvalidDimensions { .. } | ExecError::InvalidCwd(_) => {
+            error_codes::INVALID_PARAMS
+        }
+        _ => error_codes::INTERNAL_ERROR,
+    };
+    JsonRpcError::new(code, err.to_string(), None)
 }
 
 fn ok_json<T: Serialize>(val: T) -> Result<Value, JsonRpcError> {

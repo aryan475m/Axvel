@@ -1,5 +1,21 @@
 <script lang="ts">
   import { store } from "../lib/store.svelte";
+  import type { IsolationLevel } from "../lib/types";
+
+  function formatIsolation(level: IsolationLevel | null): string {
+    switch (level) {
+      case "job_object":
+        return "Job Object (kill-on-close)";
+      case "process_group":
+        return "Process Group";
+      case "sandboxed":
+        return "Sandboxed";
+      case "unsandboxed":
+        return "Unsandboxed";
+      default:
+        return "—";
+    }
+  }
 
   function formatGiB(bytes: number): string {
     return (bytes / 1024 ** 3).toFixed(1);
@@ -85,6 +101,10 @@
         <div class="hw-row">
           <span class="hw-k">Active Model</span>
           <span class="hw-v mono">{store.activeModelLabel}</span>
+        </div>
+        <div class="hw-row">
+          <span class="hw-k">Process Isolation</span>
+          <span class="hw-v mono">{formatIsolation(store.defaultIsolation)}</span>
         </div>
         <div class="hw-row">
           <span class="hw-k">Daemon</span>

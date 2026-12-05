@@ -11,6 +11,13 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
+function isInsideTerminal(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) {
+    return false;
+  }
+  return Boolean(target.closest(".terminal-surface, .xterm"));
+}
+
 function hasActiveTextSelection(): boolean {
   const selection = window.getSelection();
   if (!selection || selection.isCollapsed) {
@@ -26,9 +33,14 @@ export function installNativeShellGuards(): void {
   guardsInstalled = true;
 
   // Suppress WebView2 browser context menu everywhere except editable inputs or active text selections.
+  // Never show browser context menu inside xterm's hidden textarea.
   window.addEventListener(
     "contextmenu",
     (event) => {
+      if (isInsideTerminal(event.target)) {
+        event.preventDefault();
+        return;
+      }
       if (isEditableElement(event.target) || hasActiveTextSelection()) {
         return;
       }
@@ -56,6 +68,11 @@ export function installNativeShellGuards(): void {
 
       if (event.altKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
         event.preventDefault();
+        return;
+      }
+
+      if (isInsideTerminal(event.target) && mod && event.shiftKey && key === "c") {
+        // Let TerminalView handle Ctrl+Shift+C copy without opening DevTools.
         return;
       }
 

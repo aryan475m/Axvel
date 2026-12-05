@@ -7,6 +7,7 @@
   import FileViewerTab from "./FileViewerTab.svelte";
   import HardwarePanel from "./HardwarePanel.svelte";
   import SideQuestionTab from "./SideQuestionTab.svelte";
+  import TerminalView from "./TerminalView.svelte";
 
   interface Props {
     widthStyle?: string;
@@ -35,6 +36,13 @@
   }
 
   let launcherActions = $derived.by<LauncherAction[]>(() => [
+    {
+      id: "terminal",
+      label: "Terminal",
+      subtitle: "Interactive shell session inside an isolated PTY",
+      hint: "Ctrl+`",
+      run: () => void store.openTerminalTab({ forceNew: true }),
+    },
     {
       id: "review",
       label: "Review",
@@ -156,6 +164,8 @@
             <span class="tab-kind mono">↺</span>
           {:else if tab.kind === "hardware"}
             <span class="tab-kind mono">◈</span>
+          {:else if tab.kind === "terminal"}
+            <span class="tab-kind mono">&gt;_</span>
           {/if}
 
           <span class="tab-title" title={tab.filePath ?? tab.title}>{tab.title}</span>
@@ -189,6 +199,15 @@
         onclick={() => store.openNewLauncherTab()}
       >
         +
+      </button>
+      <button
+        type="button"
+        class="new-term-btn mono"
+        title="New Terminal tab (Ctrl+`)"
+        aria-label="New Terminal tab"
+        onclick={() => void store.openTerminalTab({ forceNew: true })}
+      >
+        &gt;_
       </button>
     </div>
 
@@ -254,6 +273,10 @@
       <CheckpointsPanel />
     {:else if activeTab.kind === "hardware"}
       <HardwarePanel />
+    {:else if activeTab.kind === "terminal" && activeTab.terminalId}
+      {#key activeTab.terminalId}
+        <TerminalView terminalId={activeTab.terminalId} />
+      {/key}
     {:else}
       <div class="launcher-scroll">
         <div class="launcher-center">
@@ -533,9 +556,24 @@
     flex-shrink: 0;
   }
 
-  .new-tab-btn:hover {
+  .new-tab-btn:hover,
+  .new-term-btn:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  .new-term-btn {
+    height: 24px;
+    padding: 0 6px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
   }
 
   .wb-controls {

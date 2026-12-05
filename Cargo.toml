@@ -15,9 +15,11 @@ axvel-agent = { path = "crates/axvel-agent" }
 axvel-code = { path = "crates/axvel-code" }
 axvel-core = { path = "crates/axvel-core" }
 axvel-daemon = { path = "crates/axvel-daemon" }
+axvel-exec = { path = "crates/axvel-exec" }
 axvel-inference = { path = "crates/axvel-inference" }
 axvel-ipc = { path = "crates/axvel-ipc" }
 axvel-protocol = { path = "crates/axvel-protocol" }
+base64 = "0.22"
 blake3 = "1.8"
 bytes = "1.12"
 chrono = { version = "0.4", features = ["serde"] }
@@ -35,6 +37,7 @@ insta = "1.49"
 interprocess = { version = "2.4", features = ["tokio"] }
 keyring = "4.2"
 nvml-wrapper = "0.13"
+portable-pty = "0.9"
 proptest = "1.12"
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "charset", "http2"] }

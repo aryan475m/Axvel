@@ -630,6 +630,8 @@ fn is_idempotent_read(method: &str) -> bool {
             | "checkpoint.list"
             | "checkpoint.diff"
             | "daemon.doctor"
+            | "terminal.list"
+            | "terminal.history"
     )
 }
 

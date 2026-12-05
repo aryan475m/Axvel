@@ -3,6 +3,7 @@
 use axvel_agent::AgentError;
 use axvel_code::CodeError;
 use axvel_core::CoreError;
+use axvel_exec::ExecError;
 use axvel_inference::providers::ProviderError;
 use axvel_inference::runtime::RuntimeError;
 use axvel_ipc::IpcError;
@@ -34,6 +35,10 @@ pub enum DaemonError {
     /// Code intelligence error.
     #[error("code error: {0}")]
     Code(#[from] CodeError),
+
+    /// PTY / process isolation error.
+    #[error("exec error: {0}")]
+    Exec(#[from] ExecError),
 
     /// Manifest or configuration parsing error.
     #[error("catalog error: {0}")]

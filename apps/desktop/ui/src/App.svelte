@@ -34,6 +34,9 @@
     } else if (mod && key === "i") {
       e.preventDefault();
       store.toggleWorkbench();
+    } else if (mod && (e.key === "`" || e.code === "Backquote")) {
+      e.preventDefault();
+      void store.focusOrCreateTerminalTab();
     } else if (mod && e.key === ",") {
       e.preventDefault();
       if (store.settingsOpen) {

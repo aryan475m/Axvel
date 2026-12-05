@@ -68,6 +68,12 @@ pub enum EventTopic {
     /// LSP or compiler diagnostics updated.
     #[serde(rename = "diagnostics.updated")]
     DiagnosticsUpdated,
+    /// Interactive PTY terminal output chunk (base64-encoded).
+    #[serde(rename = "terminal.output")]
+    TerminalOutput,
+    /// Interactive PTY terminal session exited.
+    #[serde(rename = "terminal.exit")]
+    TerminalExit,
 }
 
 impl EventTopic {
@@ -93,6 +99,8 @@ impl EventTopic {
             Self::RuntimeState => "runtime.state",
             Self::RuntimeLog => "runtime.log",
             Self::DiagnosticsUpdated => "diagnostics.updated",
+            Self::TerminalOutput => "terminal.output",
+            Self::TerminalExit => "terminal.exit",
         }
     }
 }
@@ -126,6 +134,8 @@ impl FromStr for EventTopic {
             "runtime.state" => Ok(Self::RuntimeState),
             "runtime.log" => Ok(Self::RuntimeLog),
             "diagnostics.updated" => Ok(Self::DiagnosticsUpdated),
+            "terminal.output" => Ok(Self::TerminalOutput),
+            "terminal.exit" => Ok(Self::TerminalExit),
             _ => Err(ProtocolError::UnknownEventTopic(s.to_owned())),
         }
     }
@@ -351,4 +361,23 @@ pub struct CheckpointCreatedData {
     pub msg_seq: u64,
     /// Checkpoint kind (`"turn"`, `"pre_rewind"`, `"manual"`).
     pub kind: String,
+}
+
+/// Payload for `terminal.output`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalOutputData {
+    /// Terminal session identifier.
+    pub id: String,
+    /// Base64-encoded raw output bytes from the PTY.
+    pub data_b64: String,
+}
+
+/// Payload for `terminal.exit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalExitData {
+    /// Terminal session identifier.
+    pub id: String,
+    /// Process exit code if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }

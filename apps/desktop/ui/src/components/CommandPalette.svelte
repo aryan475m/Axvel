@@ -53,6 +53,19 @@
         run: () => store.toggleWorkbench(),
       },
       {
+        id: "toggle-terminal",
+        label: "Toggle / Focus Terminal",
+        group: "Actions",
+        hint: "Ctrl+`",
+        run: () => void store.focusOrCreateTerminalTab(),
+      },
+      {
+        id: "new-terminal",
+        label: "Open New Terminal Tab",
+        group: "Actions",
+        run: () => void store.openTerminalTab({ forceNew: true }),
+      },
+      {
         id: "side-question",
         label: "Ask Isolated Side Question",
         group: "Actions",

@@ -9,6 +9,7 @@ use axvel_agent::{
     AgentRunner, ApprovalBroker, McpHost, PolicyConfig, PolicyEngine, SkillRegistry, ToolRegistry,
 };
 use axvel_core::{AxvelConfig, AxvelPaths, BlobStore, EventBus, Store, StoredEndpointRecord};
+use axvel_exec::{PtyEvent, PtyManager};
 use axvel_inference::hw::HardwareProbeCache;
 use axvel_inference::providers::{
     AnthropicConfig, AnthropicProvider, EndpointConfig, EndpointKind, GeminiConfig, GeminiProvider,
@@ -17,10 +18,11 @@ use axvel_inference::providers::{
 };
 use axvel_inference::runtime::RuntimeSupervisor;
 use axvel_ipc::{AuthToken, ConnectionContext, IpcEndpoint, IpcServer, load_or_create_token};
-use axvel_protocol::events::{EventTopic, RuntimeLogData};
+use axvel_protocol::events::{EventTopic, RuntimeLogData, TerminalExitData, TerminalOutputData};
 use axvel_protocol::ids::SessionId;
 use axvel_protocol::jsonrpc::JsonRpcNotification;
 use axvel_protocol::methods::DownloadStatusDto;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -68,10 +70,12 @@ pub struct DaemonService {
     secrets: Arc<dyn SecretStore>,
     http_client: reqwest::Client,
     runtime_supervisor: Arc<Mutex<RuntimeSupervisor>>,
+    pty_manager: Arc<PtyManager>,
     downloads: Arc<Mutex<HashMap<String, TrackedDownload>>>,
     agent: AgentRunner,
     subscriptions: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     log_forwarder: Mutex<Option<JoinHandle<()>>>,
+    pty_forwarder: Mutex<Option<JoinHandle<()>>>,
     shutdown_token: CancellationToken,
     socket_name: String,
 }
@@ -118,6 +122,33 @@ impl DaemonService {
             }
         });
 
+        let (pty_tx, mut pty_rx) = mpsc::unbounded_channel::<PtyEvent>();
+        let pty_manager = Arc::new(PtyManager::new(pty_tx));
+        let pty_bus = event_bus.clone();
+        let pty_forwarder = tokio::spawn(async move {
+            while let Some(ev) = pty_rx.recv().await {
+                match ev {
+                    PtyEvent::Output { id, data } => {
+                        let data_b64 = BASE64_STANDARD.encode(&data);
+                        if let Ok(payload) =
+                            serde_json::to_value(TerminalOutputData { id, data_b64 })
+                        {
+                            pty_bus.publish_ephemeral(None, EventTopic::TerminalOutput, payload);
+                        }
+                    }
+                    PtyEvent::Exit { id, exit_code } => {
+                        if let Ok(payload) =
+                            serde_json::to_value(TerminalExitData { id, exit_code })
+                        {
+                            let _ = pty_bus
+                                .publish(None, EventTopic::TerminalExit, payload)
+                                .await;
+                        }
+                    }
+                }
+            }
+        });
+
         let mut policy_engine = PolicyEngine::new(opts.policy);
         if let Some(ref ws) = opts.workspace {
             let _ = policy_engine.load_project_rules(ws);
@@ -159,10 +190,12 @@ impl DaemonService {
             secrets,
             http_client,
             runtime_supervisor,
+            pty_manager,
             downloads: Arc::new(Mutex::new(HashMap::new())),
             agent,
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
             log_forwarder: Mutex::new(Some(log_forwarder)),
+            pty_forwarder: Mutex::new(Some(pty_forwarder)),
             shutdown_token: CancellationToken::new(),
             socket_name,
         })
@@ -234,6 +267,12 @@ impl DaemonService {
         &self.runtime_supervisor
     }
 
+    /// Borrow cross-platform interactive PTY manager.
+    #[must_use]
+    pub fn pty_manager(&self) -> &Arc<PtyManager> {
+        &self.pty_manager
+    }
+
     /// Borrow multi-turn agent runner.
     #[must_use]
     pub fn agent(&self) -> &AgentRunner {
@@ -271,6 +310,7 @@ impl DaemonService {
             "code_intel".to_owned(),
             "skills".to_owned(),
             "mcp".to_owned(),
+            "terminal".to_owned(),
         ];
         let handler = Arc::new(DaemonRpcHandler::new(Arc::clone(self)));
         let server = IpcServer::bind(
@@ -356,6 +396,10 @@ impl DaemonService {
             }
         }
         if let Some(handle) = self.log_forwarder.lock().await.take() {
+            handle.abort();
+        }
+        self.pty_manager.close_all();
+        if let Some(handle) = self.pty_forwarder.lock().await.take() {
             handle.abort();
         }
         {

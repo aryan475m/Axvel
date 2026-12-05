@@ -32,9 +32,12 @@ use axvel_protocol::methods::{
     ProviderTestResult, ProviderUpsert, ProviderUpsertParams, RewindScope, SessionCreate,
     SessionCreateParams, SessionDiffResult, SessionMessages, SessionMessagesParams, SessionMode,
     SessionSummary, SessionUpdate, SessionUpdateParams, SideQuestionAsk, SideQuestionAskParams,
-    TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams, WorkspaceListFiles,
-    WorkspaceListFilesParams, WorkspaceReadFile, WorkspaceReadFileParams,
+    TerminalClose, TerminalCloseParams, TerminalCreate, TerminalCreateParams, TerminalHistory,
+    TerminalHistoryParams, TerminalList, TerminalResize, TerminalResizeParams, TerminalWrite,
+    TerminalWriteParams, TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams,
+    WorkspaceListFiles, WorkspaceListFilesParams, WorkspaceReadFile, WorkspaceReadFileParams,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -1319,6 +1322,180 @@ async fn e2e_workbench_git_stage_commit_workspace_files_and_isolated_side_questi
         msgs.messages.is_empty(),
         "side question must not append turns to main session"
     );
+
+    drop(client);
+    service.shutdown().await;
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn e2e_terminal_pty_create_write_output_and_close() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("axvel-home");
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let paths = AxvelPaths::from_root(home);
+    let service = Arc::new(
+        DaemonService::new(
+            paths.clone(),
+            AxvelConfig::default(),
+            DaemonOptions {
+                router: None,
+                secrets: Some(Arc::new(MemorySecretStore::new())),
+                policy: PolicyConfig::default(),
+                workspace: Some(ws.clone()),
+                socket_name: Some(format!("term-e2e-{}", Ulid::generate())),
+                in_memory_store: true,
+            },
+        )
+        .await
+        .expect("daemon service"),
+    );
+
+    let endpoint =
+        IpcEndpoint::from_runtime_dir(&paths.run_dir(), &format!("term-e2e-{}", Ulid::generate()));
+    let (server, bound_ep, bound_tok) = service
+        .bind_ipc(Some(endpoint), Some(AuthToken::generate()))
+        .expect("bind");
+    let shutdown = service.shutdown_token().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve(shutdown).await;
+    });
+
+    let (client, mut events) = IpcClient::connect(&bound_ep, &bound_tok, ClientKind::Desktop)
+        .await
+        .expect("connect");
+
+    client
+        .call::<EventsSubscribe>(EventsSubscribeParams {
+            topics: vec![EventTopic::TerminalOutput, EventTopic::TerminalExit],
+            session_id: None,
+            since_seq: None,
+        })
+        .await
+        .expect("events.subscribe");
+
+    let created = client
+        .call::<TerminalCreate>(TerminalCreateParams {
+            workspace: ws.clone(),
+            cwd: None,
+            shell: None,
+            cols: 100,
+            rows: 30,
+        })
+        .await
+        .expect("terminal.create");
+    assert!(!created.id.is_empty());
+    assert!(created.pid.is_some());
+
+    let listed = client
+        .call::<TerminalList>(EmptyParams {})
+        .await
+        .expect("terminal.list");
+    assert_eq!(listed.terminals.len(), 1);
+    assert_eq!(listed.terminals[0].id, created.id);
+    assert!(listed.terminals[0].running);
+
+    client
+        .call::<TerminalResize>(TerminalResizeParams {
+            id: created.id.clone(),
+            cols: 120,
+            rows: 36,
+        })
+        .await
+        .expect("terminal.resize");
+
+    #[cfg(target_os = "windows")]
+    let command = "Write-Output 'DAEMON_TERM_E2E_OK'\r\n";
+    #[cfg(not(target_os = "windows"))]
+    let command = "echo DAEMON_TERM_E2E_OK\n";
+
+    let mut captured = Vec::new();
+    let mut command_sent = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+
+    if cfg!(not(target_os = "windows")) {
+        command_sent = true;
+        client
+            .call::<TerminalWrite>(TerminalWriteParams {
+                id: created.id.clone(),
+                data_b64: BASE64_STANDARD.encode(command.as_bytes()),
+            })
+            .await
+            .expect("terminal.write");
+    }
+
+    loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for terminal.output")
+            .expect("event stream closed");
+        if ev.topic != EventTopic::TerminalOutput {
+            continue;
+        }
+        let payload: axvel_protocol::events::TerminalOutputData =
+            serde_json::from_value(ev.data).expect("parse TerminalOutputData");
+        if payload.id != created.id {
+            continue;
+        }
+        let bytes = BASE64_STANDARD
+            .decode(payload.data_b64.as_bytes())
+            .expect("decode terminal.output data_b64");
+        captured.extend_from_slice(&bytes);
+
+        if bytes.windows(4).any(|w| w == b"\x1b[6n") {
+            let _ = client
+                .call::<TerminalWrite>(TerminalWriteParams {
+                    id: created.id.clone(),
+                    data_b64: BASE64_STANDARD.encode(b"\x1b[1;1R"),
+                })
+                .await;
+        }
+
+        let text = String::from_utf8_lossy(&captured);
+        if !command_sent && (text.contains("PS ") || text.contains("> ") || text.contains("$ ")) {
+            command_sent = true;
+            client
+                .call::<TerminalWrite>(TerminalWriteParams {
+                    id: created.id.clone(),
+                    data_b64: BASE64_STANDARD.encode(command.as_bytes()),
+                })
+                .await
+                .expect("terminal.write");
+        }
+        if text.contains("DAEMON_TERM_E2E_OK") {
+            break;
+        }
+    }
+
+    let history = client
+        .call::<TerminalHistory>(TerminalHistoryParams {
+            id: created.id.clone(),
+        })
+        .await
+        .expect("terminal.history");
+    let history_bytes = BASE64_STANDARD
+        .decode(history.data_b64.as_bytes())
+        .expect("decode terminal.history");
+    assert!(
+        String::from_utf8_lossy(&history_bytes).contains("DAEMON_TERM_E2E_OK"),
+        "expected marker in terminal.history"
+    );
+
+    let closed = client
+        .call::<TerminalClose>(TerminalCloseParams {
+            id: created.id.clone(),
+        })
+        .await
+        .expect("terminal.close");
+    assert!(closed.ok);
+
+    let listed_after = client
+        .call::<TerminalList>(EmptyParams {})
+        .await
+        .expect("terminal.list after close");
+    assert!(listed_after.terminals.is_empty());
 
     drop(client);
     service.shutdown().await;

@@ -282,6 +282,10 @@
               <kbd class="kbd mono">Ctrl + I</kbd>
             </div>
             <div class="setting-row">
+              <div class="setting-info"><div class="setting-name">Toggle / Focus Terminal</div></div>
+              <kbd class="kbd mono">Ctrl + `</kbd>
+            </div>
+            <div class="setting-row">
               <div class="setting-info"><div class="setting-name">Open Settings</div></div>
               <kbd class="kbd mono">Ctrl + ,</kbd>
             </div>

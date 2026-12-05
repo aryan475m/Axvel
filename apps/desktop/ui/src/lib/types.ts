@@ -41,7 +41,9 @@ export type EventTopic =
   | "download.progress"
   | "runtime.state"
   | "runtime.log"
-  | "diagnostics.updated";
+  | "diagnostics.updated"
+  | "terminal.output"
+  | "terminal.exit";
 
 export interface EventEnvelope {
   seq: number;
@@ -110,6 +112,49 @@ export interface RuntimeStateData {
 export interface RuntimeLogData {
   runtime_id: string;
   line: string;
+}
+
+export type IsolationLevel =
+  | "job_object"
+  | "process_group"
+  | "sandboxed"
+  | "unsandboxed";
+
+export interface TerminalOutputData {
+  id: string;
+  data_b64: string;
+}
+
+export interface TerminalExitData {
+  id: string;
+  exit_code?: number | null;
+}
+
+export interface TerminalSessionDto {
+  id: string;
+  shell: string;
+  cwd: string;
+  pid?: number | null;
+  cols: number;
+  rows: number;
+  isolation: IsolationLevel;
+  running: boolean;
+  exit_code?: number | null;
+  created_at: string;
+  exited_at?: string | null;
+}
+
+export interface TerminalCreateResult {
+  id: string;
+  shell: string;
+  cwd: string;
+  pid?: number | null;
+  isolation: IsolationLevel;
+}
+
+export interface TerminalListResult {
+  terminals: TerminalSessionDto[];
+  default_isolation: IsolationLevel;
 }
 
 export interface DownloadProgressData {
@@ -517,13 +562,15 @@ export type WorkbenchTabKind =
   | "file"
   | "side_question"
   | "checkpoints"
-  | "hardware";
+  | "hardware"
+  | "terminal";
 
 export interface WorkbenchTab {
   id: string;
   kind: WorkbenchTabKind;
   title: string;
   filePath?: string;
+  terminalId?: string;
 }
 
 export interface SideQuestionTabState {

@@ -38,6 +38,8 @@ import type {
   SideQuestionMessage,
   SkillPointerDto,
   SkillsReloadResult,
+  TerminalCreateResult,
+  TerminalListResult,
   WorkspaceListFilesResult,
   WorkspaceReadFileResult,
 } from "./types";
@@ -683,4 +685,77 @@ export async function askSideQuestion(params: {
     profile: params.profile ?? null,
     workspace: params.workspace ?? null,
   });
+}
+
+const textEncoder = new TextEncoder();
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export function utf8ToBase64(text: string): string {
+  return bytesToBase64(textEncoder.encode(text));
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+  if (!b64) return new Uint8Array(0);
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+export async function createTerminal(params: {
+  workspace: string;
+  cwd?: string;
+  shell?: string;
+  cols: number;
+  rows: number;
+}): Promise<TerminalCreateResult> {
+  return rpcCall<TerminalCreateResult>("terminal.create", {
+    workspace: params.workspace,
+    cwd: params.cwd ?? null,
+    shell: params.shell ?? null,
+    cols: params.cols,
+    rows: params.rows,
+  });
+}
+
+export async function listTerminals(): Promise<TerminalListResult> {
+  return rpcCall<TerminalListResult>("terminal.list", {});
+}
+
+export async function writeTerminal(id: string, dataB64: string): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("terminal.write", {
+    id,
+    data_b64: dataB64,
+  });
+  return res.ok;
+}
+
+export async function resizeTerminal(id: string, cols: number, rows: number): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("terminal.resize", {
+    id,
+    cols,
+    rows,
+  });
+  return res.ok;
+}
+
+export async function fetchTerminalHistory(id: string): Promise<string> {
+  const res = await rpcCall<{ id: string; data_b64: string }>("terminal.history", { id });
+  return res.data_b64;
+}
+
+export async function closeTerminal(id: string): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("terminal.close", { id });
+  return res.ok;
 }

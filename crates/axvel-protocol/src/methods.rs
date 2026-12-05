@@ -1961,6 +1961,222 @@ impl RpcMethod for McpRestart {
     type Result = AckResult;
 }
 
+// ---------------------------------------------------------------------------
+// terminal.*
+// ---------------------------------------------------------------------------
+
+/// OS process isolation level active for spawned child processes and PTYs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationLevel {
+    /// Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + optional memory cap).
+    JobObject,
+    /// Unix process group isolation (`pgid` cleanup on exit/close).
+    ProcessGroup,
+    /// OS filesystem/network sandbox (e.g. bubblewrap/Landlock/Seatbelt/AppContainer).
+    Sandboxed,
+    /// No OS-level containment active.
+    Unsandboxed,
+}
+
+impl IsolationLevel {
+    /// Canonical snake-case identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::JobObject => "job_object",
+            Self::ProcessGroup => "process_group",
+            Self::Sandboxed => "sandboxed",
+            Self::Unsandboxed => "unsandboxed",
+        }
+    }
+}
+
+impl std::fmt::Display for IsolationLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const fn default_terminal_cols() -> u16 {
+    120
+}
+
+const fn default_terminal_rows() -> u16 {
+    30
+}
+
+/// Summary of an active or recently exited PTY terminal session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalSessionDto {
+    /// Terminal session identifier (`term_<ULID>`).
+    pub id: String,
+    /// Shell executable name or path.
+    pub shell: String,
+    /// Resolved working directory.
+    pub cwd: PathBuf,
+    /// Child process ID if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Current terminal width in columns.
+    pub cols: u16,
+    /// Current terminal height in rows.
+    pub rows: u16,
+    /// Active OS process isolation level.
+    pub isolation: IsolationLevel,
+    /// Whether the shell process is currently running.
+    pub running: bool,
+    /// Exit code once the shell has exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Exit timestamp, if the shell has terminated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited_at: Option<DateTime<Utc>>,
+}
+
+/// `terminal.create` RPC method.
+pub struct TerminalCreate;
+
+/// Parameters for `terminal.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalCreateParams {
+    /// Workspace root directory.
+    pub workspace: PathBuf,
+    /// Optional working directory (relative to `workspace` or absolute).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// Optional shell executable override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// Initial column count (defaults to 120).
+    #[serde(default = "default_terminal_cols")]
+    pub cols: u16,
+    /// Initial row count (defaults to 30).
+    #[serde(default = "default_terminal_rows")]
+    pub rows: u16,
+}
+
+/// Result of `terminal.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalCreateResult {
+    /// Terminal session identifier.
+    pub id: String,
+    /// Resolved shell executable name or path.
+    pub shell: String,
+    /// Resolved working directory.
+    pub cwd: PathBuf,
+    /// Child process ID if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Active OS process isolation level.
+    pub isolation: IsolationLevel,
+}
+
+impl RpcMethod for TerminalCreate {
+    const METHOD: &'static str = "terminal.create";
+    type Params = TerminalCreateParams;
+    type Result = TerminalCreateResult;
+}
+
+/// `terminal.list` RPC method.
+pub struct TerminalList;
+
+/// Result of `terminal.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalListResult {
+    /// Active and recently exited terminal sessions.
+    pub terminals: Vec<TerminalSessionDto>,
+    /// Default host OS process isolation level reported by `axvel-exec`.
+    pub default_isolation: IsolationLevel,
+}
+
+impl RpcMethod for TerminalList {
+    const METHOD: &'static str = "terminal.list";
+    type Params = EmptyParams;
+    type Result = TerminalListResult;
+}
+
+/// `terminal.write` RPC method.
+pub struct TerminalWrite;
+
+/// Parameters for `terminal.write`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalWriteParams {
+    /// Target terminal session identifier.
+    pub id: String,
+    /// Base64-encoded raw stdin bytes.
+    pub data_b64: String,
+}
+
+impl RpcMethod for TerminalWrite {
+    const METHOD: &'static str = "terminal.write";
+    type Params = TerminalWriteParams;
+    type Result = AckResult;
+}
+
+/// `terminal.resize` RPC method.
+pub struct TerminalResize;
+
+/// Parameters for `terminal.resize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalResizeParams {
+    /// Target terminal session identifier.
+    pub id: String,
+    /// New column count.
+    pub cols: u16,
+    /// New row count.
+    pub rows: u16,
+}
+
+impl RpcMethod for TerminalResize {
+    const METHOD: &'static str = "terminal.resize";
+    type Params = TerminalResizeParams;
+    type Result = AckResult;
+}
+
+/// `terminal.history` RPC method.
+pub struct TerminalHistory;
+
+/// Parameters for `terminal.history`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalHistoryParams {
+    /// Target terminal session identifier.
+    pub id: String,
+}
+
+/// Result of `terminal.history`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalHistoryResult {
+    /// Terminal session identifier.
+    pub id: String,
+    /// Base64-encoded scrollback replay buffer.
+    pub data_b64: String,
+}
+
+impl RpcMethod for TerminalHistory {
+    const METHOD: &'static str = "terminal.history";
+    type Params = TerminalHistoryParams;
+    type Result = TerminalHistoryResult;
+}
+
+/// `terminal.close` RPC method.
+pub struct TerminalClose;
+
+/// Parameters for `terminal.close`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalCloseParams {
+    /// Target terminal session identifier.
+    pub id: String,
+}
+
+impl RpcMethod for TerminalClose {
+    const METHOD: &'static str = "terminal.close";
+    type Params = TerminalCloseParams;
+    type Result = AckResult;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1971,10 +2187,14 @@ mod tests {
         let hello_schema = schemars::schema_for!(DaemonHelloParams);
         let hw_schema = schemars::schema_for!(HardwareSnapshot);
         let event_schema = schemars::schema_for!(EventEnvelope);
+        let term_create_schema = schemars::schema_for!(TerminalCreateParams);
+        let term_list_schema = schemars::schema_for!(TerminalListResult);
 
         assert!(serde_json::to_value(&hello_schema).is_ok());
         assert!(serde_json::to_value(&hw_schema).is_ok());
         assert!(serde_json::to_value(&event_schema).is_ok());
+        assert!(serde_json::to_value(&term_create_schema).is_ok());
+        assert!(serde_json::to_value(&term_list_schema).is_ok());
     }
 
     #[test]
@@ -1983,6 +2203,16 @@ mod tests {
         assert_eq!(topic.as_str(), "message.delta");
         let parsed: EventTopic = "message.delta".parse().expect("parse topic");
         assert_eq!(parsed, topic);
+        assert_eq!(
+            "terminal.output"
+                .parse::<EventTopic>()
+                .expect("parse output"),
+            EventTopic::TerminalOutput
+        );
+        assert_eq!(
+            "terminal.exit".parse::<EventTopic>().expect("parse exit"),
+            EventTopic::TerminalExit
+        );
         assert!("nonexistent.topic".parse::<EventTopic>().is_err());
     }
 }

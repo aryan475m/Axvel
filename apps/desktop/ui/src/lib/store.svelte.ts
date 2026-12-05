@@ -1,13 +1,16 @@
 import {
   askSideQuestion,
   attachGitWorktree,
+  base64ToBytes,
   cancelModelDownload,
   cancelTurn,
+  closeTerminal,
   commitGitChanges,
   connectEventStream,
   createCheckpoint,
   createGitWorktree,
   createSession,
+  createTerminal,
   deleteSession,
   discoverLocalProviders,
   fetchCheckpointDiff,
@@ -34,6 +37,7 @@ import {
   getWorkspaceGitBranch,
   isConnectionError,
   listSessions,
+  listTerminals,
   listWorkspaceFiles,
   onConnectionStatusChange,
   pickFileRef,
@@ -85,6 +89,7 @@ import type {
   HardwareSnapshot,
   HardwareTelemetry,
   InstalledModelDto,
+  IsolationLevel,
   MainView,
   McpServerDto,
   MessageDeltaData,
@@ -107,6 +112,9 @@ import type {
   SideQuestionTabState,
   SkillPointerDto,
   TaskUpdatedData,
+  TerminalExitData,
+  TerminalOutputData,
+  TerminalSessionDto,
   TimelineItem,
   ToolFinishedData,
   ToolRunEntry,
@@ -207,6 +215,8 @@ class AxvelStore {
   workspaceFilesLoading = $state(false);
   recentFiles = $state<string[]>(loadRecentFiles());
   sideQuestions = $state<Record<string, SideQuestionTabState>>({});
+  terminals = $state<TerminalSessionDto[]>([]);
+  defaultIsolation = $state<IsolationLevel | null>(null);
   sessions = $state<SessionSummary[]>([]);
   activeSessionId = $state<string | null>(null);
   pinnedSessionIds = $state<string[]>(loadPinned());
@@ -252,6 +262,7 @@ class AxvelStore {
   private focusHandler: (() => void) | null = null;
   private recoverPromise: Promise<boolean> | null = null;
   private lastFocusCheckMs = 0;
+  private terminalOutputListeners = new Map<string, Set<(bytes: Uint8Array) => void>>();
 
   isConnectionIssue = $derived.by(
     () => !this.connection.connected || isConnectionError(this.globalError),
@@ -774,6 +785,12 @@ class AxvelStore {
       const nextSq = { ...this.sideQuestions };
       delete nextSq[tabId];
       this.sideQuestions = nextSq;
+    } else if (target.kind === "terminal" && target.terminalId) {
+      const termId = target.terminalId;
+      this.terminals = this.terminals.filter((t) => t.id !== termId);
+      if (this.connection.connected) {
+        void closeTerminal(termId).catch(() => {});
+      }
     }
 
     if (remaining.length === 0) {
@@ -820,6 +837,151 @@ class AxvelStore {
         ...this.sideQuestions,
         [tab.id]: { messages: [], profile: null, busy: false },
       };
+    }
+  }
+
+  subscribeTerminalOutput(
+    terminalId: string,
+    listener: (bytes: Uint8Array) => void,
+  ): () => void {
+    let set = this.terminalOutputListeners.get(terminalId);
+    if (!set) {
+      set = new Set();
+      this.terminalOutputListeners.set(terminalId, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.terminalOutputListeners.get(terminalId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) {
+        this.terminalOutputListeners.delete(terminalId);
+      }
+    };
+  }
+
+  async refreshTerminals(): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      const res = await listTerminals();
+      this.terminals = res.terminals;
+      this.defaultIsolation = res.default_isolation;
+    } catch {
+      // Ignore transient errors
+    }
+  }
+
+  async openTerminalTab(opts?: {
+    cwd?: string;
+    shell?: string;
+    forceNew?: boolean;
+  }): Promise<WorkbenchTab | null> {
+    await this.ensureConnectedForAction();
+    const ws = this.activeWorkspace || (await getDefaultWorkspaceDir());
+    const cwd = opts?.cwd ?? ws;
+
+    const created = await createTerminal({
+      workspace: ws,
+      cwd,
+      shell: opts?.shell,
+      cols: 120,
+      rows: 30,
+    });
+
+    const dto: TerminalSessionDto = {
+      id: created.id,
+      shell: created.shell,
+      cwd: created.cwd,
+      pid: created.pid ?? null,
+      cols: 120,
+      rows: 30,
+      isolation: created.isolation,
+      running: true,
+      exit_code: null,
+      created_at: new Date().toISOString(),
+      exited_at: null,
+    };
+    this.terminals = [...this.terminals, dto];
+    this.defaultIsolation = created.isolation;
+
+    const tab: WorkbenchTab = {
+      id: uid("wbtab"),
+      kind: "terminal",
+      title: shortShellLabel(created.shell),
+      terminalId: created.id,
+    };
+
+    const active = this.activeWorkbenchTab;
+    if (!opts?.forceNew && active.kind === "launcher" && this.workbenchTabs.length === 1) {
+      this.workbenchTabs = [tab];
+    } else {
+      this.workbenchTabs = [...this.workbenchTabs, tab];
+    }
+    this.activeWorkbenchTabId = tab.id;
+    this.workbenchOpen = true;
+    return tab;
+  }
+
+  async focusOrCreateTerminalTab(): Promise<void> {
+    const terminalTabs = this.workbenchTabs.filter((t) => t.kind === "terminal");
+    if (terminalTabs.length === 0) {
+      await this.openTerminalTab({ forceNew: true });
+      return;
+    }
+
+    const active = this.activeWorkbenchTab;
+    if (this.workbenchOpen && active.kind === "terminal") {
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      if (activeEl instanceof Element && activeEl.closest(".terminal-surface, .xterm")) {
+        this.closeWorkbench();
+        return;
+      }
+      // Re-focus existing active terminal
+      const textarea = document.querySelector<HTMLTextAreaElement>(
+        ".terminal-surface .xterm-helper-textarea",
+      );
+      textarea?.focus();
+      return;
+    }
+
+    const target = terminalTabs[terminalTabs.length - 1];
+    this.activeWorkbenchTabId = target.id;
+    this.workbenchOpen = true;
+  }
+
+  selectOrOpenTerminalById(terminalId: string): void {
+    const existingTab = this.workbenchTabs.find(
+      (t) => t.kind === "terminal" && t.terminalId === terminalId,
+    );
+    if (existingTab) {
+      this.activeWorkbenchTabId = existingTab.id;
+      this.workbenchOpen = true;
+      return;
+    }
+    const info = this.terminals.find((t) => t.id === terminalId);
+    if (!info) return;
+    const tab: WorkbenchTab = {
+      id: uid("wbtab"),
+      kind: "terminal",
+      title: shortShellLabel(info.shell),
+      terminalId: info.id,
+    };
+    this.workbenchTabs = [...this.workbenchTabs, tab];
+    this.activeWorkbenchTabId = tab.id;
+    this.workbenchOpen = true;
+  }
+
+  async killTerminal(terminalId: string): Promise<void> {
+    const matchingTab = this.workbenchTabs.find(
+      (t) => t.kind === "terminal" && t.terminalId === terminalId,
+    );
+    if (matchingTab) {
+      this.closeWorkbenchTab(matchingTab.id);
+      return;
+    }
+    this.terminals = this.terminals.filter((t) => t.id !== terminalId);
+    if (this.connection.connected) {
+      await closeTerminal(terminalId).catch(() => {});
     }
   }
 
@@ -961,6 +1123,7 @@ class AxvelStore {
       this.refreshPolicy(),
       this.refreshSkillsAndMcp(),
       this.refreshModelsAndRuntime(),
+      this.refreshTerminals(),
     ]);
     if (this.activeWorkspace) {
       await Promise.all([
@@ -979,16 +1142,21 @@ class AxvelStore {
 
   async refreshTelemetry(): Promise<void> {
     if (!this.connection.connected) return;
-    const [hw, rt, prov, routing] = await Promise.allSettled([
+    const [hw, rt, prov, routing, terms] = await Promise.allSettled([
       fetchHardwareSnapshot(),
       fetchRuntimeStatus(),
       fetchProviders(),
       fetchProviderRouting(),
+      listTerminals(),
     ]);
     if (hw.status === "fulfilled") this.hwSnapshot = hw.value;
     if (rt.status === "fulfilled") this.runtimeStatus = rt.value;
     if (prov.status === "fulfilled") this.providers = prov.value;
     if (routing.status === "fulfilled") this.routingPolicy = routing.value;
+    if (terms.status === "fulfilled") {
+      this.terminals = terms.value.terminals;
+      this.defaultIsolation = terms.value.default_isolation;
+    }
   }
 
   async refreshPolicy(): Promise<void> {
@@ -1928,6 +2096,33 @@ class AxvelStore {
       return;
     }
 
+    if (ev.topic === "terminal.output") {
+      const data = ev.data as TerminalOutputData;
+      const listeners = this.terminalOutputListeners.get(data.id);
+      if (listeners && listeners.size > 0) {
+        const bytes = base64ToBytes(data.data_b64);
+        for (const cb of listeners) {
+          cb(bytes);
+        }
+      }
+      return;
+    }
+
+    if (ev.topic === "terminal.exit") {
+      const data = ev.data as TerminalExitData;
+      this.terminals = this.terminals.map((t) =>
+        t.id === data.id
+          ? {
+              ...t,
+              running: false,
+              exit_code: data.exit_code ?? t.exit_code ?? null,
+              exited_at: ev.ts,
+            }
+          : t,
+      );
+      return;
+    }
+
     const sessionId = ev.session_id;
     if (!sessionId) return;
 
@@ -2145,6 +2340,12 @@ class AxvelStore {
 
 function normalizePath(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function shortShellLabel(shell: string): string {
+  const clean = shell.replace(/\\/g, "/");
+  const parts = clean.split("/");
+  return parts[parts.length - 1] || shell;
 }
 
 function formatBytes(bytes: number): string {
