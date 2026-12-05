@@ -8,6 +8,7 @@ pub mod metal;
 pub mod nvml;
 pub mod sysfs;
 pub mod telemetry;
+pub mod vulkan;
 
 use std::sync::RwLock;
 
@@ -15,6 +16,7 @@ use axvel_protocol::hw::{ComputeBackend, GpuInfo, GpuVendor, HardwareSnapshot, N
 use chrono::Utc;
 
 pub use telemetry::{SystemTelemetrySampler, TelemetrySampler, TelemetryService, TelemetryStream};
+pub use vulkan::{VulkanLoaderInfo, probe_vulkan_loader, probe_vulkan_loader_in};
 
 /// Cached hardware snapshot provider (avoids re-probing on repeated RPC calls).
 #[derive(Debug, Default)]
