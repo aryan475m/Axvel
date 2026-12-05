@@ -1,6 +1,7 @@
 //! Anthropic Messages SSE provider with explicit `cache_control` breakpoints.
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use eventsource_stream::Eventsource;
@@ -9,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::providers::discovery::filter_chat_models;
 use crate::providers::error::ProviderError;
 use crate::providers::openai::async_stream_from_rx;
 use crate::providers::types::{
@@ -72,6 +74,15 @@ impl AnthropicProvider {
             format!("{base}/messages")
         } else {
             format!("{base}/v1/messages")
+        }
+    }
+
+    fn models_url(&self) -> String {
+        let base = self.cfg.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1/models")
         }
     }
 
@@ -180,6 +191,27 @@ impl Provider for AnthropicProvider {
 
     async fn count_tokens(&self, text: &str) -> Result<usize, ProviderError> {
         Ok(estimate_tokens_heuristic(text))
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        let url = self.models_url();
+        let resp = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(10))
+            .header("x-api-key", &self.cfg.api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .send()
+            .await?;
+        let resp = ensure_success_response(resp).await?;
+        let payload: Value = resp.json().await?;
+        let raw_ids = payload
+            .get("data")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned));
+        Ok(filter_chat_models(raw_ids))
     }
 }
 

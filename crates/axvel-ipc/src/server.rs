@@ -1,21 +1,24 @@
 //! Local IPC JSON-RPC server with mandatory `daemon.hello` token handshake.
 
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axvel_protocol::PROTOCOL_VERSION;
 use axvel_protocol::jsonrpc::{
     JsonRpcError, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, error_codes,
 };
 use axvel_protocol::methods::{ClientKind, DaemonHello, DaemonHelloParams, DaemonHelloResult};
+use futures_util::FutureExt;
 use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::tokio::{Listener, Stream, prelude::*};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::auth::AuthToken;
 use crate::endpoint::IpcEndpoint;
@@ -37,6 +40,44 @@ impl ConnectionContext {
             .send(notification)
             .await
             .map_err(|_| IpcError::ConnectionClosed)
+    }
+
+    /// Try to enqueue a JSON-RPC notification without blocking.
+    ///
+    /// Returns `Ok(true)` if queued, `Ok(false)` if the outbound notification queue is full
+    /// (slow consumer), and `Err(IpcError::ConnectionClosed)` if the connection is closed.
+    pub fn try_notify(&self, notification: JsonRpcNotification) -> Result<bool, IpcError> {
+        match self.notify_tx.try_send(notification) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(IpcError::ConnectionClosed),
+        }
+    }
+
+    /// Enqueue a JSON-RPC notification, waiting up to `timeout` if the outbound queue is full.
+    ///
+    /// Returns `Ok(true)` if queued, `Ok(false)` if the timeout elapsed (slow consumer), and
+    /// `Err(IpcError::ConnectionClosed)` if the connection is closed.
+    pub async fn notify_with_timeout(
+        &self,
+        notification: JsonRpcNotification,
+        timeout: Duration,
+    ) -> Result<bool, IpcError> {
+        match tokio::time::timeout(timeout, self.notify_tx.send(notification)).await {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(_)) => Err(IpcError::ConnectionClosed),
+            Err(_) => Ok(false),
+        }
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_owned()
     }
 }
 
@@ -112,17 +153,25 @@ impl IpcServer {
                             let handler = Arc::clone(&handler);
                             let conn_cancel = cancel.child_token();
                             tokio::spawn(async move {
-                                if let Err(err) = handle_connection(
+                                let res = AssertUnwindSafe(handle_connection(
                                     stream,
                                     &auth,
                                     &version,
                                     &caps,
                                     handler,
                                     conn_cancel,
-                                )
-                                .await
-                                {
-                                    debug!("IPC connection ended: {err}");
+                                ))
+                                .catch_unwind()
+                                .await;
+                                match res {
+                                    Ok(Err(err)) => {
+                                        debug!("IPC connection ended: {err}");
+                                    }
+                                    Err(payload) => {
+                                        let msg = panic_payload_message(payload.as_ref());
+                                        error!("IPC connection task panicked: {msg}");
+                                    }
+                                    Ok(Ok(())) => {}
                                 }
                             });
                         }
@@ -261,59 +310,121 @@ async fn handle_connection(
     let hello_val = serde_json::to_value(hello_result)?;
     write_json_frame(&mut writer, &JsonRpcResponse::ok(req.id, hello_val)).await?;
 
-    // Step 2: Authenticated request/notification loop.
-    let (notify_tx, mut notify_rx) = mpsc::channel::<JsonRpcNotification>(256);
-    let (resp_tx, mut resp_rx) = mpsc::channel::<JsonRpcResponse>(64);
+    // Step 2: Authenticated request/notification loop with separate reader/writer tasks
+    // so `read_json_frame` is never cancelled mid-frame and responses are prioritized.
+    let (notify_tx, mut notify_rx) = mpsc::channel::<JsonRpcNotification>(512);
+    let (resp_tx, mut resp_rx) = mpsc::channel::<JsonRpcResponse>(128);
     let ctx = ConnectionContext {
         client: params.client,
         notify_tx,
     };
 
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            Some(notif) = notify_rx.recv() => {
-                write_json_frame(&mut writer, &notif).await?;
-            }
-            Some(resp) = resp_rx.recv() => {
-                write_json_frame(&mut writer, &resp).await?;
-            }
-            frame = read_json_frame::<_, JsonRpcMessage>(&mut reader) => {
-                match frame {
-                    Ok(Some(JsonRpcMessage::Request(req))) => {
-                        let handler = Arc::clone(&handler);
-                        let ctx = ctx.clone();
-                        let resp_tx = resp_tx.clone();
-                        tokio::spawn(async move {
-                            let response = handler.handle(&ctx, req).await;
-                            let _ = resp_tx.send(response).await;
-                        });
+    let conn_cancel = cancel.child_token();
+    let writer_cancel = conn_cancel.clone();
+    let writer_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = writer_cancel.cancelled() => break,
+                maybe_resp = resp_rx.recv() => {
+                    let Some(resp) = maybe_resp else {
+                        break;
+                    };
+                    if let Err(err) = write_json_frame(&mut writer, &resp).await {
+                        debug!("IPC server response write error: {err}");
+                        writer_cancel.cancel();
+                        break;
                     }
-                    Ok(Some(JsonRpcMessage::Notification(_))) => {
-                        // Clients do not send notifications in protocol v1; ignore gracefully.
-                    }
-                    Ok(Some(JsonRpcMessage::Response(_))) => {
-                        // Unexpected response frame from client; ignore.
-                    }
-                    Ok(None) => break,
-                    Err(IpcError::Json(err)) => {
-                        let resp = JsonRpcResponse::err(
-                            None,
-                            JsonRpcError::new(
-                                error_codes::PARSE_ERROR,
-                                format!("invalid JSON-RPC frame: {err}"),
-                                None,
-                            ),
-                        );
-                        write_json_frame(&mut writer, &resp).await?;
-                    }
-                    Err(err) => return Err(err),
                 }
+                maybe_notif = notify_rx.recv() => {
+                    let Some(notif) = maybe_notif else {
+                        break;
+                    };
+                    if let Err(err) = write_json_frame(&mut writer, &notif).await {
+                        debug!("IPC server notification write error: {err}");
+                        writer_cancel.cancel();
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut read_err: Option<IpcError> = None;
+    loop {
+        let frame = tokio::select! {
+            () = conn_cancel.cancelled() => break,
+            frame = read_json_frame::<_, JsonRpcMessage>(&mut reader) => frame,
+        };
+        match frame {
+            Ok(Some(JsonRpcMessage::Request(req))) => {
+                let handler = Arc::clone(&handler);
+                let ctx = ctx.clone();
+                let resp_tx = resp_tx.clone();
+                let req_id = req.id.clone();
+                let req_method = req.method.clone();
+                tokio::spawn(async move {
+                    let response = match AssertUnwindSafe(handler.handle(&ctx, req))
+                        .catch_unwind()
+                        .await
+                    {
+                        Ok(resp) => resp,
+                        Err(payload) => {
+                            let msg = panic_payload_message(payload.as_ref());
+                            error!(
+                                method = %req_method,
+                                panic = %msg,
+                                "IPC RPC handler panicked"
+                            );
+                            JsonRpcResponse::err(
+                                Some(req_id),
+                                JsonRpcError::new(
+                                    error_codes::INTERNAL_ERROR,
+                                    format!("internal RPC panic in '{req_method}': {msg}"),
+                                    None,
+                                ),
+                            )
+                        }
+                    };
+                    let _ = resp_tx.send(response).await;
+                });
+            }
+            Ok(Some(JsonRpcMessage::Notification(_))) => {
+                // Clients do not send notifications in protocol v1; ignore gracefully.
+            }
+            Ok(Some(JsonRpcMessage::Response(_))) => {
+                // Unexpected response frame from client; ignore.
+            }
+            Ok(None) => break,
+            Err(IpcError::Json(err)) => {
+                let resp = JsonRpcResponse::err(
+                    None,
+                    JsonRpcError::new(
+                        error_codes::PARSE_ERROR,
+                        format!("invalid JSON-RPC frame: {err}"),
+                        None,
+                    ),
+                );
+                if resp_tx.send(resp).await.is_err() {
+                    break;
+                }
+            }
+            Err(err) => {
+                read_err = Some(err);
+                break;
             }
         }
     }
 
-    Ok(())
+    conn_cancel.cancel();
+    drop(resp_tx);
+    drop(ctx);
+    let _ = writer_task.await;
+
+    match read_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Lock-free shared handle wrapper around `interprocess::local_socket::tokio::Stream`.

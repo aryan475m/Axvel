@@ -1,6 +1,7 @@
 //! Unified LLM inference provider trait, HTTP SSE adapters, router, and secret store.
 
 pub mod anthropic;
+pub mod discovery;
 pub mod error;
 pub mod gemini;
 pub mod mock;
@@ -14,6 +15,11 @@ use reqwest::Response;
 use tokio_util::sync::CancellationToken;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider};
+pub use discovery::{
+    DiscoveredLocalServer, LocalServerProbeTarget, default_local_server_targets,
+    discover_local_servers, discover_local_servers_with_targets, filter_chat_models,
+    is_chat_capable_model_id,
+};
 pub use error::ProviderError;
 pub use gemini::{GeminiConfig, GeminiProvider};
 pub use mock::{MockProvider, ScriptedResponse};
@@ -43,6 +49,9 @@ pub trait Provider: Send + Sync {
 
     /// Estimate or compute exact token count for `text`.
     async fn count_tokens(&self, text: &str) -> Result<usize, ProviderError>;
+
+    /// Discover available chat-capable model identifiers from this provider.
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError>;
 }
 
 /// Heuristic fallback token estimator (~4 UTF-8 chars per token).

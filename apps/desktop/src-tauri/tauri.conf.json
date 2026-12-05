@@ -19,7 +19,9 @@
         "minWidth": 960,
         "minHeight": 640,
         "decorations": false,
-        "backgroundColor": "#0c0c0e"
+        "backgroundColor": "#0c0c0e",
+        "zoomHotkeysEnabled": false,
+        "browserExtensionsEnabled": false
       }
     ],
     "security": {

@@ -18,7 +18,36 @@ body,
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
+  -webkit-user-select: none;
   user-select: none;
+  -webkit-user-drag: none;
+}
+
+header,
+aside,
+nav,
+button,
+summary,
+label,
+svg,
+img,
+[role="tab"],
+[role="tablist"],
+[role="toolbar"] {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+input,
+textarea,
+[contenteditable=""],
+[contenteditable="true"],
+.md-prose,
+.md-prose pre,
+.md-prose code {
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 button,
@@ -76,6 +105,7 @@ select:focus-visible {
   font-size: 13.5px;
   line-height: 1.66;
   word-break: break-word;
+  -webkit-user-select: text;
   user-select: text;
 }
 

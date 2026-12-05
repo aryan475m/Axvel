@@ -11,7 +11,7 @@
       </button>
       <div class="title-block">
         <h1>Models &amp; Runtime</h1>
-        <p>Manage local GGUF models, hardware fit scores, sidecar runtimes, and Orchestrator role mapping.</p>
+        <p>Launch local GGUF models in one click, scan local folders, or download hardware-fitted weights.</p>
       </div>
     </div>
 

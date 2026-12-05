@@ -1,5 +1,7 @@
 //! Google Gemini native `generateContent` SSE provider.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
@@ -7,6 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::providers::discovery::filter_chat_models;
 use crate::providers::error::ProviderError;
 use crate::providers::openai::async_stream_from_rx;
 use crate::providers::types::{
@@ -66,6 +69,15 @@ impl GeminiProvider {
     fn stream_url(&self, model: &str) -> String {
         let base = self.cfg.base_url.trim_end_matches('/');
         format!("{base}/v1beta/models/{model}:streamGenerateContent?alt=sse")
+    }
+
+    fn models_url(&self) -> String {
+        let base = self.cfg.base_url.trim_end_matches('/');
+        if base.ends_with("/v1beta") || base.ends_with("/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1beta/models")
+        }
     }
 
     fn build_request_body(&self, req: &ChatRequest) -> Value {
@@ -172,6 +184,39 @@ impl Provider for GeminiProvider {
 
     async fn count_tokens(&self, text: &str) -> Result<usize, ProviderError> {
         Ok(estimate_tokens_heuristic(text))
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        let url = self.models_url();
+        let resp = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(10))
+            .header("x-goog-api-key", &self.cfg.api_key)
+            .send()
+            .await?;
+        let resp = ensure_success_response(resp).await?;
+        let payload: Value = resp.json().await?;
+        let raw_ids = payload
+            .get("models")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item.get("supportedGenerationMethods")
+                    .and_then(Value::as_array)
+                    .is_some_and(|methods| {
+                        methods
+                            .iter()
+                            .any(|m| m.as_str() == Some("generateContent"))
+                    })
+            })
+            .filter_map(|item| {
+                item.get("name")
+                    .and_then(Value::as_str)
+                    .map(|name| name.strip_prefix("models/").unwrap_or(name).to_owned())
+            });
+        Ok(filter_chat_models(raw_ids))
     }
 }
 

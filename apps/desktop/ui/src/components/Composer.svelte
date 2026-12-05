@@ -29,7 +29,7 @@
   }
 
   async function handleSubmit(): Promise<void> {
-    if ((!draft.trim() && store.attachedFiles.length === 0) || !store.connection.connected) {
+    if ((!draft.trim() && store.attachedFiles.length === 0) || store.connecting) {
       return;
     }
     openMenu = null;
@@ -127,7 +127,7 @@
   });
 
   let canSend = $derived(
-    store.connection.connected && (draft.trim().length > 0 || store.attachedFiles.length > 0),
+    !store.connecting && (draft.trim().length > 0 || store.attachedFiles.length > 0),
   );
 </script>
 
@@ -156,10 +156,23 @@
 
     <div class="context-bar">
       <div class="ctx-left">
-        <span class="host-pill">
-          <span class="host-dot" class:ok={store.connection.connected}></span>
-          <span>{daemonHostLabel}</span>
-        </span>
+        {#if store.connection.connected}
+          <span class="host-pill">
+            <span class="host-dot ok"></span>
+            <span>{daemonHostLabel}</span>
+          </span>
+        {:else}
+          <button
+            type="button"
+            class="host-pill reconnect-pill"
+            disabled={store.connecting}
+            title="Click to reconnect to axveld daemon"
+            onclick={() => store.reconnect()}
+          >
+            <span class="host-dot"></span>
+            <span>{store.connecting ? "Reconnecting…" : "Offline · Reconnect"}</span>
+          </button>
+        {/if}
 
         <span class="ctx-sep" aria-hidden="true">·</span>
 
@@ -345,7 +358,6 @@
         bind:value={draft}
         rows={1}
         placeholder="Ask anything, @ to mention files, / for commands..."
-        disabled={!store.connection.connected}
         oninput={resizeTextarea}
         onkeydown={handleKeydown}
       ></textarea>
@@ -586,6 +598,19 @@
     gap: 6px;
     color: var(--text-secondary);
     flex-shrink: 0;
+  }
+
+  .reconnect-pill {
+    border: 1px solid rgba(248, 113, 113, 0.35);
+    border-radius: 5px;
+    background: var(--status-err-bg);
+    color: var(--status-err);
+    padding: 1px 7px;
+    font-size: 11px;
+  }
+
+  .reconnect-pill:hover:not(:disabled) {
+    border-color: var(--status-err);
   }
 
   .host-dot {

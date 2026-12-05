@@ -7,6 +7,7 @@ import {
   createGitWorktree,
   createSession,
   deleteSession,
+  discoverLocalProviders,
   fetchCheckpointDiff,
   fetchCheckpoints,
   fetchDoctor,
@@ -28,8 +29,13 @@ import {
   getDaemonStatus,
   getDefaultWorkspaceDir,
   getWorkspaceGitBranch,
+  isConnectionError,
   listSessions,
+  onConnectionStatusChange,
   pickFileRef,
+  pickGgufFiles,
+  pickModelFolder,
+  pickRuntimeBinary,
   pickWorkspaceDir,
   reconnectDaemon,
   reloadSkills,
@@ -40,12 +46,14 @@ import {
   restartMcpServer,
   restartRuntime,
   rewindTurn,
+  scanLocalModels,
   setPolicy,
   setProviderRouting,
   startModelDownload,
   startRuntime,
   stopRuntime,
   submitTurn,
+  syncProviderModels,
   testProvider,
   updateSession,
   upsertProvider,
@@ -61,6 +69,7 @@ import type {
   ContentPart,
   ContextUsageData,
   DaemonDoctorResult,
+  DiscoveredLocalServerDto,
   DownloadProgressData,
   DownloadStatusDto,
   EventEnvelope,
@@ -74,7 +83,9 @@ import type {
   McpServerDto,
   MessageDeltaData,
   ModelRecommendationDto,
+  ModelScanLocalResult,
   ProviderEndpointDto,
+  ProviderSyncModelsResult,
   ProviderTestResult,
   RewindScope,
   RoutingPolicyDto,
@@ -179,6 +190,9 @@ class AxvelStore {
   recommendedModels = $state<ModelRecommendationDto[]>([]);
   downloads = $state<Record<string, DownloadStatusDto>>({});
   providers = $state<ProviderEndpointDto[]>([]);
+  discoveredLocalServers = $state<DiscoveredLocalServerDto[]>([]);
+  scanningLocalServers = $state(false);
+  scanningLocalModels = $state(false);
   routingPolicy = $state<RoutingPolicyDto>("prefer_local");
   skills = $state<SkillPointerDto[]>([]);
   mcpServers = $state<McpServerDto[]>([]);
@@ -189,6 +203,15 @@ class AxvelStore {
   private initialized = false;
   private eventStreamAttached = false;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
+  private unlistenStatus: (() => void) | null = null;
+  private visibilityHandler: (() => void) | null = null;
+  private focusHandler: (() => void) | null = null;
+  private recoverPromise: Promise<boolean> | null = null;
+  private lastFocusCheckMs = 0;
+
+  isConnectionIssue = $derived.by(
+    () => !this.connection.connected || isConnectionError(this.globalError),
+  );
 
   activeSession = $derived.by(
     () => this.sessions.find((s) => s.id === this.activeSessionId) ?? null,
@@ -437,6 +460,33 @@ class AxvelStore {
       this.connecting = false;
     }
 
+    this.unlistenStatus = await onConnectionStatusChange((status) => {
+      const wasConnected = this.connection.connected;
+      this.connection = status;
+      if (!wasConnected && status.connected) {
+        if (isConnectionError(this.globalError)) {
+          this.globalError = null;
+        }
+        void this.attachStreamAndHydrate();
+      }
+    });
+
+    if (typeof document !== "undefined") {
+      this.visibilityHandler = () => {
+        if (document.visibilityState === "visible") {
+          void this.handleWindowWake();
+        }
+      };
+      document.addEventListener("visibilitychange", this.visibilityHandler);
+    }
+
+    if (typeof window !== "undefined") {
+      this.focusHandler = () => {
+        void this.handleWindowWake();
+      };
+      window.addEventListener("focus", this.focusHandler);
+    }
+
     if (!this.refreshTimer) {
       this.refreshTimer = setInterval(() => {
         if (this.connection.connected) {
@@ -444,6 +494,18 @@ class AxvelStore {
           if (this.activeWorkspace) {
             void this.refreshGitState(this.activeWorkspace);
           }
+        } else if (!this.connecting) {
+          void getDaemonStatus()
+            .then((status) => {
+              this.connection = status;
+              if (status.connected) {
+                if (isConnectionError(this.globalError)) {
+                  this.globalError = null;
+                }
+                void this.attachStreamAndHydrate();
+              }
+            })
+            .catch(() => {});
         }
       }, 5000);
     }
@@ -454,6 +516,98 @@ class AxvelStore {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
     }
+    if (this.unlistenStatus) {
+      this.unlistenStatus();
+      this.unlistenStatus = null;
+    }
+    if (this.visibilityHandler && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
+    if (this.focusHandler && typeof window !== "undefined") {
+      window.removeEventListener("focus", this.focusHandler);
+      this.focusHandler = null;
+    }
+  }
+
+  clearError(): void {
+    this.globalError = null;
+  }
+
+  private async handleWindowWake(): Promise<void> {
+    const now = Date.now();
+    if (this.connection.connected && now - this.lastFocusCheckMs < 1500) {
+      return;
+    }
+    this.lastFocusCheckMs = now;
+
+    try {
+      const status = await getDaemonStatus();
+      const wasConnected = this.connection.connected;
+      this.connection = status;
+      if (!status.connected) {
+        await this.recoverConnection(true);
+      } else if (!wasConnected) {
+        if (isConnectionError(this.globalError)) {
+          this.globalError = null;
+        }
+        await this.attachStreamAndHydrate();
+      }
+    } catch {
+      if (!this.connection.connected) {
+        await this.recoverConnection(true);
+      }
+    }
+  }
+
+  async recoverConnection(forceReconnect = false): Promise<boolean> {
+    if (this.recoverPromise) {
+      return this.recoverPromise;
+    }
+
+    this.recoverPromise = (async () => {
+      try {
+        if (!forceReconnect) {
+          const current = await getDaemonStatus().catch(() => this.connection);
+          this.connection = current;
+          if (current.connected) {
+            if (isConnectionError(this.globalError)) {
+              this.globalError = null;
+            }
+            await this.attachStreamAndHydrate();
+            return true;
+          }
+        }
+
+        this.connecting = true;
+        const status = await reconnectDaemon();
+        this.connection = status;
+        if (status.connected) {
+          if (forceReconnect || isConnectionError(this.globalError)) {
+            this.globalError = null;
+          }
+          this.eventStreamAttached = false;
+          await this.attachStreamAndHydrate();
+          return true;
+        }
+        return false;
+      } catch (err) {
+        const msg = formatErr(err);
+        this.connection = {
+          ...this.connection,
+          connected: false,
+          mode: "disconnected",
+          error: msg,
+        };
+        this.globalError = msg;
+        return false;
+      } finally {
+        this.connecting = false;
+        this.recoverPromise = null;
+      }
+    })();
+
+    return this.recoverPromise;
   }
 
   toggleSidebar(): void {
@@ -500,6 +654,7 @@ class AxvelStore {
     if (this.connection.connected) {
       void this.refreshModelsAndRuntime();
       void this.refreshRuntimeLogs();
+      void this.scanLocalModels([], true);
     }
   }
 
@@ -510,11 +665,26 @@ class AxvelStore {
   openSettings(tab: SettingsTab = "general"): void {
     this.settingsTab = tab;
     this.settingsOpen = true;
-    if (this.connection.connected) {
+    const loadSettingsData = () => {
       void this.refreshModelsAndRuntime();
       void this.refreshRuntimeLogs();
       void this.refreshPolicy();
       void this.runDoctor();
+      if (tab === "models") {
+        void this.scanLocalModels([], true);
+      } else if (tab === "providers") {
+        void this.discoverLocalServers();
+      }
+    };
+
+    if (this.connection.connected) {
+      loadSettingsData();
+    } else {
+      void this.recoverConnection().then((ok) => {
+        if (ok) {
+          loadSettingsData();
+        }
+      });
     }
   }
 
@@ -552,20 +722,8 @@ class AxvelStore {
   }
 
   async reconnect(): Promise<void> {
-    this.connecting = true;
     this.globalError = null;
-    try {
-      const status = await reconnectDaemon();
-      this.connection = status;
-      if (status.connected) {
-        this.eventStreamAttached = false;
-        await this.attachStreamAndHydrate();
-      }
-    } catch (err) {
-      this.globalError = formatErr(err);
-    } finally {
-      this.connecting = false;
-    }
+    await this.recoverConnection(true);
   }
 
   private async attachStreamAndHydrate(): Promise<void> {
@@ -755,21 +913,123 @@ class AxvelStore {
     isLocal: boolean;
     defaultModel?: string;
     models: string[];
+    autoSync?: boolean;
   }): Promise<ProviderEndpointDto> {
-    const ep = await upsertProvider(params);
-    await this.refreshTelemetry();
-    return ep;
+    await this.ensureConnectedForAction();
+    try {
+      const ep = await upsertProvider(params);
+      await this.refreshTelemetry();
+      return ep;
+    } catch (err) {
+      await this.handleActionError(err);
+      throw err;
+    }
   }
 
   async deleteProvider(id: string): Promise<void> {
-    await removeProvider(id);
-    await this.refreshTelemetry();
+    await this.ensureConnectedForAction();
+    try {
+      await removeProvider(id);
+      await this.refreshTelemetry();
+    } catch (err) {
+      await this.handleActionError(err);
+      throw err;
+    }
+  }
+
+  async syncProvider(id: string): Promise<ProviderSyncModelsResult> {
+    await this.ensureConnectedForAction();
+    try {
+      const res = await syncProviderModels(id);
+      await this.refreshTelemetry();
+      return res;
+    } catch (err) {
+      await this.handleActionError(err);
+      throw err;
+    }
   }
 
   async probeProvider(id: string): Promise<ProviderTestResult> {
-    const res = await testProvider(id);
-    await this.refreshTelemetry();
-    return res;
+    await this.ensureConnectedForAction();
+    try {
+      const res = await testProvider(id);
+      await this.refreshTelemetry();
+      return res;
+    } catch (err) {
+      await this.handleActionError(err);
+      throw err;
+    }
+  }
+
+  async discoverLocalServers(): Promise<DiscoveredLocalServerDto[]> {
+    if (!this.connection.connected) {
+      const ok = await this.recoverConnection();
+      if (!ok) return [];
+    }
+    this.scanningLocalServers = true;
+    try {
+      const servers = await discoverLocalProviders();
+      this.discoveredLocalServers = servers;
+      return servers;
+    } catch (err) {
+      await this.handleActionError(err);
+      throw err;
+    } finally {
+      this.scanningLocalServers = false;
+    }
+  }
+
+  async scanLocalModels(
+    paths: string[] = [],
+    includeDefaultDir = true,
+  ): Promise<ModelScanLocalResult | null> {
+    if (!this.connection.connected) {
+      const ok = await this.recoverConnection();
+      if (!ok) return null;
+    }
+    this.scanningLocalModels = true;
+    try {
+      const res = await scanLocalModels(paths, includeDefaultDir);
+      this.installedModels = res.models;
+      return res;
+    } catch (err) {
+      await this.handleActionError(err);
+      throw err;
+    } finally {
+      this.scanningLocalModels = false;
+    }
+  }
+
+  private async ensureConnectedForAction(): Promise<void> {
+    if (this.connection.connected) return;
+    const ok = await this.recoverConnection();
+    if (!ok) {
+      throw new Error(this.connection.error ?? "Not connected to axveld daemon.");
+    }
+  }
+
+  private async handleActionError(err: unknown): Promise<void> {
+    if (isConnectionError(err)) {
+      const status = await getDaemonStatus().catch(() => this.connection);
+      this.connection = status;
+      this.globalError = formatErr(err);
+    }
+  }
+
+  async addLocalModelFolder(): Promise<ModelScanLocalResult | null> {
+    const folder = await pickModelFolder();
+    if (!folder) return null;
+    return this.scanLocalModels([folder], true);
+  }
+
+  async addLocalGgufFiles(): Promise<ModelScanLocalResult | null> {
+    const files = await pickGgufFiles();
+    if (files.length === 0) return null;
+    return this.scanLocalModels(files, true);
+  }
+
+  async pickBinaryOverride(current?: string): Promise<string | null> {
+    return pickRuntimeBinary(current || undefined);
   }
 
   async updateRoutingPolicy(policy: RoutingPolicyDto): Promise<void> {
@@ -1030,27 +1290,41 @@ class AxvelStore {
   }
 
   async createNewSession(mode?: SessionMode, title?: string): Promise<SessionSummary | null> {
-    if (!this.connection.connected) return null;
+    if (!this.connection.connected) {
+      const ok = await this.recoverConnection();
+      if (!ok) {
+        this.globalError =
+          this.connection.error ?? "Could not reach axveld daemon to create a session.";
+        return null;
+      }
+    }
+    this.globalError = null;
     const ws = this.activeWorkspace || (await getDefaultWorkspaceDir());
     this.addWorkspace(ws);
     this.activeWorkspace = ws;
     void this.refreshGitState(ws);
 
     const chosenMode = mode ?? this.draftMode;
-    const created = await createSession({
-      workspace: ws,
-      mode: chosenMode,
-      title,
-      profile: this.draftProfile ?? undefined,
-    });
-    this.sessions = [created, ...this.sessions];
-    this.activeSessionId = created.id;
-    this.activeView = "session";
-    this.draftMode = toUiMode(created.mode);
-    if (!this.timelines[created.id]) {
-      this.timelines = { ...this.timelines, [created.id]: [] };
+    try {
+      const created = await createSession({
+        workspace: ws,
+        mode: chosenMode,
+        title,
+        profile: this.draftProfile ?? undefined,
+      });
+      this.sessions = [created, ...this.sessions];
+      this.activeSessionId = created.id;
+      this.activeView = "session";
+      this.draftMode = toUiMode(created.mode);
+      if (!this.timelines[created.id]) {
+        this.timelines = { ...this.timelines, [created.id]: [] };
+      }
+      return created;
+    } catch (err) {
+      await this.handleActionError(err);
+      this.globalError = formatErr(err);
+      return null;
     }
-    return created;
   }
 
   async renameActiveSession(title: string): Promise<void> {
@@ -1093,8 +1367,11 @@ class AxvelStore {
     const files = [...this.attachedFiles];
     if (!text && files.length === 0) return;
     if (!this.connection.connected) {
-      this.globalError = "Not connected to axveld daemon.";
-      return;
+      const ok = await this.recoverConnection();
+      if (!ok) {
+        this.globalError = this.connection.error ?? "Not connected to axveld daemon.";
+        return;
+      }
     }
 
     this.globalError = null;
@@ -1127,6 +1404,7 @@ class AxvelStore {
       const res = await submitTurn(sessionId, parts);
       this.activeTurns = { ...this.activeTurns, [sessionId]: res.turn_id };
     } catch (err) {
+      await this.handleActionError(err);
       this.appendTimelineItem(sessionId, {
         kind: "notice",
         id: uid("err"),

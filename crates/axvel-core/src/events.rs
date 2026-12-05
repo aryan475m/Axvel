@@ -82,15 +82,15 @@ impl EventBus {
             .or(since_seq)
             .unwrap_or(latest_seq);
 
-        let (out_tx, out_rx) = mpsc::channel(256);
-
-        for ev in replay {
-            if out_tx.send(ev).await.is_err() {
-                return Ok((EventSubscription { rx: out_rx }, latest_seq));
-            }
-        }
+        let (out_tx, out_rx) = mpsc::channel(512);
 
         tokio::spawn(async move {
+            for ev in replay {
+                if out_tx.send(ev).await.is_err() {
+                    return;
+                }
+            }
+
             loop {
                 match live_rx.recv().await {
                     Ok(ev) => {

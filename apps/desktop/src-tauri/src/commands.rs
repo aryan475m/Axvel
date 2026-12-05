@@ -41,7 +41,7 @@ pub async fn subscribe_events(
     on_event: Channel<EventEnvelope>,
 ) -> Result<(), String> {
     let mut rx = bridge.subscribe_events_rx();
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(env) => {
@@ -133,6 +133,26 @@ pub fn workspace_git_branch(path: String) -> Option<String> {
         return None;
     }
     read_git_branch_from(Path::new(trimmed))
+}
+
+/// Toggle WebView developer tools (debug builds only; always disabled in release builds).
+#[tauri::command]
+pub fn toggle_devtools(window: tauri::WebviewWindow) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        if window.is_devtools_open() {
+            window.close_devtools();
+            false
+        } else {
+            window.open_devtools();
+            true
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = window;
+        false
+    }
 }
 
 #[cfg(test)]

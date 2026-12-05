@@ -34,3 +34,4 @@ tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio-util = { workspace = true }

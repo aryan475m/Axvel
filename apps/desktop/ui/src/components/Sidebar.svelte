@@ -31,7 +31,7 @@
     <button
       type="button"
       class="new-session-btn"
-      disabled={!store.connection.connected}
+      disabled={store.connecting}
       onclick={() => store.createNewSession()}
     >
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">

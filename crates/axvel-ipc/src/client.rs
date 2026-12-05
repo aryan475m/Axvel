@@ -14,7 +14,8 @@ use interprocess::local_socket::tokio::{Stream, prelude::*};
 use serde_json::Value;
 use tokio::io::BufReader;
 use tokio::sync::{Mutex, mpsc, oneshot};
-use tracing::debug;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
 
 use crate::auth::AuthToken;
 use crate::endpoint::IpcEndpoint;
@@ -103,52 +104,74 @@ impl IpcClient {
                 .ok_or_else(|| IpcError::AuthFailed("daemon.hello missing result".into()))?,
         )?;
 
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<JsonRpcRequest>(64);
-        let (event_tx, event_rx) = mpsc::channel::<EventEnvelope>(256);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<JsonRpcRequest>(128);
+        let (event_tx, event_rx) = mpsc::channel::<EventEnvelope>(1024);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let conn_cancel = CancellationToken::new();
 
-        let reader_pending = Arc::clone(&pending);
+        let writer_cancel = conn_cancel.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
+                    () = writer_cancel.cancelled() => break,
                     maybe_req = outbound_rx.recv() => {
                         let Some(req) = maybe_req else {
                             break;
                         };
                         if let Err(err) = write_json_frame(&mut writer, &req).await {
                             debug!("IPC client write error: {err}");
+                            writer_cancel.cancel();
                             break;
-                        }
-                    }
-                    frame = read_json_frame::<_, JsonRpcMessage>(&mut reader) => {
-                        match frame {
-                            Ok(Some(JsonRpcMessage::Response(resp))) => {
-                                if let Some(id) = resp.id.clone()
-                                    && let Some(tx) = reader_pending.lock().await.remove(&id)
-                                {
-                                    let _ = tx.send(resp);
-                                }
-                            }
-                            Ok(Some(JsonRpcMessage::Notification(notif))) => {
-                                if notif.method == "event"
-                                    && let Some(params) = notif.params
-                                    && let Ok(env) = serde_json::from_value::<EventEnvelope>(params)
-                                    && event_tx.send(env).await.is_err()
-                                {
-                                    // Event receiver dropped; keep servicing RPC calls.
-                                }
-                            }
-                            Ok(Some(JsonRpcMessage::Request(_))) => {}
-                            Ok(None) => break,
-                            Err(err) => {
-                                debug!("IPC client read error: {err}");
-                                break;
-                            }
                         }
                     }
                 }
             }
+        });
 
+        let reader_pending = Arc::clone(&pending);
+        let reader_cancel = conn_cancel;
+        tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    () = reader_cancel.cancelled() => break,
+                    frame = read_json_frame::<_, JsonRpcMessage>(&mut reader) => frame,
+                };
+                match frame {
+                    Ok(Some(JsonRpcMessage::Response(resp))) => {
+                        if let Some(id) = resp.id.clone()
+                            && let Some(tx) = reader_pending.lock().await.remove(&id)
+                        {
+                            let _ = tx.send(resp);
+                        }
+                    }
+                    Ok(Some(JsonRpcMessage::Notification(notif))) => {
+                        if notif.method == "event"
+                            && let Some(params) = notif.params
+                            && let Ok(env) = serde_json::from_value::<EventEnvelope>(params)
+                        {
+                            match event_tx.try_send(env) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    warn!(
+                                        "IPC client event buffer full; dropping event to keep pipe responsive"
+                                    );
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    // Event receiver dropped; keep servicing RPC calls.
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(JsonRpcMessage::Request(_))) => {}
+                    Ok(None) => break,
+                    Err(err) => {
+                        debug!("IPC client read error: {err}");
+                        break;
+                    }
+                }
+            }
+
+            reader_cancel.cancel();
             // Fail any in-flight waiters when the connection closes.
             let mut map = reader_pending.lock().await;
             map.clear();
@@ -169,6 +192,12 @@ impl IpcClient {
     #[must_use]
     pub fn hello_result(&self) -> &DaemonHelloResult {
         &self.hello
+    }
+
+    /// Return `true` if the underlying transport writer task has exited.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.outbound_tx.is_closed()
     }
 
     /// Invoke a strongly typed [`RpcMethod`].

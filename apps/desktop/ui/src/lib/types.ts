@@ -242,6 +242,19 @@ export interface InstalledModelDto {
   bytes: number;
   format: string;
   quant?: string | null;
+  name?: string | null;
+  architecture?: string | null;
+  context_length?: number | null;
+  fit_verdict?: string | null;
+  total_required_bytes?: number | null;
+  budget_bytes?: number | null;
+  utilization?: number | null;
+}
+
+export interface ModelScanLocalResult {
+  scanned: InstalledModelDto[];
+  models: InstalledModelDto[];
+  scanned_paths: string[];
 }
 
 export interface ModelRecommendationDto {
@@ -268,6 +281,23 @@ export interface ProviderEndpointDto {
   healthy: boolean;
   ewma_latency_ms?: number | null;
   has_api_key?: boolean;
+  last_error?: string | null;
+}
+
+export interface ProviderSyncModelsResult {
+  provider: ProviderEndpointDto;
+  discovered: number;
+  latency_ms?: number | null;
+}
+
+export interface DiscoveredLocalServerDto {
+  id: string;
+  label: string;
+  kind: string;
+  base_url: string;
+  models: string[];
+  latency_ms: number;
+  already_connected: boolean;
 }
 
 export interface ProviderTestResult {

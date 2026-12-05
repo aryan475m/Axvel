@@ -12,6 +12,10 @@ use crate::hw::HardwareSnapshot;
 use crate::ids::{ApprovalId, CheckpointId, ModelId, SessionId, TurnId, WorkspaceId};
 use crate::jsonrpc::RpcMethod;
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Client kind reported during the `daemon.hello` handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1008,8 +1012,8 @@ impl RpcMethod for ModelRecommend {
     type Result = ModelRecommendResult;
 }
 
-/// Installed local model record returned by `model.list_installed`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Installed local model record returned by `model.list_installed` and `model.scan_local`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InstalledModelDto {
     /// Installed model identifier.
     pub id: ModelId,
@@ -1028,13 +1032,34 @@ pub struct InstalledModelDto {
     /// Optional quantization tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quant: Option<String>,
+    /// Human-readable model name extracted from GGUF header (`general.name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Model architecture extracted from GGUF header (`general.architecture`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    /// Trained context length extracted from GGUF header (`<arch>.context_length`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u32>,
+    /// Hardware fit verdict (`"fits_gpu"`, `"fits_offload"`, `"fits_cpu"`, `"too_large"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_verdict: Option<String>,
+    /// Estimated total memory required (weights + KV + overhead) in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_required_bytes: Option<u64>,
+    /// Available accelerator/system memory budget in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_bytes: Option<u64>,
+    /// Fraction of memory budget consumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization: Option<f32>,
 }
 
 /// `model.list_installed` RPC method.
 pub struct ModelListInstalled;
 
 /// Result of `model.list_installed`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ModelListInstalledResult {
     /// Installed models persisted in SQLite.
     pub models: Vec<InstalledModelDto>,
@@ -1044,6 +1069,46 @@ impl RpcMethod for ModelListInstalled {
     const METHOD: &'static str = "model.list_installed";
     type Params = EmptyParams;
     type Result = ModelListInstalledResult;
+}
+
+/// `model.scan_local` RPC method.
+pub struct ModelScanLocal;
+
+/// Parameters for `model.scan_local`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelScanLocalParams {
+    /// Additional directory or `.gguf` file paths to scan.
+    #[serde(default)]
+    pub paths: Vec<PathBuf>,
+    /// Whether to include the default `~/.axvel/models` directory (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub include_default_dir: bool,
+}
+
+impl Default for ModelScanLocalParams {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            include_default_dir: true,
+        }
+    }
+}
+
+/// Result of `model.scan_local`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelScanLocalResult {
+    /// Models discovered/updated during this scan pass.
+    pub scanned: Vec<InstalledModelDto>,
+    /// Full updated list of installed local models in SQLite.
+    pub models: Vec<InstalledModelDto>,
+    /// Root paths that were scanned.
+    pub scanned_paths: Vec<PathBuf>,
+}
+
+impl RpcMethod for ModelScanLocal {
+    const METHOD: &'static str = "model.scan_local";
+    type Params = ModelScanLocalParams;
+    type Result = ModelScanLocalResult;
 }
 
 /// `model.download` RPC method.
@@ -1176,6 +1241,9 @@ pub struct ProviderEndpointDto {
     /// Whether a secret API key reference is configured in the OS keychain.
     #[serde(default)]
     pub has_api_key: bool,
+    /// Last recorded error message, if unhealthy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// `provider.list` RPC method.
@@ -1251,6 +1319,9 @@ pub struct ProviderUpsertParams {
     /// Advertised or manually configured model IDs.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Automatically discover models from the endpoint immediately after saving (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub auto_sync: bool,
 }
 
 impl RpcMethod for ProviderUpsert {
@@ -1303,6 +1374,69 @@ impl RpcMethod for ProviderTest {
     const METHOD: &'static str = "provider.test";
     type Params = ProviderTestParams;
     type Result = ProviderTestResult;
+}
+
+/// `provider.sync_models` RPC method.
+pub struct ProviderSyncModels;
+
+/// Parameters for `provider.sync_models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderSyncModelsParams {
+    /// Provider identifier whose models should be synced.
+    pub id: String,
+}
+
+/// Result of `provider.sync_models`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderSyncModelsResult {
+    /// Updated provider endpoint summary.
+    pub provider: ProviderEndpointDto,
+    /// Number of chat-capable models discovered.
+    pub discovered: usize,
+    /// Observed probe latency in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
+}
+
+impl RpcMethod for ProviderSyncModels {
+    const METHOD: &'static str = "provider.sync_models";
+    type Params = ProviderSyncModelsParams;
+    type Result = ProviderSyncModelsResult;
+}
+
+/// Discovered running local inference server returned by `provider.discover_local`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DiscoveredLocalServerDto {
+    /// Suggested endpoint identifier (`"local-ollama"`, `"local-lmstudio"`, `"local-llama-server"`).
+    pub id: String,
+    /// Display name (`"Ollama"`, `"LM Studio"`, `"llama-server"`).
+    pub label: String,
+    /// Protocol kind (`"open_ai_compat"`).
+    pub kind: String,
+    /// Base URL for inference.
+    pub base_url: String,
+    /// Discovered chat-capable model IDs.
+    pub models: Vec<String>,
+    /// Probe latency in milliseconds.
+    pub latency_ms: f64,
+    /// Whether an equivalent endpoint is already registered.
+    pub already_connected: bool,
+}
+
+/// `provider.discover_local` RPC method.
+pub struct ProviderDiscoverLocal;
+
+/// Result of `provider.discover_local`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderDiscoverLocalResult {
+    /// Local inference servers found listening on localhost.
+    pub servers: Vec<DiscoveredLocalServerDto>,
+}
+
+impl RpcMethod for ProviderDiscoverLocal {
+    const METHOD: &'static str = "provider.discover_local";
+    type Params = EmptyParams;
+    type Result = ProviderDiscoverLocalResult;
 }
 
 // ---------------------------------------------------------------------------

@@ -64,6 +64,8 @@ pub struct EndpointStatus {
     pub ewma_latency_ms: Option<f64>,
     /// Whether a secret store key reference is configured.
     pub has_api_key: bool,
+    /// Last recorded error message, if unhealthy.
+    pub last_error: Option<String>,
 }
 
 /// Strategy used by [`ProviderRouter::select`] to pick an active provider.
@@ -86,6 +88,7 @@ struct RegisteredEndpoint {
     provider: Arc<dyn Provider>,
     healthy: bool,
     ewma_latency_ms: Option<f64>,
+    last_error: Option<String>,
 }
 
 /// Thread-safe registry and router across local and remote [`Provider`] instances.
@@ -154,6 +157,7 @@ impl ProviderRouter {
                     provider,
                     healthy: true,
                     ewma_latency_ms: None,
+                    last_error: None,
                 },
             );
             if is_new && let Ok(mut ord) = self.order.write() {
@@ -182,6 +186,7 @@ impl ProviderRouter {
         {
             const ALPHA: f64 = 0.3;
             ep.healthy = true;
+            ep.last_error = None;
             ep.ewma_latency_ms = Some(match ep.ewma_latency_ms {
                 Some(prev) => ALPHA * latency_ms + (1.0 - ALPHA) * prev,
                 None => latency_ms,
@@ -195,6 +200,21 @@ impl ProviderRouter {
             && let Some(ep) = map.get_mut(id)
         {
             ep.healthy = healthy;
+            if healthy {
+                ep.last_error = None;
+            }
+        }
+    }
+
+    /// Record or clear an endpoint error message (setting `healthy = false` when `Some`).
+    pub fn set_error(&self, id: &str, err: Option<String>) {
+        if let Ok(mut map) = self.endpoints.write()
+            && let Some(ep) = map.get_mut(id)
+        {
+            if err.is_some() {
+                ep.healthy = false;
+            }
+            ep.last_error = err;
         }
     }
 
@@ -242,8 +262,58 @@ impl ProviderRouter {
                 healthy: ep.healthy,
                 ewma_latency_ms: ep.ewma_latency_ms,
                 has_api_key: ep.config.key_ref.is_some(),
+                last_error: ep.last_error.clone(),
             })
             .collect()
+    }
+
+    /// Synchronize advertised models via [`Provider::list_models`], recording latency and
+    /// auto-selecting the first discovered chat model as `default_model` if none is set.
+    pub async fn sync_models(&self, id: &str) -> Result<(Vec<String>, f64), ProviderError> {
+        let (provider, kind) = {
+            let guard = self
+                .endpoints
+                .read()
+                .map_err(|_| ProviderError::Stream("router lock poisoned".into()))?;
+            let ep = guard.get(id).ok_or(ProviderError::NoAvailableProvider)?;
+            (Arc::clone(&ep.provider), ep.config.kind)
+        };
+
+        let start = Instant::now();
+        let models = match provider.list_models().await {
+            Ok(m) => m,
+            Err(err) => {
+                self.set_error(id, Some(err.to_string()));
+                return Err(err);
+            }
+        };
+
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        self.record_latency(id, elapsed_ms);
+
+        let updated_models = {
+            let mut guard = self
+                .endpoints
+                .write()
+                .map_err(|_| ProviderError::Stream("router lock poisoned".into()))?;
+            let ep = guard
+                .get_mut(id)
+                .ok_or(ProviderError::NoAvailableProvider)?;
+            if !(kind == EndpointKind::Mock && models.is_empty()) {
+                ep.config.models = models;
+            }
+            let has_default = ep
+                .config
+                .default_model
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_default {
+                ep.config.default_model = ep.config.models.first().cloned();
+            }
+            ep.config.models.clone()
+        };
+
+        Ok((updated_models, elapsed_ms))
     }
 
     /// Probe an OpenAI-compatible endpoint's `/v1/models` route, updating its advertised
@@ -253,6 +323,10 @@ impl ProviderRouter {
         id: &str,
         api_key: Option<&str>,
     ) -> Result<Vec<String>, ProviderError> {
+        if api_key.is_none() {
+            return self.sync_models(id).await.map(|(models, _)| models);
+        }
+
         let base_url = {
             let guard = self
                 .endpoints
@@ -280,29 +354,22 @@ impl ProviderRouter {
         let resp = match req.send().await {
             Ok(r) => r,
             Err(err) => {
-                self.set_healthy(id, false);
+                self.set_error(id, Some(err.to_string()));
                 return Err(ProviderError::Http(err));
             }
         };
         if !resp.status().is_success() {
-            self.set_healthy(id, false);
+            let status = resp.status().as_u16();
+            self.set_error(id, Some(format!("HTTP {status}")));
             return Err(ProviderError::Api {
-                status: resp.status().as_u16(),
+                status,
                 message: "models probe failed".into(),
                 retryable: resp.status().is_server_error(),
             });
         }
 
         let payload: Value = resp.json().await?;
-        let models: Vec<String> = payload
-            .get("data")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let models = crate::providers::discovery::parse_openai_like_models(&payload);
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.record_latency(id, elapsed_ms);
@@ -311,6 +378,14 @@ impl ProviderRouter {
             && let Some(ep) = guard.get_mut(id)
         {
             ep.config.models = models.clone();
+            let has_default = ep
+                .config
+                .default_model
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_default {
+                ep.config.default_model = models.first().cloned();
+            }
         }
 
         Ok(models)

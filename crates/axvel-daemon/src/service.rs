@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axvel_agent::{
     AgentRunner, ApprovalBroker, McpHost, PolicyConfig, PolicyEngine, SkillRegistry, ToolRegistry,
@@ -23,7 +24,7 @@ use axvel_protocol::methods::DownloadStatusDto;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 use ulid::Ulid;
 
 use crate::error::DaemonError;
@@ -305,12 +306,18 @@ impl DaemonService {
                 let Ok(val) = serde_json::to_value(&env) else {
                     continue;
                 };
-                if conn
-                    .notify(JsonRpcNotification::new("event", Some(val)))
+                match conn
+                    .notify_with_timeout(
+                        JsonRpcNotification::new("event", Some(val)),
+                        Duration::from_millis(500),
+                    )
                     .await
-                    .is_err()
                 {
-                    break;
+                    Ok(true) => {}
+                    Ok(false) => {
+                        debug!("slow IPC event subscriber lagged; dropping notification");
+                    }
+                    Err(_) => break,
                 }
             }
             let mut guard = map.lock().await;

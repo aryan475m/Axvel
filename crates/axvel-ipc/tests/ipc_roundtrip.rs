@@ -65,6 +65,35 @@ impl RpcHandler for EchoHandler {
                     let _ = ctx.notify(notif).await;
                     JsonRpcResponse::ok(req.id, json!({"emitted": true}))
                 }
+                "test.panic" => {
+                    panic!("simulated handler panic");
+                }
+                "test.flood_events" => {
+                    let count = req
+                        .params
+                        .as_ref()
+                        .and_then(|v| v.get("count"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(650);
+                    let mut sent = 0_u64;
+                    for seq in 1..=count {
+                        let env = EventEnvelope {
+                            seq,
+                            ts: Utc::now(),
+                            session_id: None,
+                            topic: EventTopic::RuntimeLog,
+                            data: json!({ "runtime_id": "test", "line": format!("line-{seq}") }),
+                        };
+                        let notif = JsonRpcNotification::new(
+                            "event",
+                            Some(serde_json::to_value(&env).expect("serialize envelope")),
+                        );
+                        if ctx.try_notify(notif).unwrap_or(false) {
+                            sent += 1;
+                        }
+                    }
+                    JsonRpcResponse::ok(req.id, json!({ "sent": sent }))
+                }
                 other => JsonRpcResponse::err(
                     Some(req.id),
                     JsonRpcError::new(
@@ -230,6 +259,104 @@ async fn rejects_bad_token_unauth_method_and_version_mismatch() {
         }
         other => panic!("unexpected frame: {other:?}"),
     }
+
+    cancel.cancel();
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn isolates_handler_panic_without_killing_connection() {
+    let dir = TempDir::new().expect("tempdir");
+    let token = load_or_create_token(&dir.path().join("auth")).expect("create token");
+    let endpoint = unique_endpoint(&dir);
+
+    let server = IpcServer::bind(
+        endpoint.clone(),
+        token.clone(),
+        "0.1.0-test",
+        vec![],
+        Arc::new(EchoHandler),
+    )
+    .expect("bind server");
+
+    let cancel = CancellationToken::new();
+    let server_cancel = cancel.clone();
+    let server_task = tokio::spawn(async move { server.serve(server_cancel).await });
+
+    let (client, _events) = IpcClient::connect(&endpoint, &token, ClientKind::Desktop)
+        .await
+        .expect("connect client");
+
+    let panic_err = client
+        .call_raw("test.panic", None)
+        .await
+        .expect_err("panicking RPC must return structured error");
+    assert!(matches!(
+        panic_err,
+        IpcError::Rpc {
+            code: error_codes::INTERNAL_ERROR,
+            ..
+        }
+    ));
+
+    let echo = client
+        .call_raw("test.echo", Some(json!({ "ok": true })))
+        .await
+        .expect("connection must remain usable after handler panic");
+    assert_eq!(echo, json!({ "ok": true }));
+
+    cancel.cancel();
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn slow_event_consumer_does_not_block_or_kill_rpc() {
+    let dir = TempDir::new().expect("tempdir");
+    let token = load_or_create_token(&dir.path().join("auth")).expect("create token");
+    let endpoint = unique_endpoint(&dir);
+
+    let server = IpcServer::bind(
+        endpoint.clone(),
+        token.clone(),
+        "0.1.0-test",
+        vec!["events".into()],
+        Arc::new(EchoHandler),
+    )
+    .expect("bind server");
+
+    let cancel = CancellationToken::new();
+    let server_cancel = cancel.clone();
+    let server_task = tokio::spawn(async move { server.serve(server_cancel).await });
+
+    let (client, _slow_events_unpolled) =
+        IpcClient::connect(&endpoint, &token, ClientKind::Desktop)
+            .await
+            .expect("connect client");
+
+    let flood = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client.call_raw("test.flood_events", Some(json!({ "count": 700 }))),
+    )
+    .await
+    .expect("flood_events should not stall")
+    .expect("flood_events rpc");
+    assert!(
+        flood
+            .get("sent")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            > 0
+    );
+
+    let echo = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.call_raw("test.echo", Some(json!({ "after_flood": 1 }))),
+    )
+    .await
+    .expect("echo should remain responsive")
+    .expect("echo after flood");
+    assert_eq!(echo, json!({ "after_flood": 1 }));
+    assert!(!client.is_closed());
 
     cancel.cancel();
     let _ = server_task.await;

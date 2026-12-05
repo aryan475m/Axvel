@@ -412,6 +412,7 @@ dependencies = [
  "axvel-ipc",
  "axvel-protocol",
  "blake3",
+ "futures-util",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -444,6 +445,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "ulid",
@@ -483,6 +485,7 @@ version = "0.1.0"
 dependencies = [
  "axvel-protocol",
  "chrono",
+ "futures-util",
  "interprocess",
  "rand",
  "serde",

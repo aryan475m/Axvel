@@ -59,3 +59,11 @@ pub enum IpcError {
         data: Option<serde_json::Value>,
     },
 }
+
+impl IpcError {
+    /// Return `true` when this error indicates a dropped or broken local transport.
+    #[must_use]
+    pub fn is_transport_error(&self) -> bool {
+        matches!(self, Self::ConnectionClosed | Self::Io(_))
+    }
+}

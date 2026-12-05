@@ -3,7 +3,7 @@
 pub mod bridge;
 pub mod commands;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tracing::warn;
 
 use crate::bridge::DaemonBridge;
@@ -23,6 +23,18 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(bridge)
         .setup(|app| {
+            let status_handle = app.handle().clone();
+            let bridge_state = status_handle.state::<DaemonBridge>();
+            let mut status_rx = bridge_state.subscribe_status();
+            bridge_state.start_watchdog();
+
+            tauri::async_runtime::spawn(async move {
+                while status_rx.changed().await.is_ok() {
+                    let snapshot = status_rx.borrow().clone();
+                    let _ = status_handle.emit("axvel://connection-status", snapshot);
+                }
+            });
+
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<DaemonBridge>();
@@ -32,6 +44,14 @@ pub fn run() {
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(true) = event {
+                let bridge = window.state::<DaemonBridge>().inner().clone();
+                tauri::async_runtime::spawn(async move {
+                    bridge.recover_on_focus().await;
+                });
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::daemon_status,
             commands::daemon_reconnect,
@@ -39,6 +59,7 @@ pub fn run() {
             commands::subscribe_events,
             commands::default_workspace_dir,
             commands::workspace_git_branch,
+            commands::toggle_devtools,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Axvel desktop shell");

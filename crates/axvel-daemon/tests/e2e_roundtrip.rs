@@ -22,13 +22,16 @@ use axvel_protocol::methods::{
     ContentPart, DaemonDoctor, EmptyParams, EventsSubscribe, EventsSubscribeParams, GitStatus,
     GitStatusParams, GitStatusResult, GitWorktreeCreate, GitWorktreeCreateParams, GitWorktreeList,
     GitWorktreeListParams, GitWorktreeRemove, GitWorktreeRemoveParams, HwSnapshot, ModelDownload,
-    ModelDownloadParams, ModelDownloads, ModelListInstalled, ModelRecommend, ModelRecommendParams,
-    PolicyGet, PolicyGetParams, PolicySet, PolicySetParams, ProviderEndpointDto,
-    ProviderGetRouting, ProviderList, ProviderRemove, ProviderRemoveParams, ProviderSetRouting,
-    ProviderSetRoutingParams, ProviderTest, ProviderTestParams, ProviderTestResult, ProviderUpsert,
-    ProviderUpsertParams, RewindScope, SessionCreate, SessionCreateParams, SessionDiffResult,
-    SessionMessages, SessionMessagesParams, SessionMode, SessionSummary, SessionUpdate,
-    SessionUpdateParams, TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams,
+    ModelDownloadParams, ModelDownloads, ModelListInstalled, ModelListInstalledResult,
+    ModelRecommend, ModelRecommendParams, ModelScanLocal, ModelScanLocalParams,
+    ModelScanLocalResult, PolicyGet, PolicyGetParams, PolicySet, PolicySetParams,
+    ProviderDiscoverLocal, ProviderEndpointDto, ProviderGetRouting, ProviderList, ProviderRemove,
+    ProviderRemoveParams, ProviderSetRouting, ProviderSetRoutingParams, ProviderSyncModels,
+    ProviderSyncModelsParams, ProviderSyncModelsResult, ProviderTest, ProviderTestParams,
+    ProviderTestResult, ProviderUpsert, ProviderUpsertParams, RewindScope, SessionCreate,
+    SessionCreateParams, SessionDiffResult, SessionMessages, SessionMessagesParams, SessionMode,
+    SessionSummary, SessionUpdate, SessionUpdateParams, TurnRewind, TurnRewindParams, TurnSubmit,
+    TurnSubmitParams,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -413,6 +416,7 @@ async fn e2e_batch_b_policy_providers_downloads_diff_rewind_and_worktrees() {
             is_local: false,
             default_model: Some("remote-coder-32b".to_owned()),
             models: vec!["remote-coder-32b".to_owned()],
+            auto_sync: true,
         })
         .await
         .expect("provider.upsert");
@@ -845,6 +849,257 @@ async fn e2e_approval_denial_leaves_workspace_unmodified() {
     assert_eq!(tcs.len(), 1);
     assert_eq!(tcs[0].decision, "ask_deny");
     assert!(!tcs[0].ok);
+
+    drop(client);
+    service.shutdown().await;
+    let _ = server_task.await;
+}
+
+fn build_synthetic_gguf_v3(name: &str, arch: &str, ctx: u32) -> Vec<u8> {
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+        push_str(buf, k);
+        buf.extend_from_slice(&8_u32.to_le_bytes());
+        push_str(buf, v);
+    }
+    fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+        push_str(buf, k);
+        buf.extend_from_slice(&4_u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3_u32.to_le_bytes());
+    buf.extend_from_slice(&64_u64.to_le_bytes());
+    buf.extend_from_slice(&8_u64.to_le_bytes());
+
+    push_kv_str(&mut buf, "general.architecture", arch);
+    push_kv_str(&mut buf, "general.name", name);
+    push_kv_u32(&mut buf, "general.file_type", 15);
+    push_kv_u32(&mut buf, &format!("{arch}.block_count"), 28);
+    push_kv_u32(&mut buf, &format!("{arch}.attention.head_count"), 28);
+    push_kv_u32(&mut buf, &format!("{arch}.attention.head_count_kv"), 4);
+    push_kv_u32(&mut buf, &format!("{arch}.embedding_length"), 3584);
+    push_kv_u32(&mut buf, &format!("{arch}.context_length"), ctx);
+    buf
+}
+
+#[tokio::test]
+async fn e2e_provider_auto_sync_and_local_gguf_scan() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    let extra_models = tmp.path().join("external-models");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    fs::create_dir_all(&extra_models).expect("mkdir extra models");
+
+    let gguf_bytes = build_synthetic_gguf_v3("Qwen2.5-Coder-7B", "qwen2", 32768);
+    fs::write(
+        extra_models.join("qwen2.5-coder-7b-q4_k_m.gguf"),
+        &gguf_bytes,
+    )
+    .expect("write gguf");
+    fs::write(extra_models.join("ignore.txt"), b"not a gguf").expect("write txt");
+
+    let paths = AxvelPaths::from_root(home);
+    let service = Arc::new(
+        DaemonService::new(
+            paths.clone(),
+            AxvelConfig::default(),
+            DaemonOptions {
+                router: None,
+                secrets: Some(Arc::new(MemorySecretStore::new())),
+                policy: PolicyConfig::default(),
+                workspace: Some(ws),
+                socket_name: Some(format!("disc-{}", Ulid::generate())),
+                in_memory_store: false,
+            },
+        )
+        .await
+        .expect("daemon"),
+    );
+
+    let endpoint =
+        IpcEndpoint::from_runtime_dir(&paths.run_dir(), &format!("disc-{}", Ulid::generate()));
+    let (server, bound_ep, bound_tok) = service
+        .bind_ipc(Some(endpoint), Some(AuthToken::generate()))
+        .expect("bind");
+    let shutdown = service.shutdown_token().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve(shutdown).await;
+    });
+
+    let (client, _events) = IpcClient::connect(&bound_ep, &bound_tok, ClientKind::Desktop)
+        .await
+        .expect("connect");
+
+    // 1. OpenAI-compatible auto-sync on provider.upsert
+    let openai_mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer sk-auto"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                { "id": "text-embedding-3-small" },
+                { "id": "gpt-4o" },
+                { "id": "o3-mini" }
+            ]
+        })))
+        .mount(&openai_mock)
+        .await;
+
+    let ep_openai: ProviderEndpointDto = client
+        .call::<ProviderUpsert>(ProviderUpsertParams {
+            id: "openai".to_owned(),
+            kind: "open_ai_compat".to_owned(),
+            base_url: Some(format!("{}/v1", openai_mock.uri())),
+            api_key: Some("sk-auto".to_owned()),
+            is_local: false,
+            default_model: None,
+            models: vec![],
+            auto_sync: true,
+        })
+        .await
+        .expect("upsert openai");
+    assert!(ep_openai.healthy);
+    assert_eq!(ep_openai.models, vec!["gpt-4o", "o3-mini"]);
+    assert_eq!(ep_openai.default_model.as_deref(), Some("gpt-4o"));
+
+    // Verify SQLite persisted synced models and auto-picked default_model.
+    let stored = service
+        .store()
+        .list_endpoints()
+        .await
+        .expect("list endpoints");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].models_json, json!(["gpt-4o", "o3-mini"]));
+    assert_eq!(stored[0].routing_json["default_model"], "gpt-4o");
+
+    // 2. provider.sync_models updates models after server list changes
+    openai_mock.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": "gpt-4.1" }, { "id": "gpt-4o" }]
+        })))
+        .mount(&openai_mock)
+        .await;
+
+    let synced: ProviderSyncModelsResult = client
+        .call::<ProviderSyncModels>(ProviderSyncModelsParams {
+            id: "openai".to_owned(),
+        })
+        .await
+        .expect("provider.sync_models");
+    assert_eq!(synced.discovered, 2);
+    assert_eq!(synced.provider.models, vec!["gpt-4.1", "gpt-4o"]);
+
+    // 3. Anthropic & Gemini auto-sync
+    let ant_mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "sk-ant"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": "claude-sonnet-4-5" }]
+        })))
+        .mount(&ant_mock)
+        .await;
+
+    let ep_ant: ProviderEndpointDto = client
+        .call::<ProviderUpsert>(ProviderUpsertParams {
+            id: "anthropic".to_owned(),
+            kind: "anthropic".to_owned(),
+            base_url: Some(ant_mock.uri()),
+            api_key: Some("sk-ant".to_owned()),
+            is_local: false,
+            default_model: None,
+            models: vec![],
+            auto_sync: true,
+        })
+        .await
+        .expect("upsert anthropic");
+    assert_eq!(ep_ant.models, vec!["claude-sonnet-4-5"]);
+    assert_eq!(ep_ant.default_model.as_deref(), Some("claude-sonnet-4-5"));
+
+    let gem_mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .and(header("x-goog-api-key", "AIza-gem"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "supportedGenerationMethods": ["embedContent"]
+                }
+            ]
+        })))
+        .mount(&gem_mock)
+        .await;
+
+    let ep_gem: ProviderEndpointDto = client
+        .call::<ProviderUpsert>(ProviderUpsertParams {
+            id: "gemini".to_owned(),
+            kind: "gemini".to_owned(),
+            base_url: Some(gem_mock.uri()),
+            api_key: Some("AIza-gem".to_owned()),
+            is_local: false,
+            default_model: None,
+            models: vec![],
+            auto_sync: true,
+        })
+        .await
+        .expect("upsert gemini");
+    assert_eq!(ep_gem.models, vec!["gemini-2.5-pro"]);
+    assert_eq!(ep_gem.default_model.as_deref(), Some("gemini-2.5-pro"));
+
+    // 4. provider.discover_local returns cleanly even when no local servers are running
+    let _local = client
+        .call::<ProviderDiscoverLocal>(EmptyParams {})
+        .await
+        .expect("provider.discover_local");
+
+    // 5. model.scan_local parses GGUF header metadata + fit score and deduplicates re-scans
+    let scan_1: ModelScanLocalResult = client
+        .call::<ModelScanLocal>(ModelScanLocalParams {
+            paths: vec![extra_models.clone()],
+            include_default_dir: true,
+        })
+        .await
+        .expect("model.scan_local 1");
+    assert_eq!(scan_1.scanned.len(), 1);
+    assert_eq!(scan_1.models.len(), 1);
+    let m = &scan_1.models[0];
+    assert_eq!(m.name.as_deref(), Some("Qwen2.5-Coder-7B"));
+    assert_eq!(m.architecture.as_deref(), Some("qwen2"));
+    assert_eq!(m.context_length, Some(32768));
+    assert_eq!(m.quant.as_deref(), Some("Q4_K_M"));
+    assert!(m.fit_verdict.is_some());
+    assert!(m.total_required_bytes.is_some());
+
+    let scan_2: ModelScanLocalResult = client
+        .call::<ModelScanLocal>(ModelScanLocalParams {
+            paths: vec![extra_models],
+            include_default_dir: true,
+        })
+        .await
+        .expect("model.scan_local 2");
+    assert_eq!(scan_2.models.len(), 1);
+    assert_eq!(scan_2.models[0].id, m.id);
+
+    let listed: ModelListInstalledResult = client
+        .call::<ModelListInstalled>(EmptyParams {})
+        .await
+        .expect("model.list_installed");
+    assert_eq!(listed.models.len(), 1);
+    assert_eq!(listed.models[0].name.as_deref(), Some("Qwen2.5-Coder-7B"));
 
     drop(client);
     service.shutdown().await;

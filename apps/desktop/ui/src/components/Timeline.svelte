@@ -30,22 +30,6 @@
 </script>
 
 <div class="timeline-wrap">
-  {#if !store.connection.connected && !store.connecting}
-    <div class="conn-banner">
-      <div class="conn-msg">
-        <span class="conn-dot"></span>
-        <span>{store.connection.error ?? "Could not reach axveld daemon over IPC."}</span>
-      </div>
-      <button type="button" class="conn-retry" onclick={() => store.reconnect()}>
-        Reconnect
-      </button>
-    </div>
-  {/if}
-
-  {#if store.globalError}
-    <div class="err-banner mono">{store.globalError}</div>
-  {/if}
-
   <div class="timeline-scroll" bind:this={scrollEl}>
     {#if store.activeTimeline.length === 0}
       <div class="empty-state">
@@ -134,63 +118,6 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-  }
-
-  .conn-banner {
-    margin: 12px auto 0;
-    width: calc(100% - 48px);
-    max-width: 780px;
-    padding: 9px 12px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-strong);
-    background: var(--bg-surface);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
-  .conn-msg {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .conn-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--status-err);
-    flex-shrink: 0;
-  }
-
-  .conn-retry {
-    height: 24px;
-    padding: 0 10px;
-    border-radius: 5px;
-    border: 1px solid var(--border-strong);
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    font-size: 11.5px;
-    font-weight: 500;
-  }
-
-  .conn-retry:hover {
-    background: var(--bg-hover);
-  }
-
-  .err-banner {
-    margin: 10px auto 0;
-    width: calc(100% - 48px);
-    max-width: 780px;
-    padding: 8px 12px;
-    border-radius: var(--radius-sm);
-    border: 1px solid rgba(248, 113, 113, 0.35);
-    background: var(--status-err-bg);
-    color: var(--status-err);
-    font-size: 12px;
   }
 
   .timeline-scroll {

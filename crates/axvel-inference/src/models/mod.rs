@@ -15,4 +15,7 @@ pub use fit::{
     estimate_kv_bytes, estimate_memory_need, kv_bytes_per_element, rank_candidates,
     score_model_fit,
 };
-pub use gguf::{GgufMetadata, fetch_remote_gguf_header, parse_gguf_header};
+pub use gguf::{
+    GgufMetadata, fetch_remote_gguf_header, gguf_quant_label, parse_gguf_file_header,
+    parse_gguf_header,
+};

@@ -2,6 +2,7 @@
 //! Ollama, LM Studio, OpenRouter, DeepSeek, and cloud OpenAI endpoints).
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use eventsource_stream::Eventsource;
@@ -10,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::providers::discovery::parse_openai_like_models;
 use crate::providers::error::ProviderError;
 use crate::providers::types::{
     ChatEvent, ChatRequest, ChatStream, Constraint, Message, MessagePart, ProviderCaps, Role,
@@ -61,6 +63,15 @@ impl OpenAiCompatProvider {
             format!("{base}/chat/completions")
         } else {
             format!("{base}/v1/chat/completions")
+        }
+    }
+
+    fn models_url(&self) -> String {
+        let base = self.cfg.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") || base.ends_with("/v3") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1/models")
         }
     }
 
@@ -199,6 +210,18 @@ impl Provider for OpenAiCompatProvider {
             }
         }
         Ok(estimate_tokens_heuristic(text))
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        let url = self.models_url();
+        let mut builder = self.client.get(&url).timeout(Duration::from_secs(10));
+        if let Some(key) = self.cfg.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+            builder = builder.bearer_auth(key);
+        }
+        let resp = builder.send().await?;
+        let resp = ensure_success_response(resp).await?;
+        let payload: Value = resp.json().await?;
+        Ok(parse_openai_like_models(&payload))
     }
 }
 

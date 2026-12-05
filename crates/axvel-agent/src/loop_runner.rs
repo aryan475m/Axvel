@@ -220,12 +220,25 @@ impl AgentRunner {
         prepared: PreparedTurn,
         input: Vec<ContentPart>,
     ) -> Result<TurnRecord, AgentError> {
-        let session_id = prepared.turn.session_id.clone();
-        let outcome = self.execute_turn_inner(&prepared, input).await;
-
-        if let Ok(mut active) = self.active_cancels.lock() {
-            active.remove(&session_id);
+        struct ActiveTurnGuard {
+            active_cancels: Arc<StdMutex<HashMap<SessionId, CancellationToken>>>,
+            session_id: SessionId,
         }
+
+        impl Drop for ActiveTurnGuard {
+            fn drop(&mut self) {
+                if let Ok(mut active) = self.active_cancels.lock() {
+                    active.remove(&self.session_id);
+                }
+            }
+        }
+
+        let session_id = prepared.turn.session_id.clone();
+        let _active_guard = ActiveTurnGuard {
+            active_cancels: Arc::clone(&self.active_cancels),
+            session_id: session_id.clone(),
+        };
+        let outcome = self.execute_turn_inner(&prepared, input).await;
 
         match outcome {
             Ok(turn) => Ok(turn),

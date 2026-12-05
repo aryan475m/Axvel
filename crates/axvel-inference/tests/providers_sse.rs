@@ -8,9 +8,10 @@ use axvel_inference::providers::mock::ProviderErrorKind;
 use axvel_inference::providers::openai::OpenAiCompatConfig;
 use axvel_inference::providers::{
     AnthropicProvider, CacheBreakpoint, ChatEvent, ChatRequest, Constraint, EndpointConfig,
-    EndpointKind, GeminiProvider, MemorySecretStore, Message, MockProvider, OpenAiCompatProvider,
-    Provider, ProviderCaps, ProviderError, ProviderRouter, Role, RoutingPolicy, ScriptedResponse,
-    SecretStore, StopReason, ToolSpec,
+    EndpointKind, GeminiProvider, LocalServerProbeTarget, MemorySecretStore, Message, MockProvider,
+    OpenAiCompatProvider, Provider, ProviderCaps, ProviderError, ProviderRouter, Role,
+    RoutingPolicy, ScriptedResponse, SecretStore, StopReason, ToolSpec,
+    discover_local_servers_with_targets,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -512,4 +513,242 @@ fn role_map_endpoint_model_specs_and_profile_selection() {
         .expect("explicit profile");
     assert_eq!(p_ovr.id(), "ep-a");
     assert_eq!(m_ovr, "default-a");
+}
+
+#[tokio::test]
+async fn openai_list_models_filters_non_chat_and_sends_bearer() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer sk-openai-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                { "id": "gpt-4o" },
+                { "id": "text-embedding-3-large" },
+                { "id": "tts-1-hd" },
+                { "id": "whisper-1" },
+                { "id": "dall-e-3" },
+                { "id": "omni-moderation-latest" },
+                { "id": "gpt-4o-realtime-preview" },
+                { "id": "babbage-002" },
+                { "id": "gpt-3.5-turbo-instruct" },
+                { "id": "o3-mini" },
+                { "id": "gpt-4o" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .and(header("authorization", "Bearer sk-or-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                { "id": "qwen/qwen-2.5-coder-32b-instruct" },
+                { "id": "openai/text-embedding-3-small" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let openai = OpenAiCompatProvider::new(OpenAiCompatConfig {
+        id: "openai".into(),
+        base_url: format!("{}/v1", server.uri()),
+        api_key: Some("sk-openai-test".into()),
+        llama_cpp_extras: false,
+        caps: ProviderCaps::default(),
+    });
+    let models = openai.list_models().await.expect("openai list_models");
+    assert_eq!(models, vec!["gpt-4o", "o3-mini"]);
+
+    let openrouter = OpenAiCompatProvider::new(OpenAiCompatConfig {
+        id: "openrouter".into(),
+        base_url: format!("{}/api/v1", server.uri()),
+        api_key: Some("sk-or-test".into()),
+        llama_cpp_extras: false,
+        caps: ProviderCaps::default(),
+    });
+    let or_models = openrouter
+        .list_models()
+        .await
+        .expect("openrouter list_models");
+    assert_eq!(or_models, vec!["qwen/qwen-2.5-coder-32b-instruct"]);
+}
+
+#[tokio::test]
+async fn anthropic_list_models_sends_headers_and_parses_ids() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "sk-ant-test"))
+        .and(header("anthropic-version", "2023-06-01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                { "id": "claude-sonnet-4-5" },
+                { "id": "claude-3-5-haiku-latest" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        id: "anthropic".into(),
+        base_url: server.uri(),
+        api_key: "sk-ant-test".into(),
+    });
+
+    let models = provider.list_models().await.expect("anthropic list_models");
+    assert_eq!(models, vec!["claude-sonnet-4-5", "claude-3-5-haiku-latest"]);
+}
+
+#[tokio::test]
+async fn gemini_list_models_strips_prefix_and_filters_generate_content() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .and(header("x-goog-api-key", "AIza-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                    "name": "models/gemini-2.5-flash",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-2.5-flash-preview-tts",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                    "name": "models/aqa",
+                    "supportedGenerationMethods": ["generateAnswer"]
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = GeminiProvider::new(GeminiConfig {
+        id: "gemini".into(),
+        base_url: server.uri(),
+        api_key: "AIza-test".into(),
+    });
+
+    let models = provider.list_models().await.expect("gemini list_models");
+    assert_eq!(models, vec!["gemini-2.5-pro", "gemini-2.5-flash"]);
+}
+
+#[tokio::test]
+async fn discover_local_servers_probes_ollama_lmstudio_fallback_and_llama_server() {
+    let ollama = MockServer::start().await;
+    let lmstudio_fallback = MockServer::start().await;
+    let lmstudio_native = MockServer::start().await;
+    let llama_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                { "id": "qwen2.5-coder:7b" },
+                { "id": "nomic-embed-text:latest" }
+            ]
+        })))
+        .mount(&ollama)
+        .await;
+
+    // LM Studio /api/v1/models fails -> falls back to /v1/models
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&lmstudio_fallback)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": "deepseek-r1-distill-qwen-7b" }]
+        })))
+        .mount(&lmstudio_fallback)
+        .await;
+
+    // LM Studio native /api/v1/models payload
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                { "type": "llm", "key": "lmstudio-community/qwen2.5-7b-instruct" },
+                { "type": "embedding", "key": "text-embedding-nomic" }
+            ]
+        })))
+        .mount(&lmstudio_native)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": "local-coder.gguf" }]
+        })))
+        .mount(&llama_server)
+        .await;
+
+    let targets = vec![
+        LocalServerProbeTarget {
+            id: "local-ollama".into(),
+            label: "Ollama".into(),
+            base_url: format!("{}/v1", ollama.uri()),
+            probe_urls: vec![format!("{}/v1/models", ollama.uri())],
+        },
+        LocalServerProbeTarget {
+            id: "local-lmstudio".into(),
+            label: "LM Studio".into(),
+            base_url: format!("{}/v1", lmstudio_fallback.uri()),
+            probe_urls: vec![
+                format!("{}/api/v1/models", lmstudio_fallback.uri()),
+                format!("{}/v1/models", lmstudio_fallback.uri()),
+            ],
+        },
+        LocalServerProbeTarget {
+            id: "local-lmstudio-native".into(),
+            label: "LM Studio Native".into(),
+            base_url: format!("{}/v1", lmstudio_native.uri()),
+            probe_urls: vec![
+                format!("{}/api/v1/models", lmstudio_native.uri()),
+                format!("{}/v1/models", lmstudio_native.uri()),
+            ],
+        },
+        LocalServerProbeTarget {
+            id: "local-llama-server".into(),
+            label: "llama-server".into(),
+            base_url: format!("{}/v1", llama_server.uri()),
+            probe_urls: vec![format!("{}/v1/models", llama_server.uri())],
+        },
+        LocalServerProbeTarget {
+            id: "dead-server".into(),
+            label: "Dead".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            probe_urls: vec!["http://127.0.0.1:9/v1/models".into()],
+        },
+    ];
+
+    let found = discover_local_servers_with_targets(&targets, Duration::from_millis(500)).await;
+    assert_eq!(found.len(), 4);
+    assert_eq!(found[0].id, "local-ollama");
+    assert_eq!(found[0].models, vec!["qwen2.5-coder:7b"]);
+    assert_eq!(found[1].id, "local-lmstudio");
+    assert_eq!(found[1].models, vec!["deepseek-r1-distill-qwen-7b"]);
+    assert_eq!(found[2].id, "local-lmstudio-native");
+    assert_eq!(
+        found[2].models,
+        vec!["lmstudio-community/qwen2.5-7b-instruct"]
+    );
+    assert_eq!(found[3].id, "local-llama-server");
+    assert_eq!(found[3].models, vec!["local-coder.gguf"]);
 }

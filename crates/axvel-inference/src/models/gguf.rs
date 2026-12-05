@@ -1,14 +1,17 @@
 //! Native pure-Rust GGUF v2/v3 header parser & HTTP Range header fetcher.
 
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::models::error::ModelError;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
-const MAX_ARRAY_SKIP: usize = 65_536;
+const MAX_ARRAY_SKIP: usize = 512_000;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
+const MAX_LOCAL_HEADER_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Parsed architectural metadata extracted from a GGUF v2/v3 header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +147,65 @@ pub async fn fetch_remote_gguf_header(
 
     let bytes = resp.bytes().await?;
     parse_gguf_header(&bytes)
+}
+
+/// Read up to 16 MiB from a local `.gguf` file on disk and parse its header metadata.
+pub fn parse_gguf_file_header(path: &Path) -> Result<GgufMetadata, ModelError> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_LOCAL_HEADER_BYTES).read_to_end(&mut buf)?;
+    parse_gguf_header(&buf)
+}
+
+/// Resolve a human-readable quantization label from `GgufMetadata::file_type` or filename fallback.
+#[must_use]
+pub fn gguf_quant_label(meta: &GgufMetadata, filename: &str) -> Option<String> {
+    let from_type = meta.file_type.and_then(|ft| match ft {
+        0 => Some("F32"),
+        1 => Some("F16"),
+        2 => Some("Q4_0"),
+        3 => Some("Q4_1"),
+        7 => Some("Q8_0"),
+        8 => Some("Q5_0"),
+        9 => Some("Q5_1"),
+        10 => Some("Q2_K"),
+        11 => Some("Q3_K_S"),
+        12 => Some("Q3_K_M"),
+        13 => Some("Q3_K_L"),
+        14 => Some("Q4_K_S"),
+        15 => Some("Q4_K_M"),
+        16 => Some("Q5_K_S"),
+        17 => Some("Q5_K_M"),
+        18 => Some("Q6_K"),
+        19 => Some("IQ2_XXS"),
+        20 => Some("IQ2_XS"),
+        21 => Some("Q2_K_S"),
+        22 => Some("IQ3_XS"),
+        23 => Some("IQ3_XXS"),
+        24 => Some("IQ1_S"),
+        25 => Some("IQ4_NL"),
+        26 => Some("IQ3_S"),
+        27 => Some("IQ3_M"),
+        28 => Some("IQ2_S"),
+        29 => Some("IQ2_M"),
+        30 => Some("IQ4_XS"),
+        31 => Some("IQ1_M"),
+        32 => Some("BF16"),
+        _ => None,
+    });
+    if let Some(label) = from_type {
+        return Some(label.to_owned());
+    }
+
+    let upper = filename.to_ascii_uppercase();
+    const TOKENS: &[&str] = &[
+        "Q4_K_M", "Q4_K_S", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0", "Q4_0", "Q3_K_M", "Q3_K_S", "Q2_K",
+        "IQ4_XS", "IQ4_NL", "BF16", "F16", "F32",
+    ];
+    TOKENS
+        .iter()
+        .find(|tok| upper.contains(**tok))
+        .map(|tok| (*tok).to_owned())
 }
 
 fn get_u32(map: &HashMap<String, GgufValue>, key: &str) -> Option<u32> {

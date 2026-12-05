@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 axvel-protocol.workspace = true
+futures-util.workspace = true
 interprocess.workspace = true
 rand.workspace = true
 serde.workspace = true

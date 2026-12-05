@@ -52,6 +52,23 @@
       </div>
 
       <div class="modal-body">
+        {#if !store.connection.connected}
+          <div class="modal-conn-banner" role="alert">
+            <div class="modal-conn-msg">
+              <span class="modal-conn-dot"></span>
+              <span>{store.connection.error ?? "Daemon disconnected. Reconnect to refresh providers, models, and diagnostics."}</span>
+            </div>
+            <button
+              type="button"
+              class="action-btn"
+              disabled={store.connecting}
+              onclick={() => store.reconnect()}
+            >
+              {store.connecting ? "Reconnecting…" : "Reconnect"}
+            </button>
+          </div>
+        {/if}
+
         {#if store.settingsTab === "general"}
           <div class="group">
             <div class="group-title">Workspace &amp; Daemon</div>
@@ -384,6 +401,34 @@
     display: flex;
     flex-direction: column;
     gap: 20px;
+  }
+
+  .modal-conn-banner {
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(248, 113, 113, 0.35);
+    background: var(--status-err-bg);
+    color: var(--status-err);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .modal-conn-msg {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .modal-conn-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--status-err);
+    flex-shrink: 0;
   }
 
   .group {

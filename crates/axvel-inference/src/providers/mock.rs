@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::providers::discovery::filter_chat_models;
 use crate::providers::error::ProviderError;
 use crate::providers::openai::async_stream_from_rx;
 use crate::providers::types::{ChatEvent, ChatRequest, ChatStream, ProviderCaps};
@@ -74,6 +75,7 @@ impl From<ProviderErrorKind> for ProviderError {
 pub struct MockProvider {
     id: String,
     caps: ProviderCaps,
+    models: Vec<String>,
     script: Arc<Mutex<VecDeque<ScriptedResponse>>>,
     recorded: Arc<Mutex<Vec<ChatRequest>>>,
     event_delay: Duration,
@@ -92,6 +94,7 @@ impl MockProvider {
                 prompt_cache: true,
                 slots: true,
             },
+            models: Vec::new(),
             script: Arc::new(Mutex::new(VecDeque::from(responses))),
             recorded: Arc::new(Mutex::new(Vec::new())),
             event_delay: Duration::ZERO,
@@ -109,6 +112,13 @@ impl MockProvider {
     #[must_use]
     pub fn with_caps(mut self, caps: ProviderCaps) -> Self {
         self.caps = caps;
+        self
+    }
+
+    /// Seed advertised model IDs returned by [`Provider::list_models`].
+    #[must_use]
+    pub fn with_models(mut self, models: Vec<String>) -> Self {
+        self.models = models;
         self
     }
 
@@ -182,5 +192,9 @@ impl Provider for MockProvider {
 
     async fn count_tokens(&self, text: &str) -> Result<usize, ProviderError> {
         Ok(estimate_tokens_heuristic(text))
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        Ok(filter_chat_models(self.models.clone()))
     }
 }

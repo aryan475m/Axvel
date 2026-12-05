@@ -31,9 +31,7 @@
       }
     } else if (mod && e.key.toLowerCase() === "n") {
       e.preventDefault();
-      if (store.connection.connected) {
-        void store.createNewSession();
-      }
+      void store.createNewSession();
     } else if (e.key === "Escape") {
       if (store.commandPaletteOpen) {
         store.commandPaletteOpen = false;
@@ -70,6 +68,45 @@
         class:sidebar-closed={!store.sidebarOpen}
         class:inspector-open={store.inspectorOpen}
       >
+        {#if !store.connection.connected && !store.connecting}
+          <div class="conn-banner" role="alert">
+            <div class="conn-msg">
+              <span class="conn-dot"></span>
+              <span>{store.connection.error ?? "Could not reach axveld daemon over IPC."}</span>
+            </div>
+            <button type="button" class="conn-retry" onclick={() => store.reconnect()}>
+              Reconnect
+            </button>
+          </div>
+        {/if}
+
+        {#if store.globalError}
+          <div class="err-banner mono" role="alert">
+            <span class="err-text">{store.globalError}</span>
+            <div class="err-actions">
+              {#if store.isConnectionIssue}
+                <button
+                  type="button"
+                  class="conn-retry"
+                  disabled={store.connecting}
+                  onclick={() => store.reconnect()}
+                >
+                  {store.connecting ? "Reconnecting…" : "Reconnect"}
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="err-dismiss"
+                title="Dismiss error"
+                aria-label="Dismiss error"
+                onclick={() => store.clearError()}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        {/if}
+
         {#if store.activeView === "skills_mcp"}
           <SkillsMcpView />
         {:else if store.activeView === "models_runtime"}
@@ -131,5 +168,100 @@
 
   .main-canvas.inspector-open {
     margin-right: 4px;
+  }
+
+  .conn-banner {
+    margin: 12px auto 0;
+    width: calc(100% - 48px);
+    max-width: 780px;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .conn-msg {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .conn-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--status-err);
+    flex-shrink: 0;
+  }
+
+  .conn-retry {
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 5px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .conn-retry:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .err-banner {
+    margin: 10px auto 0;
+    width: calc(100% - 48px);
+    max-width: 780px;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(248, 113, 113, 0.35);
+    background: var(--status-err-bg);
+    color: var(--status-err);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .err-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+
+  .err-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .err-dismiss {
+    width: 22px;
+    height: 22px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    font-size: 15px;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+  }
+
+  .err-dismiss:hover {
+    background: rgba(248, 113, 113, 0.16);
   }
 </style>

@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
@@ -9,6 +10,7 @@ import type {
   ConnectionStatus,
   ContentPart,
   DaemonDoctorResult,
+  DiscoveredLocalServerDto,
   DownloadStatusDto,
   EventEnvelope,
   GitStatusResult,
@@ -17,8 +19,10 @@ import type {
   InstalledModelDto,
   McpServerDto,
   ModelRecommendationDto,
+  ModelScanLocalResult,
   PolicyStatusResult,
   ProviderEndpointDto,
+  ProviderSyncModelsResult,
   ProviderTestResult,
   RewindScope,
   RoutingPolicyDto,
@@ -131,6 +135,79 @@ export async function pickFileRef(defaultPath?: string): Promise<string | null> 
     return selected;
   }
   return null;
+}
+
+export async function pickModelFolder(defaultPath?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: "Select Local Models Folder",
+    defaultPath,
+  });
+  if (typeof selected === "string" && selected.length > 0) {
+    return selected;
+  }
+  return null;
+}
+
+export async function pickGgufFiles(defaultPath?: string): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  const selected = await open({
+    directory: false,
+    multiple: true,
+    title: "Select GGUF Model File(s)",
+    defaultPath,
+    filters: [{ name: "GGUF Models", extensions: ["gguf"] }],
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((p): p is string => typeof p === "string" && p.length > 0);
+  }
+  return [];
+}
+
+export async function pickRuntimeBinary(defaultPath?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title: "Select Local Runtime Binary",
+    defaultPath,
+  });
+  if (typeof selected === "string" && selected.length > 0) {
+    return selected;
+  }
+  return null;
+}
+
+export function isConnectionError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).toLowerCase();
+  return (
+    msg.includes("not connected") ||
+    msg.includes("connection closed") ||
+    msg.includes("broken pipe") ||
+    msg.includes("ipc event stream closed") ||
+    msg.includes("could not reach axveld") ||
+    msg.includes("ipc i/o error") ||
+    msg.includes("pipe")
+  );
+}
+
+export async function onConnectionStatusChange(
+  onStatus: (status: ConnectionStatus) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<ConnectionStatus>("axvel://connection-status", (event) => {
+    onStatus(event.payload);
+  });
 }
 
 export async function connectEventStream(
@@ -267,6 +344,16 @@ export async function fetchRuntimeStatus(): Promise<RuntimeStatusResult> {
 export async function fetchInstalledModels(): Promise<InstalledModelDto[]> {
   const res = await rpcCall<{ models: InstalledModelDto[] }>("model.list_installed", {});
   return res.models;
+}
+
+export async function scanLocalModels(
+  paths: string[] = [],
+  includeDefaultDir = true,
+): Promise<ModelScanLocalResult> {
+  return rpcCall<ModelScanLocalResult>("model.scan_local", {
+    paths,
+    include_default_dir: includeDefaultDir,
+  });
 }
 
 export async function fetchModelRecommendations(
@@ -418,6 +505,7 @@ export async function upsertProvider(params: {
   isLocal: boolean;
   defaultModel?: string;
   models: string[];
+  autoSync?: boolean;
 }): Promise<ProviderEndpointDto> {
   return rpcCall<ProviderEndpointDto>("provider.upsert", {
     id: params.id,
@@ -427,7 +515,20 @@ export async function upsertProvider(params: {
     is_local: params.isLocal,
     default_model: params.defaultModel ?? null,
     models: params.models,
+    auto_sync: params.autoSync ?? true,
   });
+}
+
+export async function syncProviderModels(id: string): Promise<ProviderSyncModelsResult> {
+  return rpcCall<ProviderSyncModelsResult>("provider.sync_models", { id });
+}
+
+export async function discoverLocalProviders(): Promise<DiscoveredLocalServerDto[]> {
+  const res = await rpcCall<{ servers: DiscoveredLocalServerDto[] }>(
+    "provider.discover_local",
+    {},
+  );
+  return res.servers;
 }
 
 export async function removeProvider(id: string): Promise<boolean> {

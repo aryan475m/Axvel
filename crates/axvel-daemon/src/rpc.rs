@@ -1,25 +1,29 @@
 //! JSON-RPC 2.0 request router dispatching every Milestone 1 daemon method.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::Read;
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
 
 use axvel_agent::{AgentError, ApprovePolicy, McpServerStatus};
 use axvel_code::{RepoMapIndex, SearchOptions, search_workspace};
 use axvel_core::{InstalledModelRecord, StoredEndpointRecord};
 use axvel_inference::models::{
-    DownloadProgress, DownloadRequest, compute_file_sha256, download_with_resume,
-    resolve_hf_lfs_sha256,
+    DownloadProgress, DownloadRequest, FitVerdict, GgufMetadata, ModelCandidate, ModelRole,
+    compute_file_sha256, download_with_resume, gguf_quant_label, parse_gguf_file_header,
+    resolve_hf_lfs_sha256, score_model_fit,
 };
 use axvel_inference::providers::{
-    EndpointConfig, EndpointKind, OpenAiCompatConfig, OpenAiCompatProvider, ProviderCaps,
-    RoutingPolicy,
+    EndpointConfig, EndpointKind, EndpointStatus, OpenAiCompatConfig, OpenAiCompatProvider,
+    ProviderCaps, RoutingPolicy, discover_local_servers,
 };
 use axvel_inference::runtime::{KvCacheProfile, RuntimeKind, RuntimeLaunchSpec, RuntimeState};
 use axvel_ipc::{ConnectionContext, RpcHandler};
-use axvel_protocol::events::{DownloadProgressData, EventTopic, RuntimeStateData};
+use axvel_protocol::events::{DownloadProgressData, EventTopic, RuntimeStateData, TurnFailedData};
+use axvel_protocol::hw::HardwareSnapshot;
 use axvel_protocol::ids::ModelId;
 use axvel_protocol::jsonrpc::RpcMethod;
 use axvel_protocol::jsonrpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, error_codes};
@@ -28,19 +32,21 @@ use axvel_protocol::methods::{
     CheckpointCreateParams, CheckpointDiff, CheckpointDiffParams, CheckpointList,
     CheckpointListParams, CheckpointListResult, CheckpointSummary, CodeRepoMap, CodeRepoMapParams,
     CodeRepoMapResult, CodeSearch, CodeSearchMatch, CodeSearchParams, CodeSearchResult,
-    DaemonDoctor, DaemonDoctorResult, DaemonShutdown, DoctorCheck, DownloadStatusDto,
-    EventsSubscribe, EventsSubscribeParams, EventsSubscribeResult, EventsUnsubscribe,
-    EventsUnsubscribeParams, GitStatus, GitStatusParams, GitWorktreeAttach,
+    DaemonDoctor, DaemonDoctorResult, DaemonShutdown, DiscoveredLocalServerDto, DoctorCheck,
+    DownloadStatusDto, EventsSubscribe, EventsSubscribeParams, EventsSubscribeResult,
+    EventsUnsubscribe, EventsUnsubscribeParams, GitStatus, GitStatusParams, GitWorktreeAttach,
     GitWorktreeAttachParams, GitWorktreeCreate, GitWorktreeCreateParams, GitWorktreeCreateResult,
     GitWorktreeList, GitWorktreeListParams, GitWorktreeListResult, GitWorktreeRemove,
     GitWorktreeRemoveParams, HwSnapshot, InstalledModelDto, McpList, McpListResult, McpRestart,
     McpRestartParams, McpServerDto, ModelCancelDownload, ModelCancelDownloadParams, ModelDownload,
     ModelDownloadParams, ModelDownloadResult, ModelDownloads, ModelDownloadsResult,
     ModelListInstalled, ModelListInstalledResult, ModelRecommend, ModelRecommendParams,
-    ModelRecommendResult, PolicyGet, PolicyGetParams, PolicySet, PolicySetParams,
-    PolicyStatusResult, ProviderEndpointDto, ProviderGetRouting, ProviderGetRoutingResult,
+    ModelRecommendResult, ModelScanLocal, ModelScanLocalParams, ModelScanLocalResult, PolicyGet,
+    PolicyGetParams, PolicySet, PolicySetParams, PolicyStatusResult, ProviderDiscoverLocal,
+    ProviderDiscoverLocalResult, ProviderEndpointDto, ProviderGetRouting, ProviderGetRoutingResult,
     ProviderList, ProviderListResult, ProviderRemove, ProviderRemoveParams, ProviderSetRouting,
-    ProviderSetRoutingParams, ProviderTest, ProviderTestParams, ProviderTestResult, ProviderUpsert,
+    ProviderSetRoutingParams, ProviderSyncModels, ProviderSyncModelsParams,
+    ProviderSyncModelsResult, ProviderTest, ProviderTestParams, ProviderTestResult, ProviderUpsert,
     ProviderUpsertParams, RuntimeList, RuntimeListResult, RuntimeLogs, RuntimeLogsResult,
     RuntimeRestart, RuntimeStart, RuntimeStartParams, RuntimeStatus, RuntimeStatusResult,
     RuntimeStop, SessionCreate, SessionCreateParams, SessionDelete, SessionDeleteParams,
@@ -50,12 +56,13 @@ use axvel_protocol::methods::{
     SkillsList, SkillsListResult, SkillsReload, SkillsReloadResult, TurnCancel, TurnCancelParams,
     TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams, TurnSubmitResult,
 };
+use futures_util::FutureExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{error, warn};
 use ulid::Ulid;
 
 use crate::catalog::{load_runtime_catalog, recommend_models};
@@ -184,6 +191,10 @@ impl DaemonRpcHandler {
                 Err(e) => Err(e),
             },
             ModelListInstalled::METHOD => self.handle_model_list_installed().await,
+            ModelScanLocal::METHOD => match parse_params_default::<ModelScanLocalParams>(params) {
+                Ok(p) => self.handle_model_scan_local(p).await,
+                Err(e) => Err(e),
+            },
             ModelDownload::METHOD => match parse_params::<ModelDownloadParams>(params) {
                 Ok(p) => self.handle_model_download(p).await,
                 Err(e) => Err(e),
@@ -208,6 +219,11 @@ impl DaemonRpcHandler {
                 Ok(p) => self.handle_provider_test(p).await,
                 Err(e) => Err(e),
             },
+            ProviderSyncModels::METHOD => match parse_params::<ProviderSyncModelsParams>(params) {
+                Ok(p) => self.handle_provider_sync_models(p).await,
+                Err(e) => Err(e),
+            },
+            ProviderDiscoverLocal::METHOD => self.handle_provider_discover_local().await,
             ProviderGetRouting::METHOD => self.handle_provider_get_routing(),
             ProviderSetRouting::METHOD => match parse_params::<ProviderSetRoutingParams>(params) {
                 Ok(p) => self.handle_provider_set_routing(p).await,
@@ -478,11 +494,42 @@ impl DaemonRpcHandler {
 
         let turn_id = prepared.turn.id.clone();
         let turn_id_log = turn_id.clone();
+        let session_id = prepared.turn.session_id.clone();
+        let service = Arc::clone(&self.service);
         let agent = self.service.agent().clone();
         let input = params.input;
         tokio::spawn(async move {
-            if let Err(err) = agent.execute_prepared_turn(prepared, input).await {
-                warn!("agent turn {turn_id_log} ended with error: {err}");
+            match AssertUnwindSafe(agent.execute_prepared_turn(prepared, input))
+                .catch_unwind()
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    warn!("agent turn {turn_id_log} ended with error: {err}");
+                }
+                Err(payload) => {
+                    let msg = panic_payload_message(payload.as_ref());
+                    error!(
+                        session_id = %session_id,
+                        turn_id = %turn_id_log,
+                        panic = %msg,
+                        "agent turn task panicked"
+                    );
+                    let _ = service
+                        .store()
+                        .complete_turn(&turn_id_log, "failed", None)
+                        .await;
+                    if let Ok(payload) = serde_json::to_value(TurnFailedData {
+                        turn_id: turn_id_log,
+                        error: format!("agent turn panicked: {msg}"),
+                        cancelled: false,
+                    }) {
+                        let _ = service
+                            .event_bus()
+                            .publish(Some(session_id), EventTopic::TurnFailed, payload)
+                            .await;
+                    }
+                }
             }
         });
 
@@ -692,9 +739,15 @@ impl DaemonRpcHandler {
     }
 
     async fn handle_runtime_stop(&self) -> Result<Value, JsonRpcError> {
-        let mut sup = self.service.runtime_supervisor().lock().await;
-        sup.stop().await;
-        drop(sup);
+        let active_id = {
+            let mut sup = self.service.runtime_supervisor().lock().await;
+            let id = sup.active_spec().map(|s| s.id.clone());
+            sup.stop().await;
+            id
+        };
+        if let Some(id) = active_id {
+            self.service.router().remove(&id);
+        }
         let ev_payload = serde_json::to_value(RuntimeStateData {
             runtime_id: "active".to_owned(),
             state: "stopped".to_owned(),
@@ -795,20 +848,113 @@ impl DaemonRpcHandler {
             .list_installed_models()
             .await
             .map_err(core_to_rpc)?;
+        let hw = self.service.hw_cache().get_or_probe();
+        let ctx = self.service.config().context.context_window;
         let models = rows
             .into_iter()
-            .map(|r| InstalledModelDto {
-                id: r.id,
-                repo: r.repo,
-                file: r.file,
-                path: r.path,
-                sha256: r.sha256,
-                bytes: r.bytes,
-                format: r.format,
-                quant: r.quant,
-            })
+            .map(|r| installed_record_to_dto(r, &hw, ctx))
             .collect();
         ok_json(ModelListInstalledResult { models })
+    }
+
+    async fn handle_model_scan_local(
+        &self,
+        params: ModelScanLocalParams,
+    ) -> Result<Value, JsonRpcError> {
+        let mut scan_roots = Vec::new();
+        if params.include_default_dir {
+            scan_roots.push(self.service.paths().models_dir());
+        }
+        for p in params.paths {
+            if !p.as_os_str().is_empty() {
+                scan_roots.push(p);
+            }
+        }
+
+        let hw = self.service.hw_cache().get_or_probe();
+        let ctx = self.service.config().context.context_window;
+        let roots_for_scan = scan_roots.clone();
+
+        let inspected = tokio::task::spawn_blocking(move || {
+            let files = collect_gguf_files(&roots_for_scan);
+            let mut out = Vec::with_capacity(files.len());
+            for path in files {
+                if let Some((bytes, quant, meta_json)) = inspect_local_gguf(&path, &hw, ctx) {
+                    out.push((path, bytes, quant, meta_json));
+                }
+            }
+            out
+        })
+        .await
+        .map_err(internal_err)?;
+
+        let existing = self
+            .service
+            .store()
+            .list_installed_models()
+            .await
+            .map_err(core_to_rpc)?;
+        let mut by_path: HashMap<String, InstalledModelRecord> = HashMap::new();
+        for rec in existing {
+            by_path.insert(normalize_path_key(&rec.path), rec);
+        }
+
+        let mut scanned = Vec::with_capacity(inspected.len());
+        let hw = self.service.hw_cache().get_or_probe();
+        for (path, bytes, quant, meta_json) in inspected {
+            let key = normalize_path_key(&path);
+            let prev = by_path.get(&key);
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model.gguf")
+                .to_owned();
+            let id = prev.map(|r| r.id.clone()).unwrap_or_default();
+            let repo = prev
+                .map(|r| r.repo.clone())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "local".to_owned());
+            let sha256 = prev
+                .filter(|r| r.bytes == bytes)
+                .map(|r| r.sha256.clone())
+                .unwrap_or_default();
+
+            let record = InstalledModelRecord {
+                id,
+                repo,
+                file: file_name,
+                path,
+                sha256,
+                bytes,
+                format: "gguf".to_owned(),
+                quant,
+                meta_json,
+            };
+            let saved = self
+                .service
+                .store()
+                .upsert_installed_model(record)
+                .await
+                .map_err(core_to_rpc)?;
+            scanned.push(installed_record_to_dto(saved, &hw, ctx));
+        }
+
+        let all_rows = self
+            .service
+            .store()
+            .list_installed_models()
+            .await
+            .map_err(core_to_rpc)?;
+        let models = all_rows
+            .into_iter()
+            .map(|r| installed_record_to_dto(r, &hw, ctx))
+            .collect();
+
+        ok_json(ModelScanLocalResult {
+            scanned,
+            models,
+            scanned_paths: scan_roots,
+        })
     }
 
     async fn handle_model_download(
@@ -875,141 +1021,183 @@ impl DaemonRpcHandler {
         let quant_opt = params.quant.clone();
         let sha_override = params.sha256.clone();
 
+        let panic_svc = Arc::clone(&self.service);
+        let panic_dl_id = download_id.clone();
+        let panic_repo = repo.clone();
+        let panic_file = clean_file_name.clone();
+
         tokio::spawn(async move {
-            let expected_sha = match sha_override.filter(|s| !s.trim().is_empty()) {
-                Some(s) => Ok(s.trim().to_ascii_lowercase()),
-                None => resolve_hf_lfs_sha256(service.http_client(), &repo, &file).await,
-            };
+            let dl_fut = async move {
+                let expected_sha = match sha_override.filter(|s| !s.trim().is_empty()) {
+                    Some(s) => Ok(s.trim().to_ascii_lowercase()),
+                    None => resolve_hf_lfs_sha256(service.http_client(), &repo, &file).await,
+                };
 
-            let sha = match expected_sha {
-                Ok(s) => s,
-                Err(err) => {
-                    update_download_terminal(
-                        &service,
-                        &dl_id,
-                        &repo,
-                        &clean_file_name,
-                        "failed",
-                        0,
-                        None,
-                        0.0,
-                        Some(err.to_string()),
-                    )
-                    .await;
-                    return;
-                }
-            };
+                let sha = match expected_sha {
+                    Ok(s) => s,
+                    Err(err) => {
+                        update_download_terminal(
+                            &service,
+                            &dl_id,
+                            &repo,
+                            &clean_file_name,
+                            "failed",
+                            0,
+                            None,
+                            0.0,
+                            Some(err.to_string()),
+                        )
+                        .await;
+                        return;
+                    }
+                };
 
-            let (prog_tx, mut prog_rx) = mpsc::channel::<DownloadProgress>(32);
-            let prog_svc = Arc::clone(&service);
-            let prog_dl_id = dl_id.clone();
-            let prog_repo = repo.clone();
-            let prog_file = clean_file_name.clone();
-            let prog_task = tokio::spawn(async move {
-                while let Some(p) = prog_rx.recv().await {
-                    {
-                        let mut map = prog_svc.downloads().lock().await;
-                        if let Some(entry) = map.get_mut(&prog_dl_id) {
-                            entry.status.bytes_done = p.bytes_done;
-                            entry.status.total_bytes = p.total_bytes;
-                            entry.status.rate = p.bytes_per_sec;
-                            entry.status.status = "downloading".to_owned();
+                let (prog_tx, mut prog_rx) = mpsc::channel::<DownloadProgress>(32);
+                let prog_svc = Arc::clone(&service);
+                let prog_dl_id = dl_id.clone();
+                let prog_repo = repo.clone();
+                let prog_file = clean_file_name.clone();
+                let prog_task = tokio::spawn(async move {
+                    while let Some(p) = prog_rx.recv().await {
+                        {
+                            let mut map = prog_svc.downloads().lock().await;
+                            if let Some(entry) = map.get_mut(&prog_dl_id) {
+                                entry.status.bytes_done = p.bytes_done;
+                                entry.status.total_bytes = p.total_bytes;
+                                entry.status.rate = p.bytes_per_sec;
+                                entry.status.status = "downloading".to_owned();
+                            }
+                        }
+                        if let Ok(payload) = serde_json::to_value(DownloadProgressData {
+                            download_id: prog_dl_id.clone(),
+                            repo: prog_repo.clone(),
+                            file: prog_file.clone(),
+                            status: "downloading".to_owned(),
+                            bytes: p.bytes_done,
+                            total: p.total_bytes,
+                            rate: p.bytes_per_sec,
+                            error: None,
+                        }) {
+                            let _ = prog_svc
+                                .event_bus()
+                                .publish(None, EventTopic::DownloadProgress, payload)
+                                .await;
                         }
                     }
-                    if let Ok(payload) = serde_json::to_value(DownloadProgressData {
-                        download_id: prog_dl_id.clone(),
-                        repo: prog_repo.clone(),
-                        file: prog_file.clone(),
-                        status: "downloading".to_owned(),
-                        bytes: p.bytes_done,
-                        total: p.total_bytes,
-                        rate: p.bytes_per_sec,
-                        error: None,
-                    }) {
-                        let _ = prog_svc
-                            .event_bus()
-                            .publish(None, EventTopic::DownloadProgress, payload)
+                });
+
+                let res = download_with_resume(
+                    service.http_client(),
+                    DownloadRequest {
+                        url,
+                        dest_path: dest_clone.clone(),
+                        expected_sha256: sha,
+                        chunks: service.config().inference.download_chunks.max(1),
+                        progress_tx: Some(prog_tx),
+                    },
+                    cancel.clone(),
+                )
+                .await;
+
+                let _ = prog_task.await;
+
+                match res {
+                    Ok(final_path) => {
+                        let meta_bytes = tokio::fs::metadata(&final_path)
+                            .await
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        let final_sha = compute_file_sha256(&final_path).await.unwrap_or_default();
+                        let hw = service.hw_cache().get_or_probe();
+                        let ctx = service.config().context.context_window;
+                        let path_for_inspect = final_path.clone();
+                        let inspected = tokio::task::spawn_blocking(move || {
+                            inspect_local_gguf(&path_for_inspect, &hw, ctx)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        let (inspected_quant, meta_json) = match inspected {
+                            Some((_, q, meta)) => (q.or(quant_opt), meta),
+                            None => (quant_opt, json!({})),
+                        };
+                        let raw_id =
+                            model_id_opt.unwrap_or_else(|| format!("mdl_{}", Ulid::generate()));
+                        let parsed_id: ModelId = raw_id.parse().unwrap_or_else(|_| ModelId::new());
+                        let _ = service
+                            .store()
+                            .upsert_installed_model(InstalledModelRecord {
+                                id: parsed_id,
+                                repo: repo.clone(),
+                                file: clean_file_name.clone(),
+                                path: final_path,
+                                sha256: final_sha,
+                                bytes: meta_bytes,
+                                format: format_str,
+                                quant: inspected_quant,
+                                meta_json,
+                            })
                             .await;
+                        update_download_terminal(
+                            &service,
+                            &dl_id,
+                            &repo,
+                            &clean_file_name,
+                            "completed",
+                            meta_bytes,
+                            Some(meta_bytes),
+                            0.0,
+                            None,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let status =
+                            if matches!(err, axvel_inference::models::ModelError::Cancelled) {
+                                "cancelled"
+                            } else {
+                                "failed"
+                            };
+                        let err_msg = if status == "cancelled" {
+                            None
+                        } else {
+                            Some(err.to_string())
+                        };
+                        update_download_terminal(
+                            &service,
+                            &dl_id,
+                            &repo,
+                            &clean_file_name,
+                            status,
+                            0,
+                            None,
+                            0.0,
+                            err_msg,
+                        )
+                        .await;
                     }
                 }
-            });
+            };
 
-            let res = download_with_resume(
-                service.http_client(),
-                DownloadRequest {
-                    url,
-                    dest_path: dest_clone.clone(),
-                    expected_sha256: sha,
-                    chunks: service.config().inference.download_chunks.max(1),
-                    progress_tx: Some(prog_tx),
-                },
-                cancel.clone(),
-            )
-            .await;
-
-            let _ = prog_task.await;
-
-            match res {
-                Ok(final_path) => {
-                    let meta_bytes = tokio::fs::metadata(&final_path)
-                        .await
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    let final_sha = compute_file_sha256(&final_path).await.unwrap_or_default();
-                    let raw_id =
-                        model_id_opt.unwrap_or_else(|| format!("mdl_{}", Ulid::generate()));
-                    let parsed_id: ModelId = raw_id.parse().unwrap_or_else(|_| ModelId::new());
-                    let _ = service
-                        .store()
-                        .upsert_installed_model(InstalledModelRecord {
-                            id: parsed_id,
-                            repo: repo.clone(),
-                            file: clean_file_name.clone(),
-                            path: final_path,
-                            sha256: final_sha,
-                            bytes: meta_bytes,
-                            format: format_str,
-                            quant: quant_opt,
-                            meta_json: json!({}),
-                        })
-                        .await;
-                    update_download_terminal(
-                        &service,
-                        &dl_id,
-                        &repo,
-                        &clean_file_name,
-                        "completed",
-                        meta_bytes,
-                        Some(meta_bytes),
-                        0.0,
-                        None,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    let status = if matches!(err, axvel_inference::models::ModelError::Cancelled) {
-                        "cancelled"
-                    } else {
-                        "failed"
-                    };
-                    let err_msg = if status == "cancelled" {
-                        None
-                    } else {
-                        Some(err.to_string())
-                    };
-                    update_download_terminal(
-                        &service,
-                        &dl_id,
-                        &repo,
-                        &clean_file_name,
-                        status,
-                        0,
-                        None,
-                        0.0,
-                        err_msg,
-                    )
-                    .await;
-                }
+            if let Err(payload) = AssertUnwindSafe(dl_fut).catch_unwind().await {
+                let msg = panic_payload_message(payload.as_ref());
+                error!(
+                    download_id = %panic_dl_id,
+                    panic = %msg,
+                    "model download task panicked"
+                );
+                update_download_terminal(
+                    &panic_svc,
+                    &panic_dl_id,
+                    &panic_repo,
+                    &panic_file,
+                    "failed",
+                    0,
+                    None,
+                    0.0,
+                    Some(format!("download task panicked: {msg}")),
+                )
+                .await;
             }
         });
 
@@ -1045,24 +1233,43 @@ impl DaemonRpcHandler {
             .router()
             .list_endpoints()
             .into_iter()
-            .map(|ep| ProviderEndpointDto {
-                id: ep.id,
-                kind: match ep.kind {
-                    EndpointKind::OpenAiCompat => "open_ai_compat".to_owned(),
-                    EndpointKind::Anthropic => "anthropic".to_owned(),
-                    EndpointKind::Gemini => "gemini".to_owned(),
-                    EndpointKind::Mock => "mock".to_owned(),
-                },
-                base_url: ep.base_url,
-                is_local: ep.is_local,
-                default_model: ep.default_model,
-                models: ep.models,
-                healthy: ep.healthy,
-                ewma_latency_ms: ep.ewma_latency_ms,
-                has_api_key: ep.has_api_key,
-            })
+            .map(endpoint_status_to_dto)
             .collect();
         ok_json(ProviderListResult { providers })
+    }
+
+    async fn persist_router_endpoint(&self, id: &str) {
+        let Some(cfg) = self.service.router().get_endpoint_config(id) else {
+            return;
+        };
+        let status = self
+            .service
+            .router()
+            .list_endpoints()
+            .into_iter()
+            .find(|ep| ep.id == id);
+        let kind_str = endpoint_kind_str(cfg.kind).to_owned();
+        let rec = StoredEndpointRecord {
+            id: cfg.id,
+            kind: kind_str,
+            base_url: cfg.base_url.unwrap_or_default(),
+            key_ref: cfg.key_ref,
+            models_json: json!(cfg.models),
+            routing_json: json!({
+                "is_local": cfg.is_local,
+                "default_model": cfg.default_model,
+            }),
+            health_json: status.map(|s| {
+                json!({
+                    "healthy": s.healthy,
+                    "last_error": s.last_error,
+                    "ewma_latency_ms": s.ewma_latency_ms,
+                })
+            }),
+        };
+        if let Err(err) = self.service.store().upsert_endpoint(rec).await {
+            warn!("failed to persist synced endpoint '{id}': {err}");
+        }
     }
 
     async fn handle_provider_upsert(
@@ -1089,10 +1296,10 @@ impl DaemonRpcHandler {
                     .map_err(|e| internal_err(format!("secret store write failed: {e}")))?;
                 Some(key_ref_name)
             } else {
-                existing_cfg.and_then(|c| c.key_ref)
+                existing_cfg.as_ref().and_then(|c| c.key_ref.clone())
             }
         } else {
-            existing_cfg.and_then(|c| c.key_ref)
+            existing_cfg.as_ref().and_then(|c| c.key_ref.clone())
         };
 
         let kind_norm = match params.kind.trim().to_ascii_lowercase().as_str() {
@@ -1119,6 +1326,13 @@ impl DaemonRpcHandler {
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty())
             .collect();
+        if models.is_empty()
+            && !params.auto_sync
+            && let Some(ref existing) = existing_cfg
+        {
+            models = existing.models.clone();
+        }
+
         let default_model = params
             .default_model
             .as_deref()
@@ -1153,17 +1367,31 @@ impl DaemonRpcHandler {
             .map_err(core_to_rpc)?;
         self.service.router().upsert(cfg.clone(), provider);
 
-        ok_json(ProviderEndpointDto {
-            id: cfg.id,
-            kind: kind_norm.to_owned(),
-            base_url: cfg.base_url,
-            is_local: cfg.is_local,
-            default_model: cfg.default_model,
-            models: cfg.models,
-            healthy: true,
-            ewma_latency_ms: None,
-            has_api_key: cfg.key_ref.is_some(),
-        })
+        if params.auto_sync && cfg.kind != EndpointKind::Mock {
+            let _ = self.service.router().sync_models(&id).await;
+            self.persist_router_endpoint(&id).await;
+        }
+
+        let dto = self
+            .service
+            .router()
+            .list_endpoints()
+            .into_iter()
+            .find(|ep| ep.id == id)
+            .map(endpoint_status_to_dto)
+            .unwrap_or_else(|| ProviderEndpointDto {
+                id: cfg.id,
+                kind: kind_norm.to_owned(),
+                base_url: cfg.base_url,
+                is_local: cfg.is_local,
+                default_model: cfg.default_model,
+                models: cfg.models,
+                healthy: true,
+                ewma_latency_ms: None,
+                has_api_key: cfg.key_ref.is_some(),
+                last_error: None,
+            });
+        ok_json(dto)
     }
 
     async fn handle_provider_remove(
@@ -1187,6 +1415,85 @@ impl DaemonRpcHandler {
         })
     }
 
+    async fn handle_provider_sync_models(
+        &self,
+        params: ProviderSyncModelsParams,
+    ) -> Result<Value, JsonRpcError> {
+        if self
+            .service
+            .router()
+            .get_endpoint_config(&params.id)
+            .is_none()
+        {
+            return Err(JsonRpcError::new(
+                error_codes::NOT_FOUND,
+                format!("provider '{}' not found", params.id),
+                None,
+            ));
+        }
+
+        match self.service.router().sync_models(&params.id).await {
+            Ok((models, lat)) => {
+                self.persist_router_endpoint(&params.id).await;
+                let provider = self
+                    .service
+                    .router()
+                    .list_endpoints()
+                    .into_iter()
+                    .find(|ep| ep.id == params.id)
+                    .map(endpoint_status_to_dto)
+                    .ok_or_else(|| {
+                        JsonRpcError::new(
+                            error_codes::NOT_FOUND,
+                            format!("provider '{}' not found after sync", params.id),
+                            None,
+                        )
+                    })?;
+                ok_json(ProviderSyncModelsResult {
+                    provider,
+                    discovered: models.len(),
+                    latency_ms: Some(lat),
+                })
+            }
+            Err(err) => {
+                self.persist_router_endpoint(&params.id).await;
+                Err(JsonRpcError::new(
+                    error_codes::PROVIDER_ERROR,
+                    err.to_string(),
+                    None,
+                ))
+            }
+        }
+    }
+
+    async fn handle_provider_discover_local(&self) -> Result<Value, JsonRpcError> {
+        let found = discover_local_servers().await;
+        let existing = self.service.router().list_endpoints();
+        let servers = found
+            .into_iter()
+            .map(|srv| {
+                let norm_url = srv.base_url.trim_end_matches('/');
+                let already_connected = existing.iter().any(|ep| {
+                    ep.id == srv.id
+                        || ep
+                            .base_url
+                            .as_deref()
+                            .is_some_and(|u| u.trim_end_matches('/') == norm_url)
+                });
+                DiscoveredLocalServerDto {
+                    id: srv.id,
+                    label: srv.label,
+                    kind: endpoint_kind_str(srv.kind).to_owned(),
+                    base_url: srv.base_url,
+                    models: srv.models,
+                    latency_ms: srv.latency_ms,
+                    already_connected,
+                }
+            })
+            .collect();
+        ok_json(ProviderDiscoverLocalResult { servers })
+    }
+
     async fn handle_provider_test(
         &self,
         params: ProviderTestParams,
@@ -1199,165 +1506,35 @@ impl DaemonRpcHandler {
             ));
         };
 
-        let api_key = cfg
-            .key_ref
-            .as_deref()
-            .and_then(|k| self.service.secrets().get_secret(k).ok().flatten());
-
-        match cfg.kind {
-            EndpointKind::OpenAiCompat => {
-                match self
-                    .service
-                    .router()
-                    .probe_models(&params.id, api_key.as_deref())
-                    .await
-                {
-                    Ok(models) => {
-                        let lat = self.service.router().ewma_latency_ms(&params.id);
-                        let count = models.len();
-                        ok_json(ProviderTestResult {
-                            ok: true,
-                            latency_ms: lat,
-                            models,
-                            message: format!("Connected ({count} models discovered)"),
-                        })
-                    }
-                    Err(err) => ok_json(ProviderTestResult {
-                        ok: false,
-                        latency_ms: None,
-                        models: cfg.models,
-                        message: err.to_string(),
-                    }),
-                }
-            }
-            EndpointKind::Anthropic => {
-                let base = cfg
-                    .base_url
-                    .as_deref()
-                    .unwrap_or("https://api.anthropic.com")
-                    .trim_end_matches('/');
-                let url = if base.ends_with("/v1") {
-                    format!("{base}/models")
-                } else {
-                    format!("{base}/v1/models")
-                };
-                let start = Instant::now();
-                let mut req = self
-                    .service
-                    .http_client()
-                    .get(&url)
-                    .header("anthropic-version", "2023-06-01");
-                if let Some(ref k) = api_key {
-                    req = req.header("x-api-key", k);
-                }
-                match req.send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        let lat = start.elapsed().as_secs_f64() * 1000.0;
-                        self.service.router().record_latency(&params.id, lat);
-                        let body: Value = resp.json().await.unwrap_or(Value::Null);
-                        let models: Vec<String> = body
-                            .get("data")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| {
-                                        v.get("id").and_then(Value::as_str).map(str::to_owned)
-                                    })
-                                    .collect()
-                            })
-                            .filter(|v: &Vec<String>| !v.is_empty())
-                            .unwrap_or_else(|| cfg.models.clone());
-                        ok_json(ProviderTestResult {
-                            ok: true,
-                            latency_ms: Some(lat),
-                            models,
-                            message: "Anthropic endpoint reachable".to_owned(),
-                        })
-                    }
-                    Ok(resp) => {
-                        self.service.router().set_healthy(&params.id, false);
-                        ok_json(ProviderTestResult {
-                            ok: false,
-                            latency_ms: None,
-                            models: cfg.models,
-                            message: format!("HTTP {}", resp.status()),
-                        })
-                    }
-                    Err(err) => {
-                        self.service.router().set_healthy(&params.id, false);
-                        ok_json(ProviderTestResult {
-                            ok: false,
-                            latency_ms: None,
-                            models: cfg.models,
-                            message: err.to_string(),
-                        })
-                    }
-                }
-            }
-            EndpointKind::Gemini => {
-                let base = cfg
-                    .base_url
-                    .as_deref()
-                    .unwrap_or("https://generativelanguage.googleapis.com")
-                    .trim_end_matches('/');
-                let url = format!("{base}/v1beta/models");
-                let start = Instant::now();
-                let mut req = self.service.http_client().get(&url);
-                if let Some(ref k) = api_key {
-                    req = req.header("x-goog-api-key", k);
-                }
-                match req.send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        let lat = start.elapsed().as_secs_f64() * 1000.0;
-                        self.service.router().record_latency(&params.id, lat);
-                        let body: Value = resp.json().await.unwrap_or(Value::Null);
-                        let models: Vec<String> = body
-                            .get("models")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| {
-                                        v.get("name").and_then(Value::as_str).map(|s| {
-                                            s.strip_prefix("models/").unwrap_or(s).to_owned()
-                                        })
-                                    })
-                                    .collect()
-                            })
-                            .filter(|v: &Vec<String>| !v.is_empty())
-                            .unwrap_or_else(|| cfg.models.clone());
-                        ok_json(ProviderTestResult {
-                            ok: true,
-                            latency_ms: Some(lat),
-                            models,
-                            message: "Gemini endpoint reachable".to_owned(),
-                        })
-                    }
-                    Ok(resp) => {
-                        self.service.router().set_healthy(&params.id, false);
-                        ok_json(ProviderTestResult {
-                            ok: false,
-                            latency_ms: None,
-                            models: cfg.models,
-                            message: format!("HTTP {}", resp.status()),
-                        })
-                    }
-                    Err(err) => {
-                        self.service.router().set_healthy(&params.id, false);
-                        ok_json(ProviderTestResult {
-                            ok: false,
-                            latency_ms: None,
-                            models: cfg.models,
-                            message: err.to_string(),
-                        })
-                    }
-                }
-            }
-            EndpointKind::Mock => ok_json(ProviderTestResult {
+        if cfg.kind == EndpointKind::Mock {
+            return ok_json(ProviderTestResult {
                 ok: true,
                 latency_ms: Some(0.1),
                 models: cfg.models,
                 message: "In-process mock provider ready".to_owned(),
-            }),
+            });
+        }
+
+        match self.service.router().sync_models(&params.id).await {
+            Ok((models, lat)) => {
+                self.persist_router_endpoint(&params.id).await;
+                let count = models.len();
+                ok_json(ProviderTestResult {
+                    ok: true,
+                    latency_ms: Some(lat),
+                    models,
+                    message: format!("Connected ({count} models discovered)"),
+                })
+            }
+            Err(err) => {
+                self.persist_router_endpoint(&params.id).await;
+                ok_json(ProviderTestResult {
+                    ok: false,
+                    latency_ms: None,
+                    models: cfg.models,
+                    message: err.to_string(),
+                })
+            }
         }
     }
 
@@ -1520,7 +1697,42 @@ impl RpcHandler for DaemonRpcHandler {
         ctx: &'a ConnectionContext,
         req: JsonRpcRequest,
     ) -> Pin<Box<dyn Future<Output = JsonRpcResponse> + Send + 'a>> {
-        Box::pin(self.dispatch(ctx, req))
+        Box::pin(async move {
+            let req_id = req.id.clone();
+            let req_method = req.method.clone();
+            match AssertUnwindSafe(self.dispatch(ctx, req))
+                .catch_unwind()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(payload) => {
+                    let msg = panic_payload_message(payload.as_ref());
+                    error!(
+                        method = %req_method,
+                        panic = %msg,
+                        "daemon RPC dispatch panicked"
+                    );
+                    JsonRpcResponse::err(
+                        Some(req_id),
+                        JsonRpcError::new(
+                            error_codes::INTERNAL_ERROR,
+                            format!("internal daemon error in '{req_method}': {msg}"),
+                            None,
+                        ),
+                    )
+                }
+            }
+        })
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_owned()
     }
 }
 
@@ -1641,6 +1853,292 @@ fn core_to_rpc(err: axvel_core::CoreError) -> JsonRpcError {
         _ => error_codes::INTERNAL_ERROR,
     };
     JsonRpcError::new(code, err.to_string(), None)
+}
+
+fn endpoint_kind_str(kind: EndpointKind) -> &'static str {
+    match kind {
+        EndpointKind::OpenAiCompat => "open_ai_compat",
+        EndpointKind::Anthropic => "anthropic",
+        EndpointKind::Gemini => "gemini",
+        EndpointKind::Mock => "mock",
+    }
+}
+
+fn endpoint_status_to_dto(ep: EndpointStatus) -> ProviderEndpointDto {
+    ProviderEndpointDto {
+        id: ep.id,
+        kind: endpoint_kind_str(ep.kind).to_owned(),
+        base_url: ep.base_url,
+        is_local: ep.is_local,
+        default_model: ep.default_model,
+        models: ep.models,
+        healthy: ep.healthy,
+        ewma_latency_ms: ep.ewma_latency_ms,
+        has_api_key: ep.has_api_key,
+        last_error: ep.last_error,
+    }
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let raw = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    if cfg!(windows) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw
+    }
+}
+
+fn collect_gguf_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
+    fn walk_dir(dir: &Path, depth: usize, seen: &mut HashSet<String>, out: &mut Vec<PathBuf>) {
+        if depth > 4 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                walk_dir(&path, depth + 1, seen, out);
+            } else if ft.is_file() && is_gguf_path(&path) {
+                let key = normalize_path_key(&path);
+                if seen.insert(key) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for input in inputs {
+        if input.is_file() {
+            if is_gguf_path(input) && seen.insert(normalize_path_key(input)) {
+                out.push(input.clone());
+            }
+        } else if input.is_dir() {
+            walk_dir(input, 0, &mut seen, &mut out);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn is_gguf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
+fn inspect_local_gguf(
+    path: &Path,
+    hw: &HardwareSnapshot,
+    ctx: u32,
+) -> Option<(u64, Option<String>, Value)> {
+    let meta_fs = std::fs::metadata(path).ok()?;
+    if !meta_fs.is_file() {
+        return None;
+    }
+    let bytes = meta_fs.len();
+    if bytes < 16 {
+        return None;
+    }
+
+    let mut magic = [0_u8; 4];
+    {
+        let mut f = std::fs::File::open(path).ok()?;
+        f.read_exact(&mut magic).ok()?;
+    }
+    if &magic != b"GGUF" {
+        return None;
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model.gguf")
+        .to_owned();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("local-model")
+        .to_owned();
+
+    let gguf = parse_gguf_file_header(path).unwrap_or_else(|_| GgufMetadata {
+        version: 3,
+        tensor_count: 0,
+        architecture: "llama".to_owned(),
+        name: Some(stem.clone()),
+        file_type: None,
+        block_count: None,
+        head_count: None,
+        head_count_kv: None,
+        embedding_length: None,
+        head_dim: None,
+        context_length: None,
+    });
+
+    let quant = gguf_quant_label(&gguf, &file_name);
+    let (verdict, total_required_bytes, budget_bytes, utilization) =
+        compute_local_fit(&stem, bytes, &gguf, hw, ctx);
+
+    let meta_json = json!({
+        "name": gguf.name,
+        "architecture": gguf.architecture,
+        "context_length": gguf.context_length,
+        "block_count": gguf.block_count,
+        "head_count": gguf.head_count,
+        "head_count_kv": gguf.head_count_kv,
+        "head_dim": gguf.head_dim,
+        "fit_verdict": verdict,
+        "total_required_bytes": total_required_bytes,
+        "budget_bytes": budget_bytes,
+        "utilization": utilization,
+    });
+    Some((bytes, quant, meta_json))
+}
+
+fn compute_local_fit(
+    id: &str,
+    weights_bytes: u64,
+    gguf: &GgufMetadata,
+    hw: &HardwareSnapshot,
+    ctx: u32,
+) -> (String, u64, u64, f32) {
+    let candidate = ModelCandidate {
+        id: id.to_owned(),
+        role: ModelRole::Coder,
+        quality_tier: 1,
+        weights_bytes,
+        gguf: gguf.clone(),
+    };
+    let score = score_model_fit(hw, &candidate, ctx.max(512), &KvCacheProfile::F16);
+    let best_vram = hw
+        .gpus
+        .iter()
+        .map(|g| g.vram_total_bytes)
+        .max()
+        .unwrap_or(0);
+    let ram_avail = hw.memory.available_bytes;
+    let combined = best_vram.saturating_add(ram_avail);
+    let (verdict, budget_bytes) = match score.verdict {
+        FitVerdict::FitsGpu => ("fits_gpu", best_vram),
+        FitVerdict::FitsOffload => ("fits_offload", combined),
+        FitVerdict::FitsCpu => ("fits_cpu", ram_avail),
+        FitVerdict::TooLarge => ("too_large", ram_avail.max(best_vram)),
+    };
+    let utilization = if budget_bytes == 0 {
+        1.0
+    } else {
+        (score.memory.total_bytes as f64 / budget_bytes as f64) as f32
+    };
+    (
+        verdict.to_owned(),
+        score.memory.total_bytes,
+        budget_bytes,
+        utilization,
+    )
+}
+
+fn installed_record_to_dto(
+    r: InstalledModelRecord,
+    hw: &HardwareSnapshot,
+    ctx: u32,
+) -> InstalledModelDto {
+    let name = r
+        .meta_json
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let architecture = r
+        .meta_json
+        .get("architecture")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let context_length = r
+        .meta_json
+        .get("context_length")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+
+    let mut fit_verdict = r
+        .meta_json
+        .get("fit_verdict")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut total_required_bytes = r
+        .meta_json
+        .get("total_required_bytes")
+        .and_then(Value::as_u64);
+    let mut budget_bytes = r.meta_json.get("budget_bytes").and_then(Value::as_u64);
+    let mut utilization = r
+        .meta_json
+        .get("utilization")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32);
+
+    if fit_verdict.is_none() && r.bytes > 0 {
+        let fallback_gguf = GgufMetadata {
+            version: 3,
+            tensor_count: 0,
+            architecture: architecture.clone().unwrap_or_else(|| "llama".to_owned()),
+            name: name.clone(),
+            file_type: None,
+            block_count: r
+                .meta_json
+                .get("block_count")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            head_count: r
+                .meta_json
+                .get("head_count")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            head_count_kv: r
+                .meta_json
+                .get("head_count_kv")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            embedding_length: None,
+            head_dim: r
+                .meta_json
+                .get("head_dim")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            context_length,
+        };
+        let (v, req, bud, util) =
+            compute_local_fit(r.id.as_str(), r.bytes, &fallback_gguf, hw, ctx);
+        fit_verdict = Some(v);
+        total_required_bytes = Some(req);
+        budget_bytes = Some(bud);
+        utilization = Some(util);
+    }
+
+    InstalledModelDto {
+        id: r.id,
+        repo: r.repo,
+        file: r.file,
+        path: r.path,
+        sha256: r.sha256,
+        bytes: r.bytes,
+        format: r.format,
+        quant: r.quant,
+        name,
+        architecture,
+        context_length,
+        fit_verdict,
+        total_required_bytes,
+        budget_bytes,
+        utilization,
+    }
 }
 
 fn agent_to_rpc(err: AgentError) -> JsonRpcError {
