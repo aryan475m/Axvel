@@ -25,15 +25,31 @@ pub enum ClientKind {
 }
 
 /// Session execution mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionMode {
-    /// Explore and produce a plan before editing.
+    /// Autonomous mode: handles simple edits immediately and plans complex multi-file tasks before executing.
+    #[default]
+    Auto,
+    /// Explore and produce a plan before editing (read-only lock).
     Plan,
-    /// Single-agent direct execution loop.
+    /// Legacy alias for single-agent direct execution loop.
     Direct,
     /// Multi-agent DAG orchestrator mode.
     Orchestrate,
+}
+
+/// Interactive autonomy level governing tool approval behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomyLevel {
+    /// Prompt before workspace file edits and shell commands.
+    #[default]
+    Ask,
+    /// Auto-approve workspace file patches; prompt on shell commands.
+    AutoEdit,
+    /// Auto-approve workspace edits and non-destructive shell commands while preserving built-in denies.
+    Turbo,
 }
 
 /// Multimodal content part within a user turn submission.
@@ -355,6 +371,117 @@ impl RpcMethod for SessionDelete {
     type Result = AckResult;
 }
 
+/// `session.update` RPC method.
+pub struct SessionUpdate;
+
+/// Parameters for `session.update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionUpdateParams {
+    /// Target session identifier.
+    pub session_id: SessionId,
+    /// Updated execution mode, if provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SessionMode>,
+    /// Updated model/orchestrator profile, if provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Explicitly clear `profile` back to default routing.
+    #[serde(default)]
+    pub clear_profile: bool,
+}
+
+impl RpcMethod for SessionUpdate {
+    const METHOD: &'static str = "session.update";
+    type Params = SessionUpdateParams;
+    type Result = SessionSummary;
+}
+
+/// `session.messages` RPC method.
+pub struct SessionMessages;
+
+/// Parameters for `session.messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionMessagesParams {
+    /// Target session identifier.
+    pub session_id: SessionId,
+}
+
+/// Persisted message summary returned by `session.messages`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionMessageDto {
+    /// Monotonic sequence number within the session.
+    pub seq: u64,
+    /// Message role (`"user"`, `"assistant"`, `"tool"`, `"system"`).
+    pub role: String,
+    /// Serialized message payload.
+    pub content: Value,
+    /// Owning turn identifier, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+}
+
+/// Result of `session.messages`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionMessagesResult {
+    /// Ordered conversation messages.
+    pub messages: Vec<SessionMessageDto>,
+}
+
+impl RpcMethod for SessionMessages {
+    const METHOD: &'static str = "session.messages";
+    type Params = SessionMessagesParams;
+    type Result = SessionMessagesResult;
+}
+
+// ---------------------------------------------------------------------------
+// policy.*
+// ---------------------------------------------------------------------------
+
+/// `policy.get` RPC method.
+pub struct PolicyGet;
+
+/// Parameters for `policy.get`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PolicyGetParams {
+    /// Optional session identifier to query session-scoped override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+/// Effective policy status returned by `policy.get` and `policy.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PolicyStatusResult {
+    /// Active autonomy level (`ask`, `auto_edit`, `turbo`).
+    pub autonomy: AutonomyLevel,
+    /// Total active policy rule count.
+    pub rules_count: usize,
+}
+
+impl RpcMethod for PolicyGet {
+    const METHOD: &'static str = "policy.get";
+    type Params = PolicyGetParams;
+    type Result = PolicyStatusResult;
+}
+
+/// `policy.set` RPC method.
+pub struct PolicySet;
+
+/// Parameters for `policy.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PolicySetParams {
+    /// New autonomy level (`ask`, `auto_edit`, `turbo`).
+    pub autonomy: AutonomyLevel,
+    /// Optional session identifier; when omitted updates the global policy default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+impl RpcMethod for PolicySet {
+    const METHOD: &'static str = "policy.set";
+    type Params = PolicySetParams;
+    type Result = PolicyStatusResult;
+}
+
 // ---------------------------------------------------------------------------
 // turn.*
 // ---------------------------------------------------------------------------
@@ -511,6 +638,102 @@ impl RpcMethod for CheckpointList {
     type Result = CheckpointListResult;
 }
 
+/// `checkpoint.create` RPC method.
+pub struct CheckpointCreate;
+
+/// Parameters for `checkpoint.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointCreateParams {
+    /// Target session identifier.
+    pub session_id: SessionId,
+}
+
+impl RpcMethod for CheckpointCreate {
+    const METHOD: &'static str = "checkpoint.create";
+    type Params = CheckpointCreateParams;
+    type Result = CheckpointSummary;
+}
+
+/// `checkpoint.diff` RPC method.
+pub struct CheckpointDiff;
+
+/// Parameters for `checkpoint.diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointDiffParams {
+    /// Target session identifier.
+    pub session_id: SessionId,
+    /// Base checkpoint identifier (defaults to earliest session checkpoint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<CheckpointId>,
+    /// Optional comparison checkpoint identifier (defaults to live workspace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub against: Option<CheckpointId>,
+}
+
+/// Single line inside a unified/split diff hunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiffLineDto {
+    /// Line change kind (`"context"`, `"add"`, `"del"`).
+    pub kind: String,
+    /// 1-based line number in the old file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_line: Option<usize>,
+    /// 1-based line number in the new file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_line: Option<usize>,
+    /// Line text without trailing newline.
+    pub text: String,
+}
+
+/// Unified diff hunk for a modified file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiffHunkDto {
+    /// Unified hunk header (`@@ -a,b +c,d @@`).
+    pub header: String,
+    /// 1-based start line in old file.
+    pub old_start: usize,
+    /// Line count in old file.
+    pub old_lines: usize,
+    /// 1-based start line in new file.
+    pub new_start: usize,
+    /// Line count in new file.
+    pub new_lines: usize,
+    /// Hunk lines.
+    pub lines: Vec<DiffLineDto>,
+}
+
+/// Per-file diff entry returned by `checkpoint.diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FileDiffDto {
+    /// Workspace-relative file path.
+    pub path: String,
+    /// Change status (`"modified"`, `"added"`, `"deleted"`).
+    pub status: String,
+    /// Added line count.
+    pub added: usize,
+    /// Removed line count.
+    pub removed: usize,
+    /// Unified hunks.
+    pub hunks: Vec<DiffHunkDto>,
+}
+
+/// Aggregated diff summary and hunks returned by `checkpoint.diff`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionDiffResult {
+    /// Changed files.
+    pub files: Vec<FileDiffDto>,
+    /// Total added lines across all files.
+    pub total_added: usize,
+    /// Total removed lines across all files.
+    pub total_removed: usize,
+}
+
+impl RpcMethod for CheckpointDiff {
+    const METHOD: &'static str = "checkpoint.diff";
+    type Params = CheckpointDiffParams;
+    type Result = SessionDiffResult;
+}
+
 // ---------------------------------------------------------------------------
 // code.*
 // ---------------------------------------------------------------------------
@@ -646,6 +869,15 @@ pub struct RuntimeStatusResult {
     /// Effective KV cache profile if resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_kv_profile: Option<String>,
+    /// Active or last configured runtime identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_runtime_id: Option<String>,
+    /// Active or last configured model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model_id: Option<String>,
+    /// Active or last configured model path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model_path: Option<PathBuf>,
 }
 
 impl RpcMethod for RuntimeStatus {
@@ -707,6 +939,15 @@ impl RpcMethod for RuntimeLogs {
     const METHOD: &'static str = "runtime.logs";
     type Params = EmptyParams;
     type Result = RuntimeLogsResult;
+}
+
+/// `runtime.restart` RPC method.
+pub struct RuntimeRestart;
+
+impl RpcMethod for RuntimeRestart {
+    const METHOD: &'static str = "runtime.restart";
+    type Params = EmptyParams;
+    type Result = RuntimeStatusResult;
 }
 
 // ---------------------------------------------------------------------------
@@ -805,6 +1046,107 @@ impl RpcMethod for ModelListInstalled {
     type Result = ModelListInstalledResult;
 }
 
+/// `model.download` RPC method.
+pub struct ModelDownload;
+
+/// Parameters for `model.download`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelDownloadParams {
+    /// Hugging Face repository (`owner/repo`).
+    pub repo: String,
+    /// Filename inside the repository.
+    pub file: String,
+    /// Optional catalog model ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Optional explicit download URL override (defaults to Hugging Face resolve URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional expected SHA-256 hex digest (resolved from HF LFS metadata if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Optional quantization label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quant: Option<String>,
+    /// Optional model format (`"gguf"` or `"openvino"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+/// Result of `model.download`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelDownloadResult {
+    /// Assigned download job identifier.
+    pub download_id: String,
+    /// Target destination path on disk.
+    pub dest_path: PathBuf,
+    /// Initial job status (`"downloading"`).
+    pub status: String,
+}
+
+impl RpcMethod for ModelDownload {
+    const METHOD: &'static str = "model.download";
+    type Params = ModelDownloadParams;
+    type Result = ModelDownloadResult;
+}
+
+/// `model.cancel_download` RPC method.
+pub struct ModelCancelDownload;
+
+/// Parameters for `model.cancel_download`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelCancelDownloadParams {
+    /// Download identifier to cancel.
+    pub download_id: String,
+}
+
+impl RpcMethod for ModelCancelDownload {
+    const METHOD: &'static str = "model.cancel_download";
+    type Params = ModelCancelDownloadParams;
+    type Result = AckResult;
+}
+
+/// Active or completed download status returned by `model.downloads`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DownloadStatusDto {
+    /// Download identifier.
+    pub download_id: String,
+    /// Repository identifier.
+    pub repo: String,
+    /// Filename.
+    pub file: String,
+    /// Destination path.
+    pub dest_path: PathBuf,
+    /// Bytes downloaded so far.
+    pub bytes_done: u64,
+    /// Expected total bytes, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    /// Current throughput in bytes per second.
+    pub rate: f64,
+    /// Current status (`"downloading"`, `"verifying"`, `"completed"`, `"cancelled"`, `"failed"`).
+    pub status: String,
+    /// Failure message if `status == "failed"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `model.downloads` RPC method.
+pub struct ModelDownloads;
+
+/// Result of `model.downloads`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelDownloadsResult {
+    /// Tracked download jobs.
+    pub downloads: Vec<DownloadStatusDto>,
+}
+
+impl RpcMethod for ModelDownloads {
+    const METHOD: &'static str = "model.downloads";
+    type Params = EmptyParams;
+    type Result = ModelDownloadsResult;
+}
+
 // ---------------------------------------------------------------------------
 // provider.*
 // ---------------------------------------------------------------------------
@@ -831,6 +1173,9 @@ pub struct ProviderEndpointDto {
     /// Recorded EWMA latency in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ewma_latency_ms: Option<f64>,
+    /// Whether a secret API key reference is configured in the OS keychain.
+    #[serde(default)]
+    pub has_api_key: bool,
 }
 
 /// `provider.list` RPC method.
@@ -862,6 +1207,267 @@ pub struct ProviderSetRoutingParams {
 impl RpcMethod for ProviderSetRouting {
     const METHOD: &'static str = "provider.set_routing";
     type Params = ProviderSetRoutingParams;
+    type Result = AckResult;
+}
+
+/// `provider.get_routing` RPC method.
+pub struct ProviderGetRouting;
+
+/// Result of `provider.get_routing`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderGetRoutingResult {
+    /// Active serialized `RoutingPolicy` value.
+    pub policy: Value,
+}
+
+impl RpcMethod for ProviderGetRouting {
+    const METHOD: &'static str = "provider.get_routing";
+    type Params = EmptyParams;
+    type Result = ProviderGetRoutingResult;
+}
+
+/// `provider.upsert` RPC method.
+pub struct ProviderUpsert;
+
+/// Parameters for `provider.upsert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderUpsertParams {
+    /// Stable provider identifier.
+    pub id: String,
+    /// Protocol kind (`"open_ai_compat"`, `"anthropic"`, `"gemini"`).
+    pub kind: String,
+    /// Base URL for the provider API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Optional API key (stored exclusively in `SecretStore`, never plaintext config).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Whether this endpoint runs locally.
+    #[serde(default)]
+    pub is_local: bool,
+    /// Default model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Advertised or manually configured model IDs.
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+impl RpcMethod for ProviderUpsert {
+    const METHOD: &'static str = "provider.upsert";
+    type Params = ProviderUpsertParams;
+    type Result = ProviderEndpointDto;
+}
+
+/// `provider.remove` RPC method.
+pub struct ProviderRemove;
+
+/// Parameters for `provider.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderRemoveParams {
+    /// Provider identifier to remove.
+    pub id: String,
+}
+
+impl RpcMethod for ProviderRemove {
+    const METHOD: &'static str = "provider.remove";
+    type Params = ProviderRemoveParams;
+    type Result = AckResult;
+}
+
+/// `provider.test` RPC method.
+pub struct ProviderTest;
+
+/// Parameters for `provider.test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderTestParams {
+    /// Provider identifier to probe.
+    pub id: String,
+}
+
+/// Result of `provider.test`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderTestResult {
+    /// Whether the probe succeeded.
+    pub ok: bool,
+    /// Observed probe latency in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
+    /// Discovered or configured models.
+    pub models: Vec<String>,
+    /// Diagnostic status message.
+    pub message: String,
+}
+
+impl RpcMethod for ProviderTest {
+    const METHOD: &'static str = "provider.test";
+    type Params = ProviderTestParams;
+    type Result = ProviderTestResult;
+}
+
+// ---------------------------------------------------------------------------
+// git.*
+// ---------------------------------------------------------------------------
+
+/// `git.status` RPC method.
+pub struct GitStatus;
+
+/// Parameters for `git.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitStatusParams {
+    /// Workspace directory path.
+    pub workspace: PathBuf,
+}
+
+/// Git repository & dirty-state summary returned by `git.status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitStatusResult {
+    /// Whether `workspace` lies inside a Git repository.
+    pub is_repo: bool,
+    /// Main repository root directory (or worktree common parent), if detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<PathBuf>,
+    /// Active branch name or short detached commit hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Whether HEAD is detached.
+    pub is_detached: bool,
+    /// Whether `workspace` is a linked Git worktree.
+    pub is_worktree: bool,
+    /// Whether the working tree has staged, modified, or untracked files.
+    pub dirty: bool,
+    /// Count of staged changes.
+    pub staged_count: usize,
+    /// Count of unstaged modifications/deletions.
+    pub modified_count: usize,
+    /// Count of untracked files.
+    pub untracked_count: usize,
+    /// Ahead commit count relative to upstream, if configured.
+    pub ahead: u32,
+    /// Behind commit count relative to upstream, if configured.
+    pub behind: u32,
+    /// Local branches known to the repository.
+    pub branches: Vec<String>,
+}
+
+impl RpcMethod for GitStatus {
+    const METHOD: &'static str = "git.status";
+    type Params = GitStatusParams;
+    type Result = GitStatusResult;
+}
+
+/// Descriptor for a Git worktree returned by `git.worktree.*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitWorktreeDto {
+    /// Worktree filesystem path.
+    pub path: PathBuf,
+    /// Checked-out commit OID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Checked-out branch name (`refs/heads/...` stripped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Whether this is the primary repository worktree.
+    pub is_main: bool,
+    /// Whether this worktree is bare.
+    pub is_bare: bool,
+    /// Whether git marked this worktree prunable.
+    pub prunable: bool,
+}
+
+/// `git.worktree.list` RPC method.
+pub struct GitWorktreeList;
+
+/// Parameters for `git.worktree.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitWorktreeListParams {
+    /// Workspace directory path.
+    pub workspace: PathBuf,
+}
+
+/// Result of `git.worktree.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitWorktreeListResult {
+    /// Discovered worktrees.
+    pub worktrees: Vec<GitWorktreeDto>,
+}
+
+impl RpcMethod for GitWorktreeList {
+    const METHOD: &'static str = "git.worktree.list";
+    type Params = GitWorktreeListParams;
+    type Result = GitWorktreeListResult;
+}
+
+/// `git.worktree.create` RPC method.
+pub struct GitWorktreeCreate;
+
+/// Parameters for `git.worktree.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitWorktreeCreateParams {
+    /// Workspace directory path.
+    pub workspace: PathBuf,
+    /// Branch name to create or check out in the new worktree.
+    pub branch: String,
+    /// Optional base ref/commit when creating a new branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    /// Optional session identifier to attach directly to the new worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+/// Result of `git.worktree.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitWorktreeCreateResult {
+    /// Newly created worktree metadata.
+    pub worktree: GitWorktreeDto,
+    /// Updated session summary if `session_id` was provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionSummary>,
+}
+
+impl RpcMethod for GitWorktreeCreate {
+    const METHOD: &'static str = "git.worktree.create";
+    type Params = GitWorktreeCreateParams;
+    type Result = GitWorktreeCreateResult;
+}
+
+/// `git.worktree.attach` RPC method.
+pub struct GitWorktreeAttach;
+
+/// Parameters for `git.worktree.attach`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitWorktreeAttachParams {
+    /// Target session identifier.
+    pub session_id: SessionId,
+    /// Worktree directory path to bind to the session.
+    pub worktree_path: PathBuf,
+}
+
+impl RpcMethod for GitWorktreeAttach {
+    const METHOD: &'static str = "git.worktree.attach";
+    type Params = GitWorktreeAttachParams;
+    type Result = SessionSummary;
+}
+
+/// `git.worktree.remove` RPC method.
+pub struct GitWorktreeRemove;
+
+/// Parameters for `git.worktree.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitWorktreeRemoveParams {
+    /// Any workspace path within the repository.
+    pub workspace: PathBuf,
+    /// Target worktree path to remove.
+    pub worktree_path: PathBuf,
+    /// Force removal even with uncommitted modifications.
+    #[serde(default)]
+    pub force: bool,
+}
+
+impl RpcMethod for GitWorktreeRemove {
+    const METHOD: &'static str = "git.worktree.remove";
+    type Params = GitWorktreeRemoveParams;
     type Result = AckResult;
 }
 

@@ -13,9 +13,9 @@ use async_trait::async_trait;
 use reqwest::Response;
 use tokio_util::sync::CancellationToken;
 
-pub use anthropic::AnthropicProvider;
+pub use anthropic::{AnthropicConfig, AnthropicProvider};
 pub use error::ProviderError;
-pub use gemini::GeminiProvider;
+pub use gemini::{GeminiConfig, GeminiProvider};
 pub use mock::{MockProvider, ScriptedResponse};
 pub use openai::{OpenAiCompatConfig, OpenAiCompatProvider};
 pub use router::{EndpointConfig, EndpointKind, EndpointStatus, ProviderRouter, RoutingPolicy};

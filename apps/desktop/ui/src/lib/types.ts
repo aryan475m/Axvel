@@ -1,4 +1,6 @@
-export type SessionMode = "plan" | "direct" | "orchestrate";
+export type SessionMode = "auto" | "plan" | "direct" | "orchestrate";
+export type AutonomyLevel = "ask" | "auto_edit" | "turbo";
+export type RewindScope = "code" | "chat" | "both";
 
 export interface SessionSummary {
   id: string;
@@ -105,6 +107,37 @@ export interface RuntimeStateData {
   detail?: string | null;
 }
 
+export interface RuntimeLogData {
+  runtime_id: string;
+  line: string;
+}
+
+export interface DownloadProgressData {
+  download_id: string;
+  repo: string;
+  file: string;
+  status: string;
+  bytes: number;
+  total?: number | null;
+  rate: number;
+  error?: string | null;
+}
+
+export interface TaskUpdatedData {
+  task_id: string;
+  role: string;
+  phase: string;
+  status: string;
+  title: string;
+}
+
+export interface CheckpointCreatedData {
+  checkpoint_id: string;
+  turn_id?: string | null;
+  msg_seq: number;
+  kind: string;
+}
+
 export type ComputeBackend =
   | "cuda"
   | "ovms"
@@ -195,6 +228,9 @@ export interface RuntimeStatusResult {
   detail?: string | null;
   port?: number | null;
   effective_kv_profile?: string | null;
+  active_runtime_id?: string | null;
+  active_model_id?: string | null;
+  active_model_path?: string | null;
 }
 
 export interface InstalledModelDto {
@@ -231,6 +267,119 @@ export interface ProviderEndpointDto {
   models: string[];
   healthy: boolean;
   ewma_latency_ms?: number | null;
+  has_api_key?: boolean;
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  latency_ms?: number | null;
+  models: string[];
+  message: string;
+}
+
+export type RoutingPolicyDto =
+  | "prefer_local"
+  | "lowest_latency"
+  | { role_map: Record<string, string> }
+  | { explicit: string };
+
+export interface PolicyStatusResult {
+  autonomy: AutonomyLevel;
+  rules_count: number;
+}
+
+export interface CheckpointSummary {
+  id: string;
+  session_id: string;
+  turn_id?: string | null;
+  git_oid?: string | null;
+  msg_seq: number;
+  kind: string;
+  created_at: string;
+}
+
+export interface DiffLineDto {
+  kind: "context" | "add" | "del";
+  old_line?: number | null;
+  new_line?: number | null;
+  text: string;
+}
+
+export interface DiffHunkDto {
+  header: string;
+  old_start: number;
+  old_lines: number;
+  new_start: number;
+  new_lines: number;
+  lines: DiffLineDto[];
+}
+
+export interface FileDiffDto {
+  path: string;
+  status: "modified" | "added" | "deleted";
+  added: number;
+  removed: number;
+  hunks: DiffHunkDto[];
+}
+
+export interface SessionDiffResult {
+  files: FileDiffDto[];
+  total_added: number;
+  total_removed: number;
+}
+
+export interface DownloadStatusDto {
+  download_id: string;
+  repo: string;
+  file: string;
+  dest_path: string;
+  bytes_done: number;
+  total_bytes?: number | null;
+  rate: number;
+  status: string;
+  error?: string | null;
+}
+
+export interface GitStatusResult {
+  is_repo: boolean;
+  repo_root?: string | null;
+  branch?: string | null;
+  is_detached: boolean;
+  is_worktree: boolean;
+  dirty: boolean;
+  staged_count: number;
+  modified_count: number;
+  untracked_count: number;
+  ahead: number;
+  behind: number;
+  branches: string[];
+}
+
+export interface GitWorktreeDto {
+  path: string;
+  head?: string | null;
+  branch?: string | null;
+  is_main: boolean;
+  is_bare: boolean;
+  prunable: boolean;
+}
+
+export interface SessionMessageDto {
+  seq: number;
+  role: string;
+  content: {
+    role?: string;
+    parts?: Array<{
+      type?: string;
+      text?: string;
+      id?: string;
+      name?: string;
+      arguments?: unknown;
+      content?: string;
+      is_error?: boolean;
+    }>;
+  };
+  turn_id?: string | null;
 }
 
 export interface SkillPointerDto {
@@ -274,7 +423,19 @@ export interface ConnectionStatus {
   error?: string | null;
 }
 
-export type MainView = "session" | "skills_mcp";
+export type MainView = "session" | "skills_mcp" | "models_runtime";
+export type InspectorTab = "overview" | "diff" | "checkpoints";
+
+export interface BackgroundTaskEntry {
+  id: string;
+  kind: "tool" | "download" | "runtime" | "agent";
+  title: string;
+  status: "running" | "ok" | "error";
+  detail?: string;
+  progressPct?: number | null;
+  cancellableId?: string;
+  ts: string;
+}
 
 export type SettingsTab =
   | "general"

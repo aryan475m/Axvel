@@ -104,6 +104,7 @@ pub enum Commands {
 /// Execution mode flag.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ModeArg {
+    Auto,
     Direct,
     Plan,
 }
@@ -111,6 +112,7 @@ pub enum ModeArg {
 impl From<ModeArg> for SessionMode {
     fn from(value: ModeArg) -> Self {
         match value {
+            ModeArg::Auto => Self::Auto,
             ModeArg::Direct => Self::Direct,
             ModeArg::Plan => Self::Plan,
         }
@@ -140,8 +142,8 @@ impl From<ApprovePolicyArg> for ApprovePolicy {
 pub struct ExecArgs {
     /// User prompt to execute.
     pub prompt: String,
-    /// Execution mode (`direct` or `plan`).
-    #[arg(long, value_enum, default_value_t = ModeArg::Direct)]
+    /// Execution mode (`auto`, `direct`, or `plan`).
+    #[arg(long, value_enum, default_value_t = ModeArg::Auto)]
     pub mode: ModeArg,
     /// Approval policy (`strict`, `ci`, or `auto`).
     #[arg(long, value_enum, default_value_t = ApprovePolicyArg::Strict)]
@@ -151,8 +153,8 @@ pub struct ExecArgs {
 /// Arguments for `axvel repl`.
 #[derive(Debug, Args)]
 pub struct ReplArgs {
-    /// Execution mode (`direct` or `plan`).
-    #[arg(long, value_enum, default_value_t = ModeArg::Direct)]
+    /// Execution mode (`auto`, `direct`, or `plan`).
+    #[arg(long, value_enum, default_value_t = ModeArg::Auto)]
     pub mode: ModeArg,
     /// Resume an existing session ID instead of creating a new one.
     #[arg(long)]
@@ -335,6 +337,7 @@ async fn connect_client(
                 config,
                 DaemonOptions {
                     router: Some(router),
+                    secrets: None,
                     policy: PolicyConfig {
                         approve_policy,
                         rules: Vec::new(),
@@ -730,8 +733,8 @@ async fn run_repl(
             }
             "/mode" => {
                 mode = match mode {
-                    SessionMode::Direct => SessionMode::Plan,
-                    _ => SessionMode::Direct,
+                    SessionMode::Auto | SessionMode::Direct => SessionMode::Plan,
+                    _ => SessionMode::Auto,
                 };
                 println!("Local mode indicator: {mode:?}");
                 continue;

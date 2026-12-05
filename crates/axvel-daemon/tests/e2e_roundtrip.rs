@@ -9,22 +9,33 @@ use axvel_agent::{ApprovePolicy, PolicyConfig};
 use axvel_core::{AxvelConfig, AxvelPaths};
 use axvel_daemon::{DaemonOptions, DaemonService};
 use axvel_inference::providers::{
-    ChatEvent, EndpointConfig, EndpointKind, MockProvider, ProviderRouter, RoutingPolicy,
-    ScriptedResponse, StopReason, TokenUsage,
+    ChatEvent, EndpointConfig, EndpointKind, MemorySecretStore, MockProvider, ProviderRouter,
+    RoutingPolicy, ScriptedResponse, SecretStore, StopReason, TokenUsage,
 };
 use axvel_ipc::{AuthToken, IpcClient, IpcEndpoint};
 use axvel_protocol::events::{ApprovalRequestedData, EventTopic};
 use axvel_protocol::hw::HardwareSnapshot;
 use axvel_protocol::methods::{
-    ApprovalDecision, ApprovalRespond, ApprovalRespondParams, ApprovalScope, CheckpointList,
-    CheckpointListParams, ClientKind, CodeRepoMap, CodeRepoMapParams, ContentPart, DaemonDoctor,
-    EmptyParams, EventsSubscribe, EventsSubscribeParams, HwSnapshot, ModelRecommend,
-    ModelRecommendParams, SessionCreate, SessionCreateParams, SessionMode, TurnSubmit,
-    TurnSubmitParams,
+    ApprovalDecision, ApprovalRespond, ApprovalRespondParams, ApprovalScope, AutonomyLevel,
+    CheckpointCreate, CheckpointCreateParams, CheckpointDiff, CheckpointDiffParams, CheckpointList,
+    CheckpointListParams, CheckpointSummary, ClientKind, CodeRepoMap, CodeRepoMapParams,
+    ContentPart, DaemonDoctor, EmptyParams, EventsSubscribe, EventsSubscribeParams, GitStatus,
+    GitStatusParams, GitStatusResult, GitWorktreeCreate, GitWorktreeCreateParams, GitWorktreeList,
+    GitWorktreeListParams, GitWorktreeRemove, GitWorktreeRemoveParams, HwSnapshot, ModelDownload,
+    ModelDownloadParams, ModelDownloads, ModelListInstalled, ModelRecommend, ModelRecommendParams,
+    PolicyGet, PolicyGetParams, PolicySet, PolicySetParams, ProviderEndpointDto,
+    ProviderGetRouting, ProviderList, ProviderRemove, ProviderRemoveParams, ProviderSetRouting,
+    ProviderSetRoutingParams, ProviderTest, ProviderTestParams, ProviderTestResult, ProviderUpsert,
+    ProviderUpsertParams, RewindScope, SessionCreate, SessionCreateParams, SessionDiffResult,
+    SessionMessages, SessionMessagesParams, SessionMode, SessionSummary, SessionUpdate,
+    SessionUpdateParams, TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use ulid::Ulid;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
 async fn e2e_ipc_daemon_agent_mock_patch_and_sqlite_roundtrip() {
@@ -120,6 +131,7 @@ async fn e2e_ipc_daemon_agent_mock_patch_and_sqlite_roundtrip() {
             config,
             DaemonOptions {
                 router: Some(router),
+                secrets: Some(Arc::new(MemorySecretStore::new())),
                 policy: PolicyConfig {
                     approve_policy: ApprovePolicy::Strict,
                     rules: Vec::new(),
@@ -325,6 +337,375 @@ async fn e2e_ipc_daemon_agent_mock_patch_and_sqlite_roundtrip() {
 }
 
 #[tokio::test]
+async fn e2e_batch_b_policy_providers_downloads_diff_rewind_and_worktrees() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("repo");
+    fs::create_dir_all(ws.join("src")).expect("mkdir");
+    fs::write(ws.join("src/main.rs"), "fn main() { println!(\"v1\"); }\n").expect("write main.rs");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let paths = AxvelPaths::from_root(home.clone());
+    let service = Arc::new(
+        DaemonService::new(
+            paths.clone(),
+            AxvelConfig::default(),
+            DaemonOptions {
+                router: None,
+                secrets: Some(secrets.clone()),
+                policy: PolicyConfig::default(),
+                workspace: Some(ws.clone()),
+                socket_name: Some(format!("batchb-{}", Ulid::generate())),
+                in_memory_store: false,
+            },
+        )
+        .await
+        .expect("daemon service"),
+    );
+
+    let endpoint =
+        IpcEndpoint::from_runtime_dir(&paths.run_dir(), &format!("batchb-{}", Ulid::generate()));
+    let (server, bound_ep, bound_tok) = service
+        .bind_ipc(Some(endpoint), Some(AuthToken::generate()))
+        .expect("bind");
+    let shutdown = service.shutdown_token().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve(shutdown).await;
+    });
+
+    let (client, _events) = IpcClient::connect(&bound_ep, &bound_tok, ClientKind::Desktop)
+        .await
+        .expect("connect");
+
+    // 1. Policy autonomy get/set (`ask` -> `auto_edit` -> `turbo`).
+    let p0 = client
+        .call::<PolicyGet>(PolicyGetParams::default())
+        .await
+        .expect("policy.get");
+    assert_eq!(p0.autonomy, AutonomyLevel::Ask);
+
+    let p1 = client
+        .call::<PolicySet>(PolicySetParams {
+            autonomy: AutonomyLevel::Turbo,
+            session_id: None,
+        })
+        .await
+        .expect("policy.set");
+    assert_eq!(p1.autonomy, AutonomyLevel::Turbo);
+
+    // 2. Provider upsert -> SecretStore isolation -> probe test -> routing RoleMap -> remove.
+    let mock_http = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer sk-secret-xyz"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": "remote-coder-32b" }]
+        })))
+        .mount(&mock_http)
+        .await;
+
+    let upserted: ProviderEndpointDto = client
+        .call::<ProviderUpsert>(ProviderUpsertParams {
+            id: "remote-1".to_owned(),
+            kind: "open_ai_compat".to_owned(),
+            base_url: Some(mock_http.uri()),
+            api_key: Some("sk-secret-xyz".to_owned()),
+            is_local: false,
+            default_model: Some("remote-coder-32b".to_owned()),
+            models: vec!["remote-coder-32b".to_owned()],
+        })
+        .await
+        .expect("provider.upsert");
+    assert!(upserted.has_api_key);
+    assert_eq!(
+        secrets
+            .get_secret("provider:remote-1:api_key")
+            .expect("secret")
+            .as_deref(),
+        Some("sk-secret-xyz")
+    );
+
+    let test_res: ProviderTestResult = client
+        .call::<ProviderTest>(ProviderTestParams {
+            id: "remote-1".to_owned(),
+        })
+        .await
+        .expect("provider.test");
+    assert!(test_res.ok);
+    assert_eq!(test_res.models, vec!["remote-coder-32b".to_owned()]);
+
+    let list_res = client
+        .call::<ProviderList>(EmptyParams {})
+        .await
+        .expect("provider.list");
+    assert_eq!(list_res.providers.len(), 1);
+    assert!(list_res.providers[0].has_api_key);
+
+    let role_policy = json!({
+        "role_map": {
+            "planner": "remote-1::remote-coder-32b",
+            "executor": "remote-1::remote-coder-32b"
+        }
+    });
+    client
+        .call::<ProviderSetRouting>(ProviderSetRoutingParams {
+            policy: role_policy.clone(),
+        })
+        .await
+        .expect("provider.set_routing");
+    let got_routing = client
+        .call::<ProviderGetRouting>(EmptyParams {})
+        .await
+        .expect("provider.get_routing");
+    assert_eq!(got_routing.policy, role_policy);
+
+    // 3. Resumable GGUF download over HTTP with SHA-256 verification.
+    let dummy_gguf = b"GGUF\x03\x00\x00\x00dummy-model-weights-payload";
+    let mut hasher = Sha256::new();
+    hasher.update(dummy_gguf);
+    let expected_sha: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    Mock::given(method("HEAD"))
+        .and(path("/dummy.gguf"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-length", dummy_gguf.len().to_string())
+                .insert_header("accept-ranges", "bytes"),
+        )
+        .mount(&mock_http)
+        .await;
+    let dummy_vec = dummy_gguf.to_vec();
+    Mock::given(method("GET"))
+        .and(path("/dummy.gguf"))
+        .respond_with(move |req: &wiremock::Request| {
+            let range_hdr = req
+                .headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if let Some(spec) = range_hdr.strip_prefix("bytes=")
+                && let Some((a, b)) = spec.split_once('-')
+                && let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>())
+            {
+                let end_clamped = end.min(dummy_vec.len().saturating_sub(1));
+                let slice = dummy_vec[start..=end_clamped].to_vec();
+                return ResponseTemplate::new(206)
+                    .insert_header(
+                        "content-range",
+                        format!("bytes {start}-{end_clamped}/{}", dummy_vec.len()),
+                    )
+                    .set_body_bytes(slice);
+            }
+            ResponseTemplate::new(200).set_body_bytes(dummy_vec.clone())
+        })
+        .mount(&mock_http)
+        .await;
+
+    let dl = client
+        .call::<ModelDownload>(ModelDownloadParams {
+            repo: "test/dummy-gguf".to_owned(),
+            file: "dummy.gguf".to_owned(),
+            id: Some("dummy-model".to_owned()),
+            url: Some(format!("{}/dummy.gguf", mock_http.uri())),
+            sha256: Some(expected_sha),
+            quant: Some("Q4_K_M".to_owned()),
+            format: Some("gguf".to_owned()),
+        })
+        .await
+        .expect("model.download");
+
+    // Poll until completed.
+    let mut completed = false;
+    let mut last_status = String::new();
+    for _ in 0..40 {
+        let dls = client
+            .call::<ModelDownloads>(EmptyParams {})
+            .await
+            .expect("model.downloads");
+        if let Some(found) = dls
+            .downloads
+            .iter()
+            .find(|d| d.download_id == dl.download_id)
+        {
+            last_status = format!("{}: {:?}", found.status, found.error);
+            if found.status == "completed" {
+                completed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        completed,
+        "model download did not reach completed status (last: {last_status})"
+    );
+
+    let installed = client
+        .call::<ModelListInstalled>(EmptyParams {})
+        .await
+        .expect("model.list_installed");
+    assert_eq!(installed.models.len(), 1);
+    assert_eq!(installed.models[0].file, "dummy.gguf");
+
+    // Remove provider and confirm secret is deleted.
+    client
+        .call::<ProviderRemove>(ProviderRemoveParams {
+            id: "remote-1".to_owned(),
+        })
+        .await
+        .expect("provider.remove");
+    assert_eq!(
+        secrets
+            .get_secret("provider:remote-1:api_key")
+            .expect("secret after remove"),
+        None
+    );
+
+    // 4. Session mode update, checkpoint create, diff, and rewind.
+    let session: SessionSummary = client
+        .call::<SessionCreate>(SessionCreateParams {
+            workspace: ws.clone(),
+            mode: SessionMode::Auto,
+            title: Some("batch-b".to_owned()),
+            profile: Some("orchestrator".to_owned()),
+        })
+        .await
+        .expect("session.create");
+    let updated = client
+        .call::<SessionUpdate>(SessionUpdateParams {
+            session_id: session.id.clone(),
+            mode: Some(SessionMode::Plan),
+            profile: None,
+            clear_profile: false,
+        })
+        .await
+        .expect("session.update");
+    assert_eq!(updated.mode, SessionMode::Plan);
+
+    let cp1: CheckpointSummary = client
+        .call::<CheckpointCreate>(CheckpointCreateParams {
+            session_id: session.id.clone(),
+        })
+        .await
+        .expect("checkpoint.create");
+    fs::write(ws.join("src/main.rs"), "fn main() { println!(\"v2\"); }\n").expect("modify main.rs");
+
+    let diff: SessionDiffResult = client
+        .call::<CheckpointDiff>(CheckpointDiffParams {
+            session_id: session.id.clone(),
+            checkpoint_id: Some(cp1.id.clone()),
+            against: None,
+        })
+        .await
+        .expect("checkpoint.diff");
+    assert_eq!(diff.files.len(), 1);
+    assert_eq!(diff.total_added, 1);
+    assert_eq!(diff.total_removed, 1);
+
+    client
+        .call::<TurnRewind>(TurnRewindParams {
+            session_id: session.id.clone(),
+            checkpoint_id: cp1.id.clone(),
+            scope: RewindScope::Code,
+        })
+        .await
+        .expect("turn.rewind");
+    assert_eq!(
+        fs::read_to_string(ws.join("src/main.rs")).expect("restored main.rs"),
+        "fn main() { println!(\"v1\"); }\n"
+    );
+
+    let msgs = client
+        .call::<SessionMessages>(SessionMessagesParams {
+            session_id: session.id.clone(),
+        })
+        .await
+        .expect("session.messages");
+    assert!(msgs.messages.is_empty());
+
+    // 5. Git status & worktree lifecycle (when `git` CLI is installed).
+    if let Ok(init_out) = std::process::Command::new("git")
+        .args(["-C", &ws.to_string_lossy(), "init"])
+        .output()
+        && init_out.status.success()
+    {
+        let _ = std::process::Command::new("git")
+            .args([
+                "-C",
+                &ws.to_string_lossy(),
+                "config",
+                "user.email",
+                "test@axvel.local",
+            ])
+            .output();
+        let _ = std::process::Command::new("git")
+            .args([
+                "-C",
+                &ws.to_string_lossy(),
+                "config",
+                "user.name",
+                "Axvel Test",
+            ])
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["-C", &ws.to_string_lossy(), "add", "."])
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["-C", &ws.to_string_lossy(), "commit", "-m", "init"])
+            .output();
+
+        let gs: GitStatusResult = client
+            .call::<GitStatus>(GitStatusParams {
+                workspace: ws.clone(),
+            })
+            .await
+            .expect("git.status");
+        assert!(gs.is_repo);
+        assert!(!gs.dirty);
+
+        let wt_created = client
+            .call::<GitWorktreeCreate>(GitWorktreeCreateParams {
+                workspace: ws.clone(),
+                branch: "feat/isolated-session".to_owned(),
+                base_ref: None,
+                session_id: Some(session.id.clone()),
+            })
+            .await
+            .expect("git.worktree.create");
+        assert_eq!(
+            wt_created.worktree.branch.as_deref(),
+            Some("feat/isolated-session")
+        );
+        assert!(wt_created.session.is_some());
+
+        let wt_list = client
+            .call::<GitWorktreeList>(GitWorktreeListParams {
+                workspace: ws.clone(),
+            })
+            .await
+            .expect("git.worktree.list");
+        assert!(wt_list.worktrees.len() >= 2);
+
+        client
+            .call::<GitWorktreeRemove>(GitWorktreeRemoveParams {
+                workspace: ws.clone(),
+                worktree_path: wt_created.worktree.path,
+                force: true,
+            })
+            .await
+            .expect("git.worktree.remove");
+    }
+
+    drop(client);
+    service.shutdown().await;
+    let _ = server_task.await;
+}
+
+#[tokio::test]
 async fn e2e_approval_denial_leaves_workspace_unmodified() {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("axvel-home");
@@ -375,6 +756,7 @@ async fn e2e_approval_denial_leaves_workspace_unmodified() {
             AxvelConfig::default(),
             DaemonOptions {
                 router: Some(router),
+                secrets: Some(Arc::new(MemorySecretStore::new())),
                 policy: PolicyConfig {
                     approve_policy: ApprovePolicy::Strict,
                     rules: Vec::new(),

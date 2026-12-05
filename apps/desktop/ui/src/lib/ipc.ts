@@ -4,17 +4,28 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type {
   ApprovalDecision,
   ApprovalScope,
+  AutonomyLevel,
+  CheckpointSummary,
   ConnectionStatus,
   ContentPart,
   DaemonDoctorResult,
+  DownloadStatusDto,
   EventEnvelope,
+  GitStatusResult,
+  GitWorktreeDto,
   HardwareSnapshot,
   InstalledModelDto,
   McpServerDto,
   ModelRecommendationDto,
+  PolicyStatusResult,
   ProviderEndpointDto,
+  ProviderTestResult,
+  RewindScope,
+  RoutingPolicyDto,
   RuntimeDescriptorDto,
   RuntimeStatusResult,
+  SessionDiffResult,
+  SessionMessageDto,
   SessionMode,
   SessionSummary,
   SkillPointerDto,
@@ -167,6 +178,43 @@ export async function deleteSession(sessionId: string): Promise<boolean> {
   return res.ok;
 }
 
+export async function updateSession(params: {
+  sessionId: string;
+  mode?: SessionMode;
+  profile?: string;
+  clearProfile?: boolean;
+}): Promise<SessionSummary> {
+  return rpcCall<SessionSummary>("session.update", {
+    session_id: params.sessionId,
+    mode: params.mode ?? null,
+    profile: params.profile ?? null,
+    clear_profile: params.clearProfile ?? false,
+  });
+}
+
+export async function fetchSessionMessages(sessionId: string): Promise<SessionMessageDto[]> {
+  const res = await rpcCall<{ messages: SessionMessageDto[] }>("session.messages", {
+    session_id: sessionId,
+  });
+  return res.messages;
+}
+
+export async function fetchPolicy(sessionId?: string): Promise<PolicyStatusResult> {
+  return rpcCall<PolicyStatusResult>("policy.get", {
+    session_id: sessionId ?? null,
+  });
+}
+
+export async function setPolicy(
+  autonomy: AutonomyLevel,
+  sessionId?: string,
+): Promise<PolicyStatusResult> {
+  return rpcCall<PolicyStatusResult>("policy.set", {
+    autonomy,
+    session_id: sessionId ?? null,
+  });
+}
+
 export async function submitTurn(
   sessionId: string,
   input: ContentPart[],
@@ -258,4 +306,194 @@ export async function restartMcpServer(server: string): Promise<boolean> {
 
 export async function fetchDoctor(): Promise<DaemonDoctorResult> {
   return rpcCall<DaemonDoctorResult>("daemon.doctor", {});
+}
+
+export async function fetchCheckpoints(sessionId: string): Promise<CheckpointSummary[]> {
+  const res = await rpcCall<{ checkpoints: CheckpointSummary[] }>("checkpoint.list", {
+    session_id: sessionId,
+  });
+  return res.checkpoints;
+}
+
+export async function createCheckpoint(sessionId: string): Promise<CheckpointSummary> {
+  return rpcCall<CheckpointSummary>("checkpoint.create", {
+    session_id: sessionId,
+  });
+}
+
+export async function fetchCheckpointDiff(params: {
+  sessionId: string;
+  checkpointId?: string;
+  against?: string;
+}): Promise<SessionDiffResult> {
+  return rpcCall<SessionDiffResult>("checkpoint.diff", {
+    session_id: params.sessionId,
+    checkpoint_id: params.checkpointId ?? null,
+    against: params.against ?? null,
+  });
+}
+
+export async function rewindTurn(params: {
+  sessionId: string;
+  checkpointId: string;
+  scope: RewindScope;
+}): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("turn.rewind", {
+    session_id: params.sessionId,
+    checkpoint_id: params.checkpointId,
+    scope: params.scope,
+  });
+  return res.ok;
+}
+
+export async function startRuntime(params: {
+  id: string;
+  modelPath: string;
+  binaryPath?: string;
+  modelId?: string;
+  ctxSize?: number;
+  profile?: string;
+}): Promise<RuntimeStatusResult> {
+  return rpcCall<RuntimeStatusResult>("runtime.start", {
+    id: params.id,
+    model_path: params.modelPath,
+    binary_path: params.binaryPath ?? null,
+    model_id: params.modelId ?? null,
+    ctx_size: params.ctxSize ?? null,
+    profile: params.profile ?? null,
+  });
+}
+
+export async function stopRuntime(): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("runtime.stop", {});
+  return res.ok;
+}
+
+export async function restartRuntime(): Promise<RuntimeStatusResult> {
+  return rpcCall<RuntimeStatusResult>("runtime.restart", {});
+}
+
+export async function fetchRuntimeLogs(): Promise<string[]> {
+  const res = await rpcCall<{ lines: string[] }>("runtime.logs", {});
+  return res.lines;
+}
+
+export async function startModelDownload(params: {
+  repo: string;
+  file: string;
+  id?: string;
+  url?: string;
+  sha256?: string;
+  quant?: string;
+  format?: string;
+}): Promise<{ download_id: string; dest_path: string; status: string }> {
+  return rpcCall<{ download_id: string; dest_path: string; status: string }>("model.download", {
+    repo: params.repo,
+    file: params.file,
+    id: params.id ?? null,
+    url: params.url ?? null,
+    sha256: params.sha256 ?? null,
+    quant: params.quant ?? null,
+    format: params.format ?? null,
+  });
+}
+
+export async function cancelModelDownload(downloadId: string): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("model.cancel_download", {
+    download_id: downloadId,
+  });
+  return res.ok;
+}
+
+export async function fetchModelDownloads(): Promise<DownloadStatusDto[]> {
+  const res = await rpcCall<{ downloads: DownloadStatusDto[] }>("model.downloads", {});
+  return res.downloads;
+}
+
+export async function upsertProvider(params: {
+  id: string;
+  kind: string;
+  baseUrl?: string;
+  apiKey?: string;
+  isLocal: boolean;
+  defaultModel?: string;
+  models: string[];
+}): Promise<ProviderEndpointDto> {
+  return rpcCall<ProviderEndpointDto>("provider.upsert", {
+    id: params.id,
+    kind: params.kind,
+    base_url: params.baseUrl ?? null,
+    api_key: params.apiKey ?? null,
+    is_local: params.isLocal,
+    default_model: params.defaultModel ?? null,
+    models: params.models,
+  });
+}
+
+export async function removeProvider(id: string): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("provider.remove", { id });
+  return res.ok;
+}
+
+export async function testProvider(id: string): Promise<ProviderTestResult> {
+  return rpcCall<ProviderTestResult>("provider.test", { id });
+}
+
+export async function fetchProviderRouting(): Promise<RoutingPolicyDto> {
+  const res = await rpcCall<{ policy: RoutingPolicyDto }>("provider.get_routing", {});
+  return res.policy;
+}
+
+export async function setProviderRouting(policy: RoutingPolicyDto): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("provider.set_routing", { policy });
+  return res.ok;
+}
+
+export async function fetchGitStatus(workspace: string): Promise<GitStatusResult> {
+  return rpcCall<GitStatusResult>("git.status", { workspace });
+}
+
+export async function fetchGitWorktrees(workspace: string): Promise<GitWorktreeDto[]> {
+  const res = await rpcCall<{ worktrees: GitWorktreeDto[] }>("git.worktree.list", { workspace });
+  return res.worktrees;
+}
+
+export async function createGitWorktree(params: {
+  workspace: string;
+  branch: string;
+  baseRef?: string;
+  sessionId?: string;
+}): Promise<{ worktree: GitWorktreeDto; session?: SessionSummary | null }> {
+  return rpcCall<{ worktree: GitWorktreeDto; session?: SessionSummary | null }>(
+    "git.worktree.create",
+    {
+      workspace: params.workspace,
+      branch: params.branch,
+      base_ref: params.baseRef ?? null,
+      session_id: params.sessionId ?? null,
+    },
+  );
+}
+
+export async function attachGitWorktree(
+  sessionId: string,
+  worktreePath: string,
+): Promise<SessionSummary> {
+  return rpcCall<SessionSummary>("git.worktree.attach", {
+    session_id: sessionId,
+    worktree_path: worktreePath,
+  });
+}
+
+export async function removeGitWorktree(
+  workspace: string,
+  worktreePath: string,
+  force = false,
+): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("git.worktree.remove", {
+    workspace,
+    worktree_path: worktreePath,
+    force,
+  });
+  return res.ok;
 }

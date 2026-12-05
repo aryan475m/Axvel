@@ -13,6 +13,7 @@ use axvel_agent::{
 };
 use axvel_core::{BlobStore, EventBus, Store};
 use axvel_protocol::ids::SessionId;
+use axvel_protocol::methods::AutonomyLevel;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -255,4 +256,70 @@ async fn tools_read_dedup_spillover_patch_and_nested_agents() {
         .expect("shell");
     assert!(shell_out.ok);
     assert!(shell_out.content.contains("axvel-shell-ok"));
+}
+
+#[test]
+fn autonomy_levels_and_turbo_built_in_denies() {
+    let mut engine = PolicyEngine::new(PolicyConfig::default());
+    let write_fx = Effects::Write(vec![PathBuf::from("src/main.rs")]);
+    let safe_exec = Effects::Exec {
+        cmd: "cargo test --workspace".to_owned(),
+        cwd: None,
+    };
+    let chained_destructive = Effects::Exec {
+        cmd: "echo ok && rm -rf /".to_owned(),
+        cwd: None,
+    };
+    let force_push = Effects::Exec {
+        cmd: "git push --force origin main".to_owned(),
+        cwd: None,
+    };
+    let secret_read = Effects::Read(vec![PathBuf::from(".env.production")]);
+
+    // 1. Ask: prompts on both edits and shell commands.
+    engine.set_approve_policy(ApprovePolicy::from(AutonomyLevel::Ask));
+    assert_eq!(
+        engine.evaluate(None, "edit_file", &write_fx).decision,
+        PolicyDecision::Ask
+    );
+    assert_eq!(
+        engine.evaluate(None, "shell", &safe_exec).decision,
+        PolicyDecision::Ask
+    );
+
+    // 2. Auto-Edit: auto-approves workspace edits, prompts on shell commands.
+    engine.set_approve_policy(ApprovePolicy::from(AutonomyLevel::AutoEdit));
+    assert_eq!(
+        engine.evaluate(None, "edit_file", &write_fx).decision,
+        PolicyDecision::Allow
+    );
+    assert_eq!(
+        engine.evaluate(None, "shell", &safe_exec).decision,
+        PolicyDecision::Ask
+    );
+
+    // 3. Turbo: auto-approves edits & safe shell commands, strictly denies secrets & destructive commands.
+    engine.set_approve_policy(ApprovePolicy::from(AutonomyLevel::Turbo));
+    assert_eq!(
+        engine.evaluate(None, "edit_file", &write_fx).decision,
+        PolicyDecision::Allow
+    );
+    assert_eq!(
+        engine.evaluate(None, "shell", &safe_exec).decision,
+        PolicyDecision::Allow
+    );
+    assert_eq!(
+        engine.evaluate(None, "read_file", &secret_read).decision,
+        PolicyDecision::Deny
+    );
+    assert_eq!(
+        engine
+            .evaluate(None, "shell", &chained_destructive)
+            .decision,
+        PolicyDecision::Deny
+    );
+    assert_eq!(
+        engine.evaluate(None, "shell", &force_push).decision,
+        PolicyDecision::Deny
+    );
 }

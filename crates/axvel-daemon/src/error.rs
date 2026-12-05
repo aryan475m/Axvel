@@ -39,6 +39,10 @@ pub enum DaemonError {
     #[error("catalog error: {0}")]
     Catalog(String),
 
+    /// Git status or worktree operation failed.
+    #[error("git error: {0}")]
+    Git(String),
+
     /// I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

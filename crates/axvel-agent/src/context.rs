@@ -263,7 +263,13 @@ impl ContextEngine {
         }
     }
 
-    /// Update the active session mode (e.g. `Plan` -> `Direct`) and rebuild prefix if needed.
+    /// Active execution mode.
+    #[must_use]
+    pub const fn mode(&self) -> SessionMode {
+        self.mode
+    }
+
+    /// Update the active session mode (e.g. `Plan` -> `Auto`) and rebuild prefix if needed.
     pub fn set_mode(
         &mut self,
         mode: SessionMode,
@@ -679,7 +685,19 @@ fn build_frozen_prefix(
 ) -> FrozenPrefixSnapshot {
     let mut parts = Vec::new();
     parts.push(SYSTEM_PROMPT_MD.trim().to_owned());
-    parts.push(format!("## Active Mode\n`{mode:?}`"));
+    let mode_instruction = match mode {
+        SessionMode::Auto => {
+            "`Auto` — Handle simple localized edits immediately. For complex multi-file changes, inspect first and write a concise `## Execution Plan` before applying edits."
+        }
+        SessionMode::Plan => {
+            "`Plan` — Read-only lock. Explore and produce a concrete implementation plan; do not mutate files or run mutating shell commands."
+        }
+        SessionMode::Direct => {
+            "`Direct` — Single-agent execution mode. Inspect, edit, and verify directly."
+        }
+        SessionMode::Orchestrate => "`Orchestrate` — Multi-role planning and execution mode.",
+    };
+    parts.push(format!("## Active Mode\n{mode_instruction}"));
 
     let root_agents = workspace_root.join("AGENTS.md");
     if root_agents.is_file()

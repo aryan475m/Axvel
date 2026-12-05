@@ -224,12 +224,27 @@ pub struct ContextUsageData {
 /// Payload for `download.progress`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DownloadProgressData {
+    /// Download identifier.
+    #[serde(default)]
+    pub download_id: String,
+    /// Hugging Face repository identifier.
+    #[serde(default)]
+    pub repo: String,
+    /// Model filename.
+    #[serde(default)]
+    pub file: String,
+    /// Lifecycle status (`"downloading"`, `"verifying"`, `"completed"`, `"cancelled"`, `"failed"`).
+    #[serde(default)]
+    pub status: String,
     /// Bytes downloaded so far.
     pub bytes: u64,
     /// Total expected bytes, if known.
     pub total: Option<u64>,
     /// Throughput in bytes per second.
     pub rate: f64,
+    /// Error message when `status == "failed"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Payload for `runtime.state`.
@@ -242,6 +257,43 @@ pub struct RuntimeStateData {
     /// Optional detail or exit reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// Payload for `runtime.log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeLogData {
+    /// Runtime identifier (e.g. `"llama-server"`).
+    pub runtime_id: String,
+    /// Captured stdout/stderr log line.
+    pub line: String,
+}
+
+/// Payload for `task.updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskUpdatedData {
+    /// Task identifier.
+    pub task_id: String,
+    /// Role handling this task (`"planner"`, `"executor"`, `"coder"`).
+    pub role: String,
+    /// Execution phase (`"plan"`, `"execute"`).
+    pub phase: String,
+    /// Task status (`"running"`, `"completed"`, `"failed"`).
+    pub status: String,
+    /// Short task title or summary.
+    pub title: String,
+}
+
+/// Payload for `artifact.updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ArtifactUpdatedData {
+    /// Artifact identifier.
+    pub artifact_id: String,
+    /// Artifact kind (`"plan"`, `"diff"`, etc.).
+    pub kind: String,
+    /// Artifact title.
+    pub title: String,
+    /// Artifact content body.
+    pub body: String,
 }
 
 /// Payload for `turn.started`.

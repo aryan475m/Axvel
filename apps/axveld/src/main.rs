@@ -122,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
             config,
             DaemonOptions {
                 router: Some(router),
+                secrets: None,
                 policy: PolicyConfig {
                     approve_policy: args.approve_policy.into(),
                     rules: Vec::new(),

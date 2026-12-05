@@ -1,6 +1,8 @@
 <script lang="ts">
   import { store } from "../lib/store.svelte";
   import type { SettingsTab } from "../lib/types";
+  import ModelsRuntimePanel from "./ModelsRuntimePanel.svelte";
+  import ProvidersPanel from "./ProvidersPanel.svelte";
 
   const tabs: { id: SettingsTab; label: string }[] = [
     { id: "general", label: "General" },
@@ -10,13 +12,6 @@
     { id: "appearance", label: "Appearance" },
     { id: "shortcuts", label: "Shortcuts" },
   ];
-
-  let approvalPolicy = $state<"strict" | "ci" | "auto">("strict");
-  let routingPolicy = $state<"prefer_local" | "lowest_latency">("prefer_local");
-
-  function formatGiB(bytes: number): string {
-    return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-  }
 
   function handleBackdropClick(e: MouseEvent): void {
     if (e.target === e.currentTarget) {
@@ -63,15 +58,15 @@
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">Default Execution Mode</div>
-                <div class="setting-desc">Mode used when starting a new agent session.</div>
+                <div class="setting-desc">Auto handles simple edits directly and plans complex multi-file tasks.</div>
               </div>
               <div class="segmented">
                 <button
                   type="button"
-                  class:active={store.draftMode === "direct"}
-                  onclick={() => store.setMode("direct")}
+                  class:active={store.draftMode === "auto"}
+                  onclick={() => store.setMode("auto")}
                 >
-                  Direct
+                  Auto
                 </button>
                 <button
                   type="button"
@@ -143,150 +138,74 @@
             {/if}
           </div>
         {:else if store.settingsTab === "models"}
-          <div class="group">
-            <div class="group-head">
-              <div class="group-title">Supervised Local Runtime</div>
-              <button
-                type="button"
-                class="link-btn"
-                disabled={!store.connection.connected}
-                onclick={() => store.refreshModelsAndRuntime()}
-              >
-                Refresh
-              </button>
-            </div>
-            <div class="setting-row">
-              <div class="setting-info">
-                <div class="setting-name">Sidecar Status</div>
-                <div class="setting-desc mono">
-                  {store.runtimeStatus?.state ?? "stopped"}
-                  {#if store.runtimeStatus?.base_url}
-                    · {store.runtimeStatus.base_url}
-                  {/if}
-                </div>
-              </div>
-              <span class="badge mono">
-                {store.runtimeStatus?.effective_kv_profile ?? "f16"}
-              </span>
-            </div>
-
-            {#each store.runtimes as rt (rt.id)}
-              <div class="setting-row">
-                <div class="setting-info">
-                  <div class="setting-name mono">{rt.id}</div>
-                  <div class="setting-desc">{rt.description}</div>
-                </div>
-                <span class="badge mono">{rt.supported_backends.join(" · ")}</span>
-              </div>
-            {/each}
-          </div>
-
-          <div class="group">
-            <div class="group-title">Installed Models ({store.installedModels.length})</div>
-            {#if store.installedModels.length === 0}
-              <div class="placeholder-row">
-                No local GGUF/OpenVINO models recorded yet. Model Hub downloads land in Batch B.
-              </div>
-            {:else}
-              {#each store.installedModels as m (m.id)}
-                <div class="setting-row">
-                  <div class="setting-info">
-                    <div class="setting-name mono">{m.file}</div>
-                    <div class="setting-desc mono">{m.repo} · {formatGiB(m.bytes)}</div>
-                  </div>
-                  <span class="badge mono">{m.quant ?? m.format}</span>
-                </div>
-              {/each}
-            {/if}
-          </div>
-
-          {#if store.recommendedModels.length > 0}
-            <div class="group">
-              <div class="group-title">Hardware-Ranked Catalog</div>
-              {#each store.recommendedModels.slice(0, 4) as rec (rec.id)}
-                <div class="setting-row">
-                  <div class="setting-info">
-                    <div class="setting-name mono">{rec.id}</div>
-                    <div class="setting-desc mono">
-                      {rec.role} · {rec.quant} · {formatGiB(rec.total_required_bytes)}
-                    </div>
-                  </div>
-                  <span class="badge mono">{rec.verdict}</span>
-                </div>
-              {/each}
-            </div>
-          {/if}
+          <ModelsRuntimePanel />
         {:else if store.settingsTab === "providers"}
-          <div class="group">
-            <div class="group-title">Routing Policy</div>
-            <div class="setting-row">
-              <div class="setting-info">
-                <div class="setting-name">Endpoint Selection</div>
-                <div class="setting-desc">Controls preference between local runtimes and remote endpoints.</div>
-              </div>
-              <select class="select-ctrl" bind:value={routingPolicy}>
-                <option value="prefer_local">Prefer Local</option>
-                <option value="lowest_latency">Lowest Latency</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="group">
-            <div class="group-title">Registered Endpoints ({store.providers.length})</div>
-            {#if store.providers.length === 0}
-              <div class="placeholder-row">
-                No endpoints registered. Set AXVEL_OPENAI_BASE_URL or start a local runtime.
-              </div>
-            {:else}
-              {#each store.providers as prov (prov.id)}
-                <div class="setting-row">
-                  <div class="setting-info">
-                    <div class="setting-name mono">{prov.id}</div>
-                    <div class="setting-desc mono">
-                      {prov.kind} · {prov.base_url ?? "in-process"}
-                    </div>
-                  </div>
-                  <span class="status-tag mono" class:ok={prov.healthy} class:err={!prov.healthy}>
-                    {prov.healthy ? "READY" : "UNHEALTHY"}
-                  </span>
-                </div>
-              {/each}
-            {/if}
-          </div>
+          <ProvidersPanel />
         {:else if store.settingsTab === "permissions"}
           <div class="group">
-            <div class="group-title">Policy &amp; Tool Approvals</div>
+            <div class="group-title">Autonomy &amp; Tool Approvals</div>
             <div class="setting-row">
               <div class="setting-info">
-                <div class="setting-name">Default Approval Policy</div>
-                <div class="setting-desc">Controls when workspace edits or shell commands prompt inline.</div>
+                <div class="setting-name">Autonomy Mode</div>
+                <div class="setting-desc">Mirrors the composer autonomy selector across sessions.</div>
               </div>
               <div class="segmented">
                 <button
                   type="button"
-                  class:active={approvalPolicy === "strict"}
-                  onclick={() => (approvalPolicy = "strict")}
+                  class:active={store.autonomy === "ask"}
+                  onclick={() => void store.setAutonomy("ask")}
                 >
-                  Strict
+                  Ask
                 </button>
                 <button
                   type="button"
-                  class:active={approvalPolicy === "ci"}
-                  onclick={() => (approvalPolicy = "ci")}
+                  class:active={store.autonomy === "auto_edit"}
+                  onclick={() => void store.setAutonomy("auto_edit")}
                 >
-                  CI
+                  Auto-Edit
                 </button>
                 <button
                   type="button"
-                  class:active={approvalPolicy === "auto"}
-                  onclick={() => (approvalPolicy = "auto")}
+                  class:active={store.autonomy === "turbo"}
+                  onclick={() => void store.setAutonomy("turbo")}
                 >
-                  Auto
+                  Turbo
                 </button>
               </div>
             </div>
-            <div class="placeholder-row">
-              TOML rule editor and sandbox isolation controls (Job Objects / AppContainer / WSL2) arrive in Batch B.
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">Active Policy Rules</div>
+                <div class="setting-desc">
+                  {#if store.autonomy === "ask"}
+                    Prompts before workspace edits and shell commands.
+                  {:else if store.autonomy === "auto_edit"}
+                    Auto-approves workspace file patches; prompts before shell commands.
+                  {:else}
+                    Auto-approves workspace edits and non-destructive shell commands.
+                  {/if}
+                </div>
+              </div>
+              <span class="badge mono">{store.policyRulesCount} rules</span>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="group-title">Built-in Safety Guards (Always Enforced)</div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">Secret &amp; Key Files</div>
+                <div class="setting-desc mono">**/.env, **/.env.*, **/.ssh/**, **/*.pem, **/*.key</div>
+              </div>
+              <span class="status-tag mono err">DENY</span>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">Destructive Shell Commands</div>
+                <div class="setting-desc mono">rm -rf /, mkfs, dd if=, git reset --hard, git push --force, …</div>
+              </div>
+              <span class="status-tag mono err">DENY</span>
             </div>
           </div>
         {:else if store.settingsTab === "appearance"}
@@ -366,8 +285,8 @@
 
   .modal {
     width: 100%;
-    max-width: 820px;
-    height: min(600px, 84vh);
+    max-width: 860px;
+    height: min(640px, 86vh);
     background: var(--bg-surface);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-lg);
@@ -587,16 +506,6 @@
   .link-btn:hover:not(:disabled) {
     color: var(--text-primary);
     background: var(--bg-hover);
-  }
-
-  .select-ctrl {
-    height: 28px;
-    padding: 0 9px;
-    border-radius: 6px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    color: var(--text-primary);
-    font-size: 12px;
   }
 
   .badge,

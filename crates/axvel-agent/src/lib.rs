@@ -7,6 +7,7 @@ pub mod loop_runner;
 pub mod mcp;
 pub mod policy;
 pub mod skills;
+pub mod snapshot;
 pub mod tools;
 
 pub use context::{
@@ -24,4 +25,8 @@ pub use policy::{
     PolicyEvaluation, PolicyRule, RuleMatch,
 };
 pub use skills::{SkillDoc, SkillPointer, SkillRegistry, SkillReloadDiff};
+pub use snapshot::{
+    WorkspaceSnapshotManifest, build_hunks, capture_workspace_snapshot,
+    diff_workspace_against_snapshot, restore_workspace_snapshot,
+};
 pub use tools::{ReadTracker, Tool, ToolCtx, ToolOutput, ToolRegistry};

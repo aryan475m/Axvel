@@ -46,16 +46,34 @@
         run: () => store.toggleInspector(),
       },
       {
-        id: "mode-direct",
-        label: "Switch to Direct Mode",
+        id: "mode-auto",
+        label: "Switch to Auto Mode",
         group: "Actions",
-        run: () => void store.setMode("direct"),
+        run: () => void store.setMode("auto"),
       },
       {
         id: "mode-plan",
         label: "Switch to Plan Mode",
         group: "Actions",
         run: () => void store.setMode("plan"),
+      },
+      {
+        id: "diff-review",
+        label: "Open Diff Review",
+        group: "Navigation",
+        run: () => store.openDiffReview(),
+      },
+      {
+        id: "checkpoints",
+        label: "Open Checkpoints Timeline",
+        group: "Navigation",
+        run: () => store.openCheckpoints(),
+      },
+      {
+        id: "models-runtime",
+        label: "Open Models & Runtime",
+        group: "Navigation",
+        run: () => store.openModelsRuntime(),
       },
       {
         id: "skills-mcp",

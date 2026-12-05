@@ -14,13 +14,14 @@ use axvel_inference::providers::{
     ChatEvent, Message, MessagePart, Provider, ProviderRouter, Role, TokenUsage,
 };
 use axvel_protocol::events::{
-    CheckpointCreatedData, CompactionCompletedData, ContextUsageData, EventTopic, MessageDeltaData,
-    ToolFinishedData, ToolStartedData, TurnCompletedData, TurnFailedData, TurnStartedData,
+    ArtifactUpdatedData, CheckpointCreatedData, CompactionCompletedData, ContextUsageData,
+    EventTopic, MessageDeltaData, TaskUpdatedData, ToolFinishedData, ToolStartedData,
+    TurnCompletedData, TurnFailedData, TurnStartedData,
 };
 use axvel_protocol::ids::{CheckpointId, SessionId, ToolCallId};
 use axvel_protocol::methods::{
-    ApprovalDecision, ApprovalRespondParams, ApprovalScope, ContentPart, SessionMode,
-    SessionSummary,
+    ApprovalDecision, ApprovalRespondParams, ApprovalScope, ContentPart, RewindScope,
+    SessionDiffResult, SessionMode, SessionSummary,
 };
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -33,6 +34,9 @@ use crate::error::AgentError;
 use crate::mcp::McpHost;
 use crate::policy::{ApprovalBroker, Effects, PolicyDecision, PolicyEngine};
 use crate::skills::SkillRegistry;
+use crate::snapshot::{
+    capture_workspace_snapshot, diff_workspace_against_snapshot, restore_workspace_snapshot,
+};
 use crate::tools::{ReadTracker, ToolCtx, ToolRegistry, discover_nested_agents_md};
 
 const MAX_TOOL_REPAIR_RETRIES: usize = 2;
@@ -166,9 +170,10 @@ impl AgentRunner {
         cancel: CancellationToken,
     ) -> Result<PreparedTurn, AgentError> {
         let msg_seq = self.store.latest_message_seq(&session.id).await?;
+        let snap_id = capture_workspace_snapshot(&session.workspace_root, &self.blobs).ok();
         let checkpoint = self
             .store
-            .create_checkpoint(&session.id, None, None, msg_seq, "turn")
+            .create_checkpoint(&session.id, None, snap_id.as_deref(), msg_seq, "turn")
             .await?;
 
         let cp_event = serde_json::to_value(CheckpointCreatedData {
@@ -269,11 +274,13 @@ impl AgentRunner {
         false
     }
 
-    /// Rewind chat history to `checkpoint_id`, taking a `pre_rewind` safety checkpoint first.
-    pub async fn rewind_chat(
+    /// Rewind chat history, workspace files, or both to `checkpoint_id`,
+    /// taking a `pre_rewind` safety checkpoint first so the rewind itself can be undone.
+    pub async fn rewind(
         &self,
         session_id: &SessionId,
         checkpoint_id: &CheckpointId,
+        scope: RewindScope,
     ) -> Result<(), AgentError> {
         let session = self.store.get_session(session_id).await?;
         let target_cp = self.store.get_checkpoint(checkpoint_id).await?;
@@ -285,9 +292,16 @@ impl AgentRunner {
         }
 
         let current_seq = self.store.latest_message_seq(session_id).await?;
+        let safety_snap = capture_workspace_snapshot(&session.workspace_root, &self.blobs).ok();
         let safety_cp = self
             .store
-            .create_checkpoint(session_id, None, None, current_seq, "pre_rewind")
+            .create_checkpoint(
+                session_id,
+                None,
+                safety_snap.as_deref(),
+                current_seq,
+                "pre_rewind",
+            )
             .await?;
         let cp_payload = serde_json::to_value(CheckpointCreatedData {
             checkpoint_id: safety_cp.id,
@@ -303,37 +317,120 @@ impl AgentRunner {
             )
             .await?;
 
-        self.store
-            .truncate_messages_after(session_id, target_cp.msg_seq)
-            .await?;
+        if matches!(scope, RewindScope::Code | RewindScope::Both)
+            && let Some(ref snap_id) = target_cp.git_oid
+        {
+            restore_workspace_snapshot(&session.workspace_root, &self.blobs, snap_id)?;
+        }
 
-        let retained_rows = self.store.list_messages(session_id, 0, 10_000).await?;
-        let retained_lite: Vec<MessageRecordLite> = retained_rows
-            .into_iter()
-            .filter_map(|r| {
-                let msg = serde_json::from_value::<Message>(r.content_json).ok()?;
-                Some(MessageRecordLite {
-                    seq: r.seq,
-                    message: msg,
+        if matches!(scope, RewindScope::Chat | RewindScope::Both) {
+            self.store
+                .truncate_messages_after(session_id, target_cp.msg_seq)
+                .await?;
+
+            let retained_rows = self.store.list_messages(session_id, 0, 10_000).await?;
+            let retained_lite: Vec<MessageRecordLite> = retained_rows
+                .into_iter()
+                .filter_map(|r| {
+                    let msg = serde_json::from_value::<Message>(r.content_json).ok()?;
+                    Some(MessageRecordLite {
+                        seq: r.seq,
+                        message: msg,
+                    })
                 })
-            })
-            .collect();
+                .collect();
 
-        let latest_cmp = self
-            .store
-            .latest_compaction(session_id)
-            .await?
-            .filter(|c| c.upto_seq <= target_cp.msg_seq)
-            .and_then(|c| serde_json::from_value(c.summary_json).ok());
+            let latest_cmp = self
+                .store
+                .latest_compaction(session_id)
+                .await?
+                .filter(|c| c.upto_seq <= target_cp.msg_seq)
+                .and_then(|c| serde_json::from_value(c.summary_json).ok());
 
-        let skills = self.skill_pointers()?;
-        let mcp_ptrs = self.mcp.list_pointers().await;
-        let runtime_arc = self.get_or_init_session(&session).await?;
-        let mut rt = runtime_arc.lock().await;
-        rt.context
-            .restore_after_rewind(retained_lite, latest_cmp, &skills, &mcp_ptrs);
+            let skills = self.skill_pointers()?;
+            let mcp_ptrs = self.mcp.list_pointers().await;
+            let runtime_arc = self.get_or_init_session(&session).await?;
+            let mut rt = runtime_arc.lock().await;
+            rt.context
+                .restore_after_rewind(retained_lite, latest_cmp, &skills, &mcp_ptrs);
+        }
 
         Ok(())
+    }
+
+    /// Rewind chat history to `checkpoint_id`, taking a `pre_rewind` safety checkpoint first.
+    pub async fn rewind_chat(
+        &self,
+        session_id: &SessionId,
+        checkpoint_id: &CheckpointId,
+    ) -> Result<(), AgentError> {
+        self.rewind(session_id, checkpoint_id, RewindScope::Chat)
+            .await
+    }
+
+    /// Create an explicit manual checkpoint capturing workspace snapshot + message sequence.
+    pub async fn create_manual_checkpoint(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<CheckpointRecord, AgentError> {
+        let session = self.store.get_session(session_id).await?;
+        let msg_seq = self.store.latest_message_seq(session_id).await?;
+        let snap_id = capture_workspace_snapshot(&session.workspace_root, &self.blobs).ok();
+        let cp = self
+            .store
+            .create_checkpoint(session_id, None, snap_id.as_deref(), msg_seq, "manual")
+            .await?;
+        let cp_payload = serde_json::to_value(CheckpointCreatedData {
+            checkpoint_id: cp.id.clone(),
+            turn_id: None,
+            msg_seq: cp.msg_seq,
+            kind: cp.kind.clone(),
+        })?;
+        self.event_bus
+            .publish(
+                Some(session_id.clone()),
+                EventTopic::CheckpointCreated,
+                cp_payload,
+            )
+            .await?;
+        Ok(cp)
+    }
+
+    /// Compute workspace diffs for `session_id` relative to `checkpoint_id` (or earliest session
+    /// snapshot) against `against` (or live workspace on disk).
+    pub async fn diff_session(
+        &self,
+        session_id: &SessionId,
+        checkpoint_id: Option<&CheckpointId>,
+        against: Option<&CheckpointId>,
+    ) -> Result<SessionDiffResult, AgentError> {
+        let session = self.store.get_session(session_id).await?;
+        let checkpoints = self.store.list_checkpoints(session_id).await?;
+
+        let base_cp = match checkpoint_id {
+            Some(id) => checkpoints.iter().find(|c| &c.id == id),
+            None => checkpoints.iter().find(|c| c.git_oid.is_some()),
+        };
+        let Some(base_snap) = base_cp.and_then(|c| c.git_oid.as_deref()) else {
+            return Ok(SessionDiffResult::default());
+        };
+
+        let target_snap = against
+            .and_then(|id| checkpoints.iter().find(|c| &c.id == id))
+            .and_then(|c| c.git_oid.as_deref());
+
+        diff_workspace_against_snapshot(
+            &session.workspace_root,
+            &self.blobs,
+            base_snap,
+            target_snap,
+        )
+    }
+
+    /// Evict cached runtime context for `session_id` (e.g. after attaching a Git worktree).
+    pub async fn invalidate_session_runtime(&self, session_id: &SessionId) {
+        let mut guard = self.sessions.lock().await;
+        guard.remove(session_id);
     }
 
     /// Return the current Tier 1+2 stable prefix hash for `session_id` if initialized.
@@ -357,6 +454,11 @@ impl AgentRunner {
 
         let runtime_arc = self.get_or_init_session(&session).await?;
         let mut rt = runtime_arc.lock().await;
+        if rt.context.mode() != session.mode {
+            let skills = self.skill_pointers()?;
+            let mcp_ptrs = self.mcp.list_pointers().await;
+            rt.context.set_mode(session.mode, &skills, &mcp_ptrs);
+        }
         rt.summary = session.clone();
 
         let user_msg = content_parts_to_message(&input);
@@ -411,20 +513,47 @@ impl AgentRunner {
                 .await?;
         }
 
-        let role_hint = match session.mode {
-            SessionMode::Plan => Some("planner"),
-            SessionMode::Direct => Some("coder"),
-            SessionMode::Orchestrate => Some("orchestrator"),
+        let use_orchestrator_roles = matches!(
+            session.profile.as_deref().map(str::trim),
+            None | Some("") | Some("orchestrator")
+        );
+        let distinct_planner_executor =
+            use_orchestrator_roles && self.router.has_distinct_roles("planner", "executor");
+        let complex_prompt = is_complex_task_prompt(&input);
+
+        let mut auto_phase = match session.mode {
+            SessionMode::Plan => AutoPhase::Plan,
+            SessionMode::Auto if distinct_planner_executor || complex_prompt => AutoPhase::Plan,
+            SessionMode::Auto | SessionMode::Direct | SessionMode::Orchestrate => {
+                AutoPhase::Execute
+            }
         };
-        let (provider, default_model) = self
-            .router
-            .select_with_model(role_hint)
-            .or_else(|_| self.router.select_with_model(None))?;
-        let model = session
-            .profile
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(default_model);
+        let mut plan_handoff_done = false;
+
+        if session.mode == SessionMode::Auto {
+            let initial_role = match auto_phase {
+                AutoPhase::Plan => "planner",
+                AutoPhase::Execute => "executor",
+            };
+            let initial_phase = match auto_phase {
+                AutoPhase::Plan => "plan",
+                AutoPhase::Execute => "execute",
+            };
+            let _ = self
+                .publish_task_update(
+                    &session.id,
+                    prepared.turn.id.as_str(),
+                    initial_role,
+                    initial_phase,
+                    "running",
+                    if auto_phase == AutoPhase::Plan {
+                        "Analyzing & planning task"
+                    } else {
+                        "Executing task"
+                    },
+                )
+                .await;
+        }
 
         let max_steps = self.context_cfg.max_steps_per_turn.max(1);
         let mut last_usage: Option<TokenUsage> = None;
@@ -434,6 +563,21 @@ impl AgentRunner {
             if prepared.cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
             }
+
+            let role_hint = match session.mode {
+                SessionMode::Plan => Some("planner"),
+                SessionMode::Auto => match auto_phase {
+                    AutoPhase::Plan => Some("planner"),
+                    AutoPhase::Execute => Some("executor"),
+                },
+                SessionMode::Direct => Some("executor"),
+                SessionMode::Orchestrate => Some("orchestrator"),
+            };
+            let (provider, model) = self
+                .router
+                .select_with_profile(session.profile.as_deref(), role_hint)
+                .or_else(|_| self.router.select_with_model(role_hint))
+                .or_else(|_| self.router.select_with_model(None))?;
 
             let req = rt.context.build_request(&model, None, 4096, 0.2);
             let stream_out = self
@@ -564,6 +708,82 @@ impl AgentRunner {
                 .push_turn_message(assistant_rec.seq, assistant_msg);
 
             if tool_calls.is_empty() {
+                if session.mode == SessionMode::Auto
+                    && auto_phase == AutoPhase::Plan
+                    && !plan_handoff_done
+                    && looks_like_structured_plan(&stream_out.text)
+                {
+                    plan_handoff_done = true;
+                    if let Ok(art_payload) = serde_json::to_value(ArtifactUpdatedData {
+                        artifact_id: format!("plan_{}", prepared.turn.id),
+                        kind: "plan".to_owned(),
+                        title: "Execution Plan".to_owned(),
+                        body: stream_out.text.clone(),
+                    }) {
+                        let _ = self
+                            .event_bus
+                            .publish(
+                                Some(session.id.clone()),
+                                EventTopic::ArtifactUpdated,
+                                art_payload,
+                            )
+                            .await;
+                    }
+
+                    if distinct_planner_executor {
+                        auto_phase = AutoPhase::Execute;
+                        let _ = self
+                            .publish_task_update(
+                                &session.id,
+                                prepared.turn.id.as_str(),
+                                "executor",
+                                "execute",
+                                "running",
+                                "Executing approved plan",
+                            )
+                            .await;
+
+                        let handoff_msg = Message::text(
+                            Role::User,
+                            "Proceed to execute the plan above step by step and verify your changes.",
+                        );
+                        let h_rec = self
+                            .store
+                            .append_message(
+                                &session.id,
+                                Some(&prepared.turn.id),
+                                "user",
+                                serde_json::to_value(&handoff_msg)?,
+                                0,
+                                "tail",
+                            )
+                            .await?;
+                        rt.context.push_turn_message(h_rec.seq, handoff_msg);
+                        continue;
+                    }
+                }
+
+                if session.mode == SessionMode::Auto {
+                    let final_role = match auto_phase {
+                        AutoPhase::Plan => "planner",
+                        AutoPhase::Execute => "executor",
+                    };
+                    let final_phase = match auto_phase {
+                        AutoPhase::Plan => "plan",
+                        AutoPhase::Execute => "execute",
+                    };
+                    let _ = self
+                        .publish_task_update(
+                            &session.id,
+                            prepared.turn.id.as_str(),
+                            final_role,
+                            final_phase,
+                            "completed",
+                            "Turn completed",
+                        )
+                        .await;
+                }
+
                 let usage_val = last_usage.as_ref().map(serde_json::to_value).transpose()?;
                 let completed = self
                     .store
@@ -582,6 +802,27 @@ impl AgentRunner {
                     )
                     .await?;
                 return Ok(completed);
+            }
+
+            if session.mode == SessionMode::Auto && auto_phase == AutoPhase::Plan {
+                let calls_mutating = tool_calls.iter().any(|tc| {
+                    self.tools.get(&tc.name).is_some_and(|t| {
+                        is_mutating_effect(&t.effects(&session.workspace_root, &tc.arguments))
+                    })
+                });
+                if calls_mutating {
+                    auto_phase = AutoPhase::Execute;
+                    let _ = self
+                        .publish_task_update(
+                            &session.id,
+                            prepared.turn.id.as_str(),
+                            "executor",
+                            "execute",
+                            "running",
+                            "Executing workspace changes",
+                        )
+                        .await;
+                }
             }
 
             for call in tool_calls {
@@ -1113,6 +1354,60 @@ impl AgentRunner {
             usage,
         })
     }
+
+    async fn publish_task_update(
+        &self,
+        session_id: &SessionId,
+        task_id: &str,
+        role: &str,
+        phase: &str,
+        status: &str,
+        title: &str,
+    ) -> Result<(), AgentError> {
+        let payload = serde_json::to_value(TaskUpdatedData {
+            task_id: task_id.to_owned(),
+            role: role.to_owned(),
+            phase: phase.to_owned(),
+            status: status.to_owned(),
+            title: title.to_owned(),
+        })?;
+        self.event_bus
+            .publish(Some(session_id.clone()), EventTopic::TaskUpdated, payload)
+            .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoPhase {
+    Plan,
+    Execute,
+}
+
+fn is_complex_task_prompt(parts: &[ContentPart]) -> bool {
+    let text: String = parts
+        .iter()
+        .filter_map(|p| match p {
+            ContentPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = text.to_ascii_lowercase();
+    let word_count = text.split_whitespace().count();
+    word_count >= 25
+        || lower.contains("refactor")
+        || lower.contains("architect")
+        || lower.contains("multi-file")
+        || lower.contains("migrate")
+        || lower.contains("implement")
+}
+
+fn looks_like_structured_plan(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("## execution plan")
+        || lower.contains("## plan")
+        || (lower.contains("1.") && lower.contains("2."))
 }
 
 struct StreamStepOutput {

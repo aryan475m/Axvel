@@ -1,16 +1,29 @@
 import {
+  attachGitWorktree,
+  cancelModelDownload,
   cancelTurn,
   connectEventStream,
+  createCheckpoint,
+  createGitWorktree,
   createSession,
   deleteSession,
+  fetchCheckpointDiff,
+  fetchCheckpoints,
   fetchDoctor,
+  fetchGitStatus,
+  fetchGitWorktrees,
   fetchHardwareSnapshot,
   fetchInstalledModels,
   fetchMcpList,
+  fetchModelDownloads,
   fetchModelRecommendations,
+  fetchPolicy,
+  fetchProviderRouting,
   fetchProviders,
   fetchRuntimeList,
+  fetchRuntimeLogs,
   fetchRuntimeStatus,
+  fetchSessionMessages,
   fetchSkillsList,
   getDaemonStatus,
   getDefaultWorkspaceDir,
@@ -20,35 +33,61 @@ import {
   pickWorkspaceDir,
   reconnectDaemon,
   reloadSkills,
+  removeGitWorktree,
+  removeProvider,
   renameSession,
   respondApproval,
   restartMcpServer,
+  restartRuntime,
+  rewindTurn,
+  setPolicy,
+  setProviderRouting,
+  startModelDownload,
+  startRuntime,
+  stopRuntime,
   submitTurn,
+  testProvider,
+  updateSession,
+  upsertProvider,
 } from "./ipc";
 import type {
   ApprovalDecision,
   ApprovalRequestedData,
   ApprovalScope,
+  AutonomyLevel,
+  BackgroundTaskEntry,
+  CheckpointSummary,
   ConnectionStatus,
   ContentPart,
   ContextUsageData,
   DaemonDoctorResult,
+  DownloadProgressData,
+  DownloadStatusDto,
   EventEnvelope,
+  GitStatusResult,
+  GitWorktreeDto,
   HardwareSnapshot,
   HardwareTelemetry,
+  InspectorTab,
   InstalledModelDto,
   MainView,
   McpServerDto,
   MessageDeltaData,
   ModelRecommendationDto,
   ProviderEndpointDto,
+  ProviderTestResult,
+  RewindScope,
+  RoutingPolicyDto,
   RuntimeDescriptorDto,
+  RuntimeLogData,
   RuntimeStateData,
   RuntimeStatusResult,
+  SessionDiffResult,
   SessionMode,
   SessionSummary,
   SettingsTab,
   SkillPointerDto,
+  TaskUpdatedData,
   TimelineItem,
   ToolFinishedData,
   ToolRunEntry,
@@ -83,6 +122,10 @@ function loadDensity(): "comfortable" | "compact" {
   return val === "compact" ? "compact" : "comfortable";
 }
 
+function toUiMode(mode: SessionMode): "auto" | "plan" {
+  return mode === "plan" ? "plan" : "auto";
+}
+
 class AxvelStore {
   connection = $state<ConnectionStatus>({
     connected: false,
@@ -95,35 +138,48 @@ class AxvelStore {
   /* Shell layout & overlays */
   sidebarOpen = $state(true);
   inspectorOpen = $state(false);
+  inspectorTab = $state<InspectorTab>("overview");
+  inspectorExpanded = $state(false);
   activeView = $state<MainView>("session");
   settingsOpen = $state(false);
   settingsTab = $state<SettingsTab>("general");
   commandPaletteOpen = $state(false);
   density = $state<"comfortable" | "compact">(loadDensity());
 
-  /* Workspace & sessions */
+  /* Workspace, Git & sessions */
   workspaces = $state<string[]>([]);
   activeWorkspace = $state<string>("");
   gitBranch = $state<string | null>(null);
+  gitStatus = $state<GitStatusResult | null>(null);
+  worktrees = $state<GitWorktreeDto[]>([]);
   sessions = $state<SessionSummary[]>([]);
   activeSessionId = $state<string | null>(null);
   pinnedSessionIds = $state<string[]>(loadPinned());
-  draftMode = $state<SessionMode>("direct");
+  draftMode = $state<"auto" | "plan">("auto");
+  draftProfile = $state<string | null>(null);
+  autonomy = $state<AutonomyLevel>("ask");
+  policyRulesCount = $state<number>(0);
   attachedFiles = $state<string[]>([]);
 
-  /* Timeline & turn state */
+  /* Timeline, diffs, checkpoints & turn state */
   timelines = $state<Record<string, TimelineItem[]>>({});
   activeTurns = $state<Record<string, string | null>>({});
+  agentTasks = $state<Record<string, TaskUpdatedData>>({});
   contextUsage = $state<Record<string, ContextUsageData>>({});
+  sessionDiffs = $state<Record<string, SessionDiffResult>>({});
+  sessionCheckpoints = $state<Record<string, CheckpointSummary[]>>({});
 
-  /* Telemetry, models, skills, MCP */
+  /* Telemetry, models, runtimes, providers, skills, MCP */
   hwSnapshot = $state<HardwareSnapshot | null>(null);
   hwTelemetry = $state<HardwareTelemetry | null>(null);
   runtimeStatus = $state<RuntimeStatusResult | null>(null);
+  runtimeLogs = $state<string[]>([]);
   runtimes = $state<RuntimeDescriptorDto[]>([]);
   installedModels = $state<InstalledModelDto[]>([]);
   recommendedModels = $state<ModelRecommendationDto[]>([]);
+  downloads = $state<Record<string, DownloadStatusDto>>({});
   providers = $state<ProviderEndpointDto[]>([]);
+  routingPolicy = $state<RoutingPolicyDto>("prefer_local");
   skills = $state<SkillPointerDto[]>([]);
   mcpServers = $state<McpServerDto[]>([]);
   doctorResult = $state<DaemonDoctorResult | null>(null);
@@ -140,9 +196,14 @@ class AxvelStore {
 
   workspaceSessions = $derived.by(() => {
     if (!this.activeWorkspace) return this.sessions;
-    return this.sessions.filter(
-      (s) => normalizePath(s.workspace_root) === normalizePath(this.activeWorkspace),
-    );
+    const validRoots = new Set<string>([normalizePath(this.activeWorkspace)]);
+    if (this.gitStatus?.repo_root) {
+      validRoots.add(normalizePath(this.gitStatus.repo_root));
+    }
+    for (const wt of this.worktrees) {
+      validRoots.add(normalizePath(wt.path));
+    }
+    return this.sessions.filter((s) => validRoots.has(normalizePath(s.workspace_root)));
   });
 
   activeSessions = $derived.by(() => {
@@ -150,7 +211,8 @@ class AxvelStore {
       (s) =>
         s.id === this.activeSessionId ||
         this.pinnedSessionIds.includes(s.id) ||
-        Boolean(this.activeTurns[s.id]),
+        Boolean(this.activeTurns[s.id]) ||
+        this.sessionStatus(s.id) === "approval",
     );
   });
 
@@ -172,6 +234,16 @@ class AxvelStore {
   activeContextUsage = $derived.by(() => {
     if (!this.activeSessionId) return null;
     return this.contextUsage[this.activeSessionId] ?? null;
+  });
+
+  activeSessionDiff = $derived.by<SessionDiffResult | null>(() => {
+    if (!this.activeSessionId) return null;
+    return this.sessionDiffs[this.activeSessionId] ?? null;
+  });
+
+  activeCheckpoints = $derived.by<CheckpointSummary[]>(() => {
+    if (!this.activeSessionId) return [];
+    return this.sessionCheckpoints[this.activeSessionId] ?? [];
   });
 
   pendingApprovalCount = $derived.by(() => {
@@ -199,19 +271,142 @@ class AxvelStore {
     return entries.sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 30);
   });
 
+  downloadList = $derived.by<DownloadStatusDto[]>(() => Object.values(this.downloads));
+
+  backgroundTasks = $derived.by<BackgroundTaskEntry[]>(() => {
+    const tasks: BackgroundTaskEntry[] = [];
+    for (const dl of Object.values(this.downloads)) {
+      const pct =
+        dl.total_bytes && dl.total_bytes > 0
+          ? Math.min(100, Math.round((dl.bytes_done / dl.total_bytes) * 100))
+          : null;
+      tasks.push({
+        id: `dl_${dl.download_id}`,
+        kind: "download",
+        title: `Download ${dl.file}`,
+        status: dl.status === "failed" ? "error" : dl.status === "completed" ? "ok" : "running",
+        detail:
+          dl.status === "downloading" && pct !== null
+            ? `${pct}% · ${formatBytes(dl.bytes_done)} / ${formatBytes(dl.total_bytes ?? 0)}`
+            : (dl.error ?? dl.status),
+        progressPct: dl.status === "downloading" ? pct : null,
+        cancellableId: dl.status === "downloading" ? dl.download_id : undefined,
+        ts: new Date().toISOString(),
+      });
+    }
+
+    if (this.runtimeStatus && this.runtimeStatus.state !== "stopped") {
+      tasks.push({
+        id: "runtime_sidecar",
+        kind: "runtime",
+        title: `Runtime ${this.runtimeStatus.active_runtime_id ?? "sidecar"}`,
+        status:
+          this.runtimeStatus.state === "failed"
+            ? "error"
+            : this.runtimeStatus.state === "ready"
+              ? "ok"
+              : "running",
+        detail:
+          this.runtimeStatus.active_model_id ??
+          this.runtimeStatus.base_url ??
+          this.runtimeStatus.state,
+        ts: new Date().toISOString(),
+      });
+    }
+
+    for (const [sid, turnId] of Object.entries(this.activeTurns)) {
+      if (!turnId) continue;
+      const agentTask = this.agentTasks[sid];
+      const sess = this.sessions.find((s) => s.id === sid);
+      tasks.push({
+        id: `turn_${sid}`,
+        kind: "agent",
+        title: sess?.title ?? "Agent turn",
+        status: "running",
+        detail: agentTask ? `${agentTask.role} (${agentTask.phase})` : "Running turn",
+        ts: new Date().toISOString(),
+      });
+    }
+
+    for (const run of this.toolRuns) {
+      tasks.push({
+        id: `tool_${run.callId}`,
+        kind: "tool",
+        title: run.name,
+        status: run.status,
+        detail: run.summary,
+        ts: run.ts,
+      });
+    }
+
+    return tasks.slice(0, 40);
+  });
+
+  modelOptions = $derived.by(() => {
+    const out: { spec: string; label: string; providerId: string; isLocal: boolean }[] = [];
+    for (const p of this.providers) {
+      const names =
+        p.models.length > 0 ? p.models : p.default_model ? [p.default_model] : ["default"];
+      for (const m of names) {
+        out.push({
+          spec: `${p.id}::${m}`,
+          label: `${m}`,
+          providerId: p.id,
+          isLocal: p.is_local,
+        });
+      }
+    }
+    return out;
+  });
+
+  selectedProfile = $derived.by(() => this.activeSession?.profile ?? this.draftProfile);
+
+  roleMapping = $derived.by<{ planner: string; executor: string }>(() => {
+    if (typeof this.routingPolicy === "object" && "role_map" in this.routingPolicy) {
+      return {
+        planner: this.routingPolicy.role_map.planner ?? "",
+        executor:
+          this.routingPolicy.role_map.executor ?? this.routingPolicy.role_map.coder ?? "",
+      };
+    }
+    return { planner: "", executor: "" };
+  });
+
   activeModelLabel = $derived.by(() => {
+    const prof = this.selectedProfile;
+    if (prof === "orchestrator") {
+      return "Orchestrator";
+    }
+    if (prof) {
+      const parts = prof.split("::");
+      return parts.length === 2 ? parts[1] : prof;
+    }
+    if (typeof this.routingPolicy === "object" && "role_map" in this.routingPolicy) {
+      return "Orchestrator";
+    }
     const healthy = this.providers.find((p) => p.healthy) ?? this.providers[0];
     if (healthy) {
       return healthy.default_model ?? healthy.models[0] ?? healthy.id;
     }
     if (this.runtimeStatus?.state === "ready") {
-      return "local-runtime";
+      return this.runtimeStatus.active_model_id ?? "local-runtime";
     }
     if (this.installedModels.length > 0) {
       return this.installedModels[0].file;
     }
     return "No model";
   });
+
+  sessionStatus(sessionId: string): "approval" | "running" | "idle" {
+    const items = this.timelines[sessionId] ?? [];
+    if (items.some((i) => i.kind === "approval" && !i.resolution)) {
+      return "approval";
+    }
+    if (this.activeTurns[sessionId]) {
+      return "running";
+    }
+    return "idle";
+  }
 
   async init(): Promise<void> {
     if (this.initialized) return;
@@ -224,7 +419,7 @@ class AxvelStore {
       if (!this.activeWorkspace && defaultWs) {
         this.activeWorkspace = defaultWs;
         this.addWorkspace(defaultWs);
-        void this.refreshGitBranch(defaultWs);
+        void this.refreshGitState(defaultWs);
       }
 
       let status = await getDaemonStatus();
@@ -246,6 +441,9 @@ class AxvelStore {
       this.refreshTimer = setInterval(() => {
         if (this.connection.connected) {
           void this.refreshTelemetry();
+          if (this.activeWorkspace) {
+            void this.refreshGitState(this.activeWorkspace);
+          }
         }
       }, 5000);
     }
@@ -264,12 +462,44 @@ class AxvelStore {
 
   toggleInspector(): void {
     this.inspectorOpen = !this.inspectorOpen;
+    if (this.inspectorOpen && this.activeSessionId) {
+      void this.refreshSessionDiff();
+      void this.refreshCheckpoints();
+    }
+  }
+
+  toggleInspectorExpanded(): void {
+    this.inspectorExpanded = !this.inspectorExpanded;
+  }
+
+  openDiffReview(): void {
+    this.inspectorOpen = true;
+    this.inspectorTab = "diff";
+    if (this.activeSessionId) {
+      void this.refreshSessionDiff();
+    }
+  }
+
+  openCheckpoints(): void {
+    this.inspectorOpen = true;
+    this.inspectorTab = "checkpoints";
+    if (this.activeSessionId) {
+      void this.refreshCheckpoints();
+    }
   }
 
   openSkillsMcp(): void {
     this.activeView = "skills_mcp";
     if (this.connection.connected) {
       void this.refreshSkillsAndMcp();
+    }
+  }
+
+  openModelsRuntime(): void {
+    this.activeView = "models_runtime";
+    if (this.connection.connected) {
+      void this.refreshModelsAndRuntime();
+      void this.refreshRuntimeLogs();
     }
   }
 
@@ -282,6 +512,8 @@ class AxvelStore {
     this.settingsOpen = true;
     if (this.connection.connected) {
       void this.refreshModelsAndRuntime();
+      void this.refreshRuntimeLogs();
+      void this.refreshPolicy();
       void this.runDoctor();
     }
   }
@@ -344,21 +576,57 @@ class AxvelStore {
     await Promise.all([
       this.loadSessions(),
       this.refreshTelemetry(),
+      this.refreshPolicy(),
       this.refreshSkillsAndMcp(),
       this.refreshModelsAndRuntime(),
     ]);
+    if (this.activeWorkspace) {
+      await this.refreshGitState(this.activeWorkspace);
+    }
+    if (this.activeSessionId) {
+      await Promise.all([
+        this.loadSessionMessages(this.activeSessionId),
+        this.refreshSessionDiff(this.activeSessionId),
+        this.refreshCheckpoints(this.activeSessionId),
+      ]);
+    }
   }
 
   async refreshTelemetry(): Promise<void> {
     if (!this.connection.connected) return;
-    const [hw, rt, prov] = await Promise.allSettled([
+    const [hw, rt, prov, routing] = await Promise.allSettled([
       fetchHardwareSnapshot(),
       fetchRuntimeStatus(),
       fetchProviders(),
+      fetchProviderRouting(),
     ]);
     if (hw.status === "fulfilled") this.hwSnapshot = hw.value;
     if (rt.status === "fulfilled") this.runtimeStatus = rt.value;
     if (prov.status === "fulfilled") this.providers = prov.value;
+    if (routing.status === "fulfilled") this.routingPolicy = routing.value;
+  }
+
+  async refreshPolicy(): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      const res = await fetchPolicy();
+      this.autonomy = res.autonomy;
+      this.policyRulesCount = res.rules_count;
+    } catch {
+      // Ignore transient errors
+    }
+  }
+
+  async setAutonomy(level: AutonomyLevel): Promise<void> {
+    this.autonomy = level;
+    if (!this.connection.connected) return;
+    try {
+      const res = await setPolicy(level);
+      this.autonomy = res.autonomy;
+      this.policyRulesCount = res.rules_count;
+    } catch (err) {
+      this.globalError = formatErr(err);
+    }
   }
 
   async refreshSkillsAndMcp(): Promise<void> {
@@ -382,14 +650,155 @@ class AxvelStore {
 
   async refreshModelsAndRuntime(): Promise<void> {
     if (!this.connection.connected) return;
-    const [rtList, installed, rec] = await Promise.allSettled([
+    const [rtList, installed, rec, dls, routing, prov] = await Promise.allSettled([
       fetchRuntimeList(),
       fetchInstalledModels(),
       fetchModelRecommendations(),
+      fetchModelDownloads(),
+      fetchProviderRouting(),
+      fetchProviders(),
     ]);
     if (rtList.status === "fulfilled") this.runtimes = rtList.value;
     if (installed.status === "fulfilled") this.installedModels = installed.value;
     if (rec.status === "fulfilled") this.recommendedModels = rec.value;
+    if (routing.status === "fulfilled") this.routingPolicy = routing.value;
+    if (prov.status === "fulfilled") this.providers = prov.value;
+    if (dls.status === "fulfilled") {
+      const map: Record<string, DownloadStatusDto> = {};
+      for (const d of dls.value) {
+        map[d.download_id] = d;
+      }
+      this.downloads = map;
+    }
+  }
+
+  async refreshRuntimeLogs(): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      this.runtimeLogs = await fetchRuntimeLogs();
+    } catch {
+      // Ignore
+    }
+  }
+
+  async startLocalRuntime(params: {
+    id: string;
+    modelPath: string;
+    binaryPath?: string;
+    modelId?: string;
+    ctxSize?: number;
+    profile?: string;
+  }): Promise<void> {
+    this.globalError = null;
+    try {
+      this.runtimeStatus = await startRuntime(params);
+      await Promise.all([this.refreshTelemetry(), this.refreshRuntimeLogs()]);
+    } catch (err) {
+      this.globalError = formatErr(err);
+      await this.refreshRuntimeLogs();
+      throw err;
+    }
+  }
+
+  async stopLocalRuntime(): Promise<void> {
+    this.globalError = null;
+    await stopRuntime();
+    await Promise.all([this.refreshTelemetry(), this.refreshRuntimeLogs()]);
+  }
+
+  async restartLocalRuntime(): Promise<void> {
+    this.globalError = null;
+    this.runtimeStatus = await restartRuntime();
+    await Promise.all([this.refreshTelemetry(), this.refreshRuntimeLogs()]);
+  }
+
+  async startDownload(params: {
+    repo: string;
+    file: string;
+    id?: string;
+    quant?: string;
+  }): Promise<void> {
+    this.globalError = null;
+    const res = await startModelDownload(params);
+    this.downloads = {
+      ...this.downloads,
+      [res.download_id]: {
+        download_id: res.download_id,
+        repo: params.repo,
+        file: params.file,
+        dest_path: res.dest_path,
+        bytes_done: 0,
+        total_bytes: null,
+        rate: 0,
+        status: res.status,
+        error: null,
+      },
+    };
+  }
+
+  async cancelDownload(downloadId: string): Promise<void> {
+    await cancelModelDownload(downloadId);
+    const cur = this.downloads[downloadId];
+    if (cur) {
+      this.downloads = {
+        ...this.downloads,
+        [downloadId]: { ...cur, status: "cancelled" },
+      };
+    }
+  }
+
+  async saveProvider(params: {
+    id: string;
+    kind: string;
+    baseUrl?: string;
+    apiKey?: string;
+    isLocal: boolean;
+    defaultModel?: string;
+    models: string[];
+  }): Promise<ProviderEndpointDto> {
+    const ep = await upsertProvider(params);
+    await this.refreshTelemetry();
+    return ep;
+  }
+
+  async deleteProvider(id: string): Promise<void> {
+    await removeProvider(id);
+    await this.refreshTelemetry();
+  }
+
+  async probeProvider(id: string): Promise<ProviderTestResult> {
+    const res = await testProvider(id);
+    await this.refreshTelemetry();
+    return res;
+  }
+
+  async updateRoutingPolicy(policy: RoutingPolicyDto): Promise<void> {
+    await setProviderRouting(policy);
+    this.routingPolicy = policy;
+  }
+
+  async saveRoleMapping(planner: string, executor: string): Promise<void> {
+    const role_map: Record<string, string> = {};
+    if (planner.trim()) role_map.planner = planner.trim();
+    if (executor.trim()) {
+      role_map.executor = executor.trim();
+      role_map.coder = executor.trim();
+    }
+    const policy: RoutingPolicyDto =
+      Object.keys(role_map).length > 0 ? { role_map } : "prefer_local";
+    await this.updateRoutingPolicy(policy);
+  }
+
+  async setSessionProfile(profile: string | null): Promise<void> {
+    this.draftProfile = profile;
+    const current = this.activeSession;
+    if (!current || !this.connection.connected) return;
+    const updated = await updateSession({
+      sessionId: current.id,
+      profile: profile ?? undefined,
+      clearProfile: !profile,
+    });
+    this.sessions = this.sessions.map((s) => (s.id === updated.id ? updated : s));
   }
 
   async runDoctor(): Promise<void> {
@@ -401,8 +810,141 @@ class AxvelStore {
     }
   }
 
-  async refreshGitBranch(path: string): Promise<void> {
+  async refreshGitState(path: string): Promise<void> {
+    if (!path) return;
+    if (this.connection.connected) {
+      try {
+        const status = await fetchGitStatus(path);
+        this.gitStatus = status;
+        this.gitBranch = status.branch ?? null;
+        if (status.is_repo) {
+          this.worktrees = await fetchGitWorktrees(path).catch(() => []);
+        } else {
+          this.worktrees = [];
+        }
+        return;
+      } catch {
+        // Fallback to local branch read
+      }
+    }
     this.gitBranch = await getWorkspaceGitBranch(path).catch(() => null);
+  }
+
+  async createAndAttachWorktree(branch: string, baseRef?: string): Promise<void> {
+    if (!this.connection.connected || !this.activeWorkspace) return;
+    const res = await createGitWorktree({
+      workspace: this.activeWorkspace,
+      branch,
+      baseRef,
+      sessionId: this.activeSessionId ?? undefined,
+    });
+    if (res.session) {
+      this.sessions = this.sessions.map((s) => (s.id === res.session?.id ? res.session : s));
+    }
+    this.addWorkspace(res.worktree.path);
+    this.activeWorkspace = res.worktree.path;
+    await this.refreshGitState(res.worktree.path);
+  }
+
+  async attachExistingWorktree(worktreePath: string): Promise<void> {
+    this.addWorkspace(worktreePath);
+    if (this.activeSessionId && this.connection.connected) {
+      const updated = await attachGitWorktree(this.activeSessionId, worktreePath);
+      this.sessions = this.sessions.map((s) => (s.id === updated.id ? updated : s));
+    }
+    this.activeWorkspace = worktreePath;
+    await this.refreshGitState(worktreePath);
+  }
+
+  async cleanWorktree(worktreePath: string, force = false): Promise<void> {
+    if (!this.connection.connected || !this.activeWorkspace) return;
+    const base = this.gitStatus?.repo_root ?? this.activeWorkspace;
+    await removeGitWorktree(base, worktreePath, force);
+    if (normalizePath(this.activeWorkspace) === normalizePath(worktreePath)) {
+      this.activeWorkspace = base;
+    }
+    await this.refreshGitState(this.activeWorkspace);
+  }
+
+  async refreshSessionDiff(sessionId?: string): Promise<void> {
+    const sid = sessionId ?? this.activeSessionId;
+    if (!sid || !this.connection.connected) return;
+    try {
+      const diff = await fetchCheckpointDiff({ sessionId: sid });
+      this.sessionDiffs = { ...this.sessionDiffs, [sid]: diff };
+    } catch {
+      // Ignore transient diff fetch errors
+    }
+  }
+
+  async refreshCheckpoints(sessionId?: string): Promise<void> {
+    const sid = sessionId ?? this.activeSessionId;
+    if (!sid || !this.connection.connected) return;
+    try {
+      const list = await fetchCheckpoints(sid);
+      this.sessionCheckpoints = { ...this.sessionCheckpoints, [sid]: list };
+    } catch {
+      // Ignore
+    }
+  }
+
+  async createManualCheckpoint(): Promise<void> {
+    if (!this.activeSessionId || !this.connection.connected) return;
+    await createCheckpoint(this.activeSessionId);
+    await this.refreshCheckpoints(this.activeSessionId);
+  }
+
+  async rewindSession(checkpointId: string, scope: RewindScope): Promise<void> {
+    if (!this.activeSessionId || !this.connection.connected) return;
+    const sid = this.activeSessionId;
+    await rewindTurn({ sessionId: sid, checkpointId, scope });
+    await Promise.all([
+      this.loadSessionMessages(sid, true),
+      this.refreshCheckpoints(sid),
+      this.refreshSessionDiff(sid),
+      this.refreshGitState(this.activeWorkspace),
+    ]);
+  }
+
+  async loadSessionMessages(sessionId: string, force = false): Promise<void> {
+    if (!this.connection.connected) return;
+    if (!force && (this.timelines[sessionId]?.length ?? 0) > 0) return;
+    try {
+      const rows = await fetchSessionMessages(sessionId);
+      const items: TimelineItem[] = [];
+      for (const row of rows) {
+        const parts = row.content?.parts ?? [];
+        const text = parts
+          .filter((p) => p.type === "text" && typeof p.text === "string")
+          .map((p) => p.text ?? "")
+          .join("\n");
+        if (row.role === "user") {
+          if (text.trim()) {
+            items.push({
+              kind: "user",
+              id: `msg_${row.seq}`,
+              text,
+              ts: new Date().toISOString(),
+            });
+          }
+        } else if (row.role === "assistant") {
+          if (text.trim()) {
+            items.push({
+              kind: "assistant",
+              id: `msg_${row.seq}`,
+              turnId: row.turn_id ?? undefined,
+              text,
+              reasoning: "",
+              streaming: false,
+              ts: new Date().toISOString(),
+            });
+          }
+        }
+      }
+      this.timelines = { ...this.timelines, [sessionId]: items };
+    } catch {
+      // Ignore
+    }
   }
 
   async loadSessions(): Promise<void> {
@@ -416,7 +958,7 @@ class AxvelStore {
 
     if (!this.activeWorkspace && list.length > 0) {
       this.activeWorkspace = list[0].workspace_root;
-      void this.refreshGitBranch(this.activeWorkspace);
+      void this.refreshGitState(this.activeWorkspace);
     }
 
     if (this.activeSessionId && !list.some((s) => s.id === this.activeSessionId)) {
@@ -427,7 +969,7 @@ class AxvelStore {
       const match = this.workspaceSessions[0] ?? list[0] ?? null;
       if (match) {
         this.activeSessionId = match.id;
-        this.draftMode = match.mode === "plan" ? "plan" : "direct";
+        this.draftMode = toUiMode(match.mode);
       }
     }
   }
@@ -444,11 +986,14 @@ class AxvelStore {
   setActiveWorkspace(path: string): void {
     this.addWorkspace(path);
     this.activeWorkspace = path;
-    void this.refreshGitBranch(path);
+    void this.refreshGitState(path);
     const first = this.workspaceSessions[0] ?? null;
     this.activeSessionId = first ? first.id : null;
     if (first) {
-      this.draftMode = first.mode === "plan" ? "plan" : "direct";
+      this.draftMode = toUiMode(first.mode);
+      void this.loadSessionMessages(first.id);
+      void this.refreshSessionDiff(first.id);
+      void this.refreshCheckpoints(first.id);
     }
   }
 
@@ -476,8 +1021,11 @@ class AxvelStore {
     const found = this.sessions.find((s) => s.id === sessionId);
     if (found) {
       this.activeWorkspace = found.workspace_root;
-      void this.refreshGitBranch(found.workspace_root);
-      this.draftMode = found.mode === "plan" ? "plan" : "direct";
+      void this.refreshGitState(found.workspace_root);
+      this.draftMode = toUiMode(found.mode);
+      void this.loadSessionMessages(sessionId);
+      void this.refreshSessionDiff(sessionId);
+      void this.refreshCheckpoints(sessionId);
     }
   }
 
@@ -486,18 +1034,19 @@ class AxvelStore {
     const ws = this.activeWorkspace || (await getDefaultWorkspaceDir());
     this.addWorkspace(ws);
     this.activeWorkspace = ws;
-    void this.refreshGitBranch(ws);
+    void this.refreshGitState(ws);
 
     const chosenMode = mode ?? this.draftMode;
     const created = await createSession({
       workspace: ws,
       mode: chosenMode,
       title,
+      profile: this.draftProfile ?? undefined,
     });
     this.sessions = [created, ...this.sessions];
     this.activeSessionId = created.id;
     this.activeView = "session";
-    this.draftMode = created.mode === "plan" ? "plan" : "direct";
+    this.draftMode = toUiMode(created.mode);
     if (!this.timelines[created.id]) {
       this.timelines = { ...this.timelines, [created.id]: [] };
     }
@@ -522,24 +1071,21 @@ class AxvelStore {
       const fallback = this.workspaceSessions[0] ?? this.sessions[0] ?? null;
       this.activeSessionId = fallback ? fallback.id : null;
       if (fallback) {
-        this.draftMode = fallback.mode === "plan" ? "plan" : "direct";
+        this.draftMode = toUiMode(fallback.mode);
       }
     }
   }
 
-  async setMode(mode: "plan" | "direct"): Promise<void> {
+  async setMode(mode: "auto" | "plan"): Promise<void> {
     this.draftMode = mode;
     const current = this.activeSession;
-    if (!current || current.mode === mode) return;
+    if (!current || toUiMode(current.mode) === mode || !this.connection.connected) return;
 
-    const items = this.timelines[current.id] ?? [];
-    if (items.length === 0) {
-      await deleteSession(current.id).catch(() => false);
-      this.sessions = this.sessions.filter((s) => s.id !== current.id);
-      await this.createNewSession(mode);
-    } else {
-      await this.createNewSession(mode);
-    }
+    const updated = await updateSession({
+      sessionId: current.id,
+      mode,
+    });
+    this.sessions = this.sessions.map((s) => (s.id === updated.id ? updated : s));
   }
 
   async sendMessage(rawText: string): Promise<void> {
@@ -644,6 +1190,35 @@ class AxvelStore {
       return;
     }
 
+    if (ev.topic === "download.progress") {
+      const d = ev.data as DownloadProgressData;
+      const existing = this.downloads[d.download_id];
+      this.downloads = {
+        ...this.downloads,
+        [d.download_id]: {
+          download_id: d.download_id,
+          repo: d.repo || existing?.repo || "",
+          file: d.file || existing?.file || "",
+          dest_path: existing?.dest_path ?? "",
+          bytes_done: d.bytes,
+          total_bytes: d.total ?? existing?.total_bytes ?? null,
+          rate: d.rate,
+          status: d.status || "downloading",
+          error: d.error ?? null,
+        },
+      };
+      if (d.status === "completed") {
+        void this.refreshModelsAndRuntime();
+      }
+      return;
+    }
+
+    if (ev.topic === "runtime.log") {
+      const log = ev.data as RuntimeLogData;
+      this.runtimeLogs = [...this.runtimeLogs.slice(-499), log.line];
+      return;
+    }
+
     if (ev.topic === "runtime.state") {
       const data = ev.data as RuntimeStateData;
       this.runtimeStatus = {
@@ -653,6 +1228,9 @@ class AxvelStore {
           data.state === "ready" ? (data.detail ?? this.runtimeStatus?.base_url ?? null) : null,
         port: this.runtimeStatus?.port ?? null,
         effective_kv_profile: this.runtimeStatus?.effective_kv_profile ?? null,
+        active_runtime_id: data.runtime_id,
+        active_model_id: this.runtimeStatus?.active_model_id ?? null,
+        active_model_path: this.runtimeStatus?.active_model_path ?? null,
       };
       void this.refreshTelemetry();
       return;
@@ -666,6 +1244,15 @@ class AxvelStore {
         const data = ev.data as TurnStartedData;
         this.activeTurns = { ...this.activeTurns, [sessionId]: data.turn_id };
         this.ensureStreamingAssistant(sessionId, data.turn_id, ev.ts);
+        break;
+      }
+      case "task.updated": {
+        const data = ev.data as TaskUpdatedData;
+        this.agentTasks = { ...this.agentTasks, [sessionId]: data };
+        break;
+      }
+      case "checkpoint.created": {
+        void this.refreshCheckpoints(sessionId);
         break;
       }
       case "message.delta": {
@@ -723,6 +1310,9 @@ class AxvelStore {
                 }
               : prev,
           );
+          if (found.kind === "tool" && (found.name === "edit_file" || found.name === "write_file")) {
+            void this.refreshSessionDiff(sessionId);
+          }
         }
         break;
       }
@@ -749,12 +1339,23 @@ class AxvelStore {
       case "turn.completed": {
         this.finishStreamingAssistant(sessionId);
         this.activeTurns = { ...this.activeTurns, [sessionId]: null };
+        const nextTasks = { ...this.agentTasks };
+        delete nextTasks[sessionId];
+        this.agentTasks = nextTasks;
+        void this.refreshSessionDiff(sessionId);
+        void this.refreshCheckpoints(sessionId);
+        if (this.activeWorkspace) {
+          void this.refreshGitState(this.activeWorkspace);
+        }
         break;
       }
       case "turn.failed": {
         const data = ev.data as TurnFailedData;
         this.finishStreamingAssistant(sessionId);
         this.activeTurns = { ...this.activeTurns, [sessionId]: null };
+        const nextTasks = { ...this.agentTasks };
+        delete nextTasks[sessionId];
+        this.agentTasks = nextTasks;
         this.appendTimelineItem(sessionId, {
           kind: "notice",
           id: uid("fail"),
@@ -762,6 +1363,7 @@ class AxvelStore {
           message: data.cancelled ? "Turn cancelled." : data.error,
           ts: ev.ts,
         });
+        void this.refreshSessionDiff(sessionId);
         break;
       }
       default:
@@ -849,6 +1451,13 @@ class AxvelStore {
 
 function normalizePath(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
 }
 
 function formatErr(err: unknown): string {

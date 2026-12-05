@@ -18,5 +18,5 @@ pub use paths::AxvelPaths;
 pub use rusqlite;
 pub use store::{
     ApprovalRecord, BlobRecord, CheckpointRecord, CompactionRecord, InstalledModelRecord,
-    MessageRecord, Store, ToolCallRecord, TurnRecord, WorkspaceRecord,
+    MessageRecord, Store, StoredEndpointRecord, ToolCallRecord, TurnRecord, WorkspaceRecord,
 };

@@ -185,6 +185,25 @@ pub struct InstalledModelRecord {
     pub meta_json: Value,
 }
 
+/// Stored inference provider endpoint entry (`endpoints` table).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEndpointRecord {
+    /// Stable provider identifier.
+    pub id: String,
+    /// Protocol kind (`"open_ai_compat"`, `"anthropic"`, `"gemini"`).
+    pub kind: String,
+    /// Base URL.
+    pub base_url: String,
+    /// Optional secret key reference stored in `SecretStore` (never the raw API key).
+    pub key_ref: Option<String>,
+    /// JSON-serialized list of advertised/configured model identifiers.
+    pub models_json: Value,
+    /// JSON-serialized routing/endpoint metadata (`is_local`, `default_model`, etc.).
+    pub routing_json: Value,
+    /// Optional health snapshot JSON.
+    pub health_json: Option<Value>,
+}
+
 enum DbCmd {
     SchemaVersion(oneshot::Sender<Result<usize, CoreError>>),
     UpsertWorkspace {
@@ -209,6 +228,17 @@ enum DbCmd {
     RenameSession {
         id: SessionId,
         title: String,
+        reply: oneshot::Sender<Result<SessionSummary, CoreError>>,
+    },
+    UpdateSession {
+        id: SessionId,
+        mode: Option<SessionMode>,
+        profile: Option<Option<String>>,
+        reply: oneshot::Sender<Result<SessionSummary, CoreError>>,
+    },
+    UpdateSessionWorkspace {
+        id: SessionId,
+        workspace: PathBuf,
         reply: oneshot::Sender<Result<SessionSummary, CoreError>>,
     },
     DeleteSession {
@@ -340,6 +370,24 @@ enum DbCmd {
     ListInstalledModels {
         reply: oneshot::Sender<Result<Vec<InstalledModelRecord>, CoreError>>,
     },
+    UpsertEndpoint {
+        record: StoredEndpointRecord,
+        reply: oneshot::Sender<Result<StoredEndpointRecord, CoreError>>,
+    },
+    ListEndpoints {
+        reply: oneshot::Sender<Result<Vec<StoredEndpointRecord>, CoreError>>,
+    },
+    DeleteEndpoint {
+        id: String,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
+    },
+    SaveRoutingPolicy {
+        policy_json: Value,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    LoadRoutingPolicy {
+        reply: oneshot::Sender<Result<Option<Value>, CoreError>>,
+    },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -416,6 +464,21 @@ impl Store {
                         }
                         DbCmd::RenameSession { id, title, reply } => {
                             let _ = reply.send(rename_session(&conn, &id, &title));
+                        }
+                        DbCmd::UpdateSession {
+                            id,
+                            mode,
+                            profile,
+                            reply,
+                        } => {
+                            let _ = reply.send(update_session(&conn, &id, mode, profile));
+                        }
+                        DbCmd::UpdateSessionWorkspace {
+                            id,
+                            workspace,
+                            reply,
+                        } => {
+                            let _ = reply.send(update_session_workspace(&conn, &id, &workspace));
                         }
                         DbCmd::DeleteSession { id, reply } => {
                             let _ = reply.send(delete_session(&conn, &id));
@@ -606,6 +669,21 @@ impl Store {
                         DbCmd::ListInstalledModels { reply } => {
                             let _ = reply.send(list_installed_models(&conn));
                         }
+                        DbCmd::UpsertEndpoint { record, reply } => {
+                            let _ = reply.send(upsert_endpoint(&conn, record));
+                        }
+                        DbCmd::ListEndpoints { reply } => {
+                            let _ = reply.send(list_endpoints(&conn));
+                        }
+                        DbCmd::DeleteEndpoint { id, reply } => {
+                            let _ = reply.send(delete_endpoint(&conn, &id));
+                        }
+                        DbCmd::SaveRoutingPolicy { policy_json, reply } => {
+                            let _ = reply.send(save_routing_policy(&conn, policy_json));
+                        }
+                        DbCmd::LoadRoutingPolicy { reply } => {
+                            let _ = reply.send(load_routing_policy(&conn));
+                        }
                         DbCmd::Shutdown(reply) => {
                             let _ = reply.send(());
                             break;
@@ -692,6 +770,39 @@ impl Store {
         let title = title.into();
         self.call(|reply| DbCmd::RenameSession { id, title, reply })
             .await
+    }
+
+    /// Update an existing session's mode and/or profile.
+    pub async fn update_session(
+        &self,
+        id: &SessionId,
+        mode: Option<SessionMode>,
+        profile: Option<Option<String>>,
+    ) -> Result<SessionSummary, CoreError> {
+        let id = id.clone();
+        self.call(|reply| DbCmd::UpdateSession {
+            id,
+            mode,
+            profile,
+            reply,
+        })
+        .await
+    }
+
+    /// Rebind an existing session to a different workspace/worktree root.
+    pub async fn update_session_workspace(
+        &self,
+        id: &SessionId,
+        workspace: &Path,
+    ) -> Result<SessionSummary, CoreError> {
+        let id = id.clone();
+        let workspace = workspace.to_path_buf();
+        self.call(|reply| DbCmd::UpdateSessionWorkspace {
+            id,
+            workspace,
+            reply,
+        })
+        .await
     }
 
     /// Delete a session by ID. Returns `true` if a row was removed.
@@ -1021,6 +1132,37 @@ impl Store {
             .await
     }
 
+    /// Insert or update a persisted provider endpoint record.
+    pub async fn upsert_endpoint(
+        &self,
+        record: StoredEndpointRecord,
+    ) -> Result<StoredEndpointRecord, CoreError> {
+        self.call(|reply| DbCmd::UpsertEndpoint { record, reply })
+            .await
+    }
+
+    /// List all persisted provider endpoint records (excluding internal routing sentinel).
+    pub async fn list_endpoints(&self) -> Result<Vec<StoredEndpointRecord>, CoreError> {
+        self.call(|reply| DbCmd::ListEndpoints { reply }).await
+    }
+
+    /// Delete a persisted provider endpoint record. Returns `true` if removed.
+    pub async fn delete_endpoint(&self, id: impl Into<String>) -> Result<bool, CoreError> {
+        let id = id.into();
+        self.call(|reply| DbCmd::DeleteEndpoint { id, reply }).await
+    }
+
+    /// Persist the serialized `RoutingPolicy` JSON in SQLite.
+    pub async fn save_routing_policy(&self, policy_json: Value) -> Result<(), CoreError> {
+        self.call(|reply| DbCmd::SaveRoutingPolicy { policy_json, reply })
+            .await
+    }
+
+    /// Load the persisted `RoutingPolicy` JSON if set.
+    pub async fn load_routing_policy(&self) -> Result<Option<Value>, CoreError> {
+        self.call(|reply| DbCmd::LoadRoutingPolicy { reply }).await
+    }
+
     /// Gracefully flush and stop the SQLite actor thread.
     pub async fn shutdown(&self) {
         let (tx, rx) = oneshot::channel();
@@ -1186,6 +1328,43 @@ fn rename_session(
     let changed = conn.execute(
         "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
         params![title, now, id.as_str()],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::NotFound(format!("session {id}")));
+    }
+    get_session(conn, id)
+}
+
+fn update_session(
+    conn: &Connection,
+    id: &SessionId,
+    mode: Option<SessionMode>,
+    profile: Option<Option<String>>,
+) -> Result<SessionSummary, CoreError> {
+    let current = get_session(conn, id)?;
+    let next_mode = mode.unwrap_or(current.mode);
+    let next_profile = match profile {
+        Some(p) => p,
+        None => current.profile,
+    };
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE sessions SET mode = ?1, profile = ?2, updated_at = ?3 WHERE id = ?4",
+        params![mode_to_str(next_mode), next_profile, now, id.as_str()],
+    )?;
+    get_session(conn, id)
+}
+
+fn update_session_workspace(
+    conn: &Connection,
+    id: &SessionId,
+    workspace: &Path,
+) -> Result<SessionSummary, CoreError> {
+    let ws = upsert_workspace(conn, workspace)?;
+    let now = Utc::now().to_rfc3339();
+    let changed = conn.execute(
+        "UPDATE sessions SET workspace_id = ?1, updated_at = ?2 WHERE id = ?3",
+        params![ws.id.as_str(), now, id.as_str()],
     )?;
     if changed == 0 {
         return Err(CoreError::NotFound(format!("session {id}")));
@@ -1378,6 +1557,7 @@ fn parse_ts(raw: &str) -> Result<DateTime<Utc>, CoreError> {
 
 fn mode_to_str(mode: SessionMode) -> &'static str {
     match mode {
+        SessionMode::Auto => "auto",
         SessionMode::Plan => "plan",
         SessionMode::Direct => "direct",
         SessionMode::Orchestrate => "orchestrate",
@@ -1386,6 +1566,7 @@ fn mode_to_str(mode: SessionMode) -> &'static str {
 
 fn str_to_mode(raw: &str) -> Result<SessionMode, CoreError> {
     match raw {
+        "auto" => Ok(SessionMode::Auto),
         "plan" => Ok(SessionMode::Plan),
         "direct" => Ok(SessionMode::Direct),
         "orchestrate" => Ok(SessionMode::Orchestrate),
@@ -2001,4 +2182,112 @@ fn list_installed_models(conn: &Connection) -> Result<Vec<InstalledModelRecord>,
         });
     }
     Ok(out)
+}
+
+const ROUTING_SENTINEL_ID: &str = "__routing__";
+
+fn upsert_endpoint(
+    conn: &Connection,
+    record: StoredEndpointRecord,
+) -> Result<StoredEndpointRecord, CoreError> {
+    let models_str = serde_json::to_string(&record.models_json)?;
+    let routing_str = serde_json::to_string(&record.routing_json)?;
+    let health_str = record
+        .health_json
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    conn.execute(
+        "INSERT INTO endpoints (id, kind, base_url, key_ref, models_json, routing_json, health_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            base_url = excluded.base_url,
+            key_ref = excluded.key_ref,
+            models_json = excluded.models_json,
+            routing_json = excluded.routing_json,
+            health_json = excluded.health_json",
+        params![
+            record.id,
+            record.kind,
+            record.base_url,
+            record.key_ref,
+            models_str,
+            routing_str,
+            health_str
+        ],
+    )?;
+    Ok(record)
+}
+
+fn list_endpoints(conn: &Connection) -> Result<Vec<StoredEndpointRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, base_url, key_ref, models_json, routing_json, health_json
+         FROM endpoints WHERE id != ?1 ORDER BY rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![ROUTING_SENTINEL_ID], |r| {
+        let id: String = r.get(0)?;
+        let kind: String = r.get(1)?;
+        let base_url: String = r.get(2)?;
+        let key_ref: Option<String> = r.get(3)?;
+        let models_raw: String = r.get(4)?;
+        let routing_raw: String = r.get(5)?;
+        let health_raw: Option<String> = r.get(6)?;
+        Ok((
+            id,
+            kind,
+            base_url,
+            key_ref,
+            models_raw,
+            routing_raw,
+            health_raw,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (id, kind, base_url, key_ref, models_raw, routing_raw, health_raw) = item?;
+        out.push(StoredEndpointRecord {
+            id,
+            kind,
+            base_url,
+            key_ref,
+            models_json: serde_json::from_str(&models_raw)?,
+            routing_json: serde_json::from_str(&routing_raw)?,
+            health_json: health_raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
+        });
+    }
+    Ok(out)
+}
+
+fn delete_endpoint(conn: &Connection, id: &str) -> Result<bool, CoreError> {
+    let changed = conn.execute("DELETE FROM endpoints WHERE id = ?1", params![id])?;
+    Ok(changed > 0)
+}
+
+fn save_routing_policy(conn: &Connection, policy_json: Value) -> Result<(), CoreError> {
+    let routing_str = serde_json::to_string(&policy_json)?;
+    conn.execute(
+        "INSERT INTO endpoints (id, kind, base_url, key_ref, models_json, routing_json, health_json)
+         VALUES (?1, 'system', '', NULL, '[]', ?2, NULL)
+         ON CONFLICT(id) DO UPDATE SET routing_json = excluded.routing_json",
+        params![ROUTING_SENTINEL_ID, routing_str],
+    )?;
+    Ok(())
+}
+
+fn load_routing_policy(conn: &Connection) -> Result<Option<Value>, CoreError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT routing_json FROM endpoints WHERE id = ?1",
+            params![ROUTING_SENTINEL_ID],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(CoreError::from)
 }

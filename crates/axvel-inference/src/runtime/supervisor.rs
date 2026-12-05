@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::runtime::adapter::{
@@ -122,6 +123,8 @@ pub struct RuntimeSupervisor {
     state: Arc<Mutex<RuntimeState>>,
     logs: Arc<Mutex<LogRingBuffer>>,
     running: Option<RunningSidecar>,
+    last_spec: Option<RuntimeLaunchSpec>,
+    log_tx: Option<mpsc::UnboundedSender<(String, String)>>,
     client: reqwest::Client,
     health_timeout: Duration,
     restart_policy: RestartPolicy,
@@ -141,6 +144,8 @@ impl RuntimeSupervisor {
             state: Arc::new(Mutex::new(RuntimeState::Stopped)),
             logs: Arc::new(Mutex::new(LogRingBuffer::new(max_log_lines))),
             running: None,
+            last_spec: None,
+            log_tx: None,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
                 .build()
@@ -148,6 +153,13 @@ impl RuntimeSupervisor {
             health_timeout: Duration::from_secs(30),
             restart_policy: RestartPolicy::default(),
         }
+    }
+
+    /// Attach a channel sink receiving `(runtime_id, line)` for every captured log line.
+    #[must_use]
+    pub fn with_log_sink(mut self, log_tx: mpsc::UnboundedSender<(String, String)>) -> Self {
+        self.log_tx = Some(log_tx);
+        self
     }
 
     /// Override the startup health-check timeout.
@@ -189,6 +201,18 @@ impl RuntimeSupervisor {
     #[must_use]
     pub fn port(&self) -> Option<u16> {
         self.running.as_ref().map(|r| r.spec.port)
+    }
+
+    /// Launch spec of the currently running sidecar, if started.
+    #[must_use]
+    pub fn active_spec(&self) -> Option<&RuntimeLaunchSpec> {
+        self.running.as_ref().map(|r| &r.spec)
+    }
+
+    /// Most recent launch spec configured on this supervisor (even if currently stopped).
+    #[must_use]
+    pub fn last_spec(&self) -> Option<&RuntimeLaunchSpec> {
+        self.last_spec.as_ref()
     }
 
     /// Start the sidecar using automatic `--help` capability probing for `LlamaServer`,
@@ -238,6 +262,7 @@ impl RuntimeSupervisor {
         kv_resolution: KvResolution,
     ) -> Result<String, RuntimeError> {
         self.stop().await;
+        self.last_spec = Some(spec.clone());
 
         let mut attempt: u32 = 0;
         loop {
@@ -292,10 +317,22 @@ impl RuntimeSupervisor {
         let guard = ProcessGuard::attach(&child)?;
 
         if let Some(stdout) = child.stdout.take() {
-            spawn_log_reader(stdout, Arc::clone(&self.logs), "stdout");
+            spawn_log_reader(
+                stdout,
+                Arc::clone(&self.logs),
+                "stdout",
+                spec.id.clone(),
+                self.log_tx.clone(),
+            );
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_log_reader(stderr, Arc::clone(&self.logs), "stderr");
+            spawn_log_reader(
+                stderr,
+                Arc::clone(&self.logs),
+                "stderr",
+                spec.id.clone(),
+                self.log_tx.clone(),
+            );
         }
 
         let health_url = health_endpoint_url(spec.kind, &spec.host, spec.port);
@@ -356,15 +393,24 @@ impl RuntimeSupervisor {
     }
 }
 
-fn spawn_log_reader<R>(reader: R, logs: Arc<Mutex<LogRingBuffer>>, stream_name: &'static str)
-where
+fn spawn_log_reader<R>(
+    reader: R,
+    logs: Arc<Mutex<LogRingBuffer>>,
+    stream_name: &'static str,
+    runtime_id: String,
+    log_tx: Option<mpsc::UnboundedSender<(String, String)>>,
+) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            let formatted = format!("[{stream_name}] {line}");
             if let Ok(mut buf) = logs.lock() {
-                buf.push(format!("[{stream_name}] {line}"));
+                buf.push(formatted.clone());
+            }
+            if let Some(ref tx) = log_tx {
+                let _ = tx.send((runtime_id.clone(), formatted));
             }
         }
     });

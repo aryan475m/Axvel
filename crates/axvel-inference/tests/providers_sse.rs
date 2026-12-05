@@ -453,3 +453,63 @@ async fn mock_provider_cancellation_router_and_secret_store() {
     store.delete_secret("openai").expect("del");
     assert_eq!(store.get_secret("openai").expect("get deleted"), None);
 }
+
+#[test]
+fn role_map_endpoint_model_specs_and_profile_selection() {
+    let ep_a = Arc::new(MockProvider::new("ep-a", vec![]));
+    let ep_b = Arc::new(MockProvider::new("ep-b", vec![]));
+
+    let router = ProviderRouter::new(RoutingPolicy::PreferLocal);
+    router.upsert(
+        EndpointConfig {
+            id: "ep-a".into(),
+            kind: EndpointKind::Mock,
+            base_url: None,
+            key_ref: None,
+            is_local: true,
+            default_model: Some("default-a".into()),
+            models: vec!["default-a".into(), "planner-large".into()],
+        },
+        ep_a,
+    );
+    router.upsert(
+        EndpointConfig {
+            id: "ep-b".into(),
+            kind: EndpointKind::Mock,
+            base_url: None,
+            key_ref: None,
+            is_local: false,
+            default_model: Some("default-b".into()),
+            models: vec!["default-b".into(), "coder-fast".into()],
+        },
+        ep_b,
+    );
+
+    let mut roles = HashMap::new();
+    roles.insert("planner".to_owned(), "ep-a::planner-large".to_owned());
+    roles.insert("coder".to_owned(), "ep-b::coder-fast".to_owned());
+    router.set_policy(RoutingPolicy::RoleMap(roles));
+
+    assert!(router.has_distinct_roles("planner", "coder"));
+    assert!(router.has_distinct_roles("planner", "executor"));
+
+    let (p_plan, m_plan) = router
+        .select_with_profile(Some("orchestrator"), Some("planner"))
+        .expect("planner");
+    assert_eq!(p_plan.id(), "ep-a");
+    assert_eq!(m_plan, "planner-large");
+
+    // `executor` falls back to `coder` when `executor` isn't explicitly set.
+    let (p_exec, m_exec) = router
+        .select_with_profile(None, Some("executor"))
+        .expect("executor");
+    assert_eq!(p_exec.id(), "ep-b");
+    assert_eq!(m_exec, "coder-fast");
+
+    // Explicit `endpoint::model` profile overrides RoleMap.
+    let (p_ovr, m_ovr) = router
+        .select_with_profile(Some("ep-a::default-a"), Some("executor"))
+        .expect("explicit profile");
+    assert_eq!(p_ovr.id(), "ep-a");
+    assert_eq!(m_ovr, "default-a");
+}

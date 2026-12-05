@@ -32,6 +32,7 @@
 
   let breadcrumbPage = $derived.by(() => {
     if (store.activeView === "skills_mcp") return "Skills & MCP";
+    if (store.activeView === "models_runtime") return "Models & Runtime";
     return store.activeSession?.title ?? "New Session";
   });
 

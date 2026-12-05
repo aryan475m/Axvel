@@ -1,8 +1,14 @@
 <script lang="ts">
   import { store } from "../lib/store.svelte";
+  import type { AutonomyLevel } from "../lib/types";
 
   let draft = $state("");
   let textareaEl: HTMLTextAreaElement | undefined = $state();
+
+  let openMenu = $state<"workspace" | "branch" | "model" | null>(null);
+  let newWtBranch = $state("");
+  let wtBusy = $state(false);
+  let wtError = $state<string | null>(null);
 
   function shortWorkspaceName(path: string): string {
     const clean = path.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -26,6 +32,7 @@
     if ((!draft.trim() && store.attachedFiles.length === 0) || !store.connection.connected) {
       return;
     }
+    openMenu = null;
     const text = draft;
     draft = "";
     if (textareaEl) {
@@ -38,7 +45,64 @@
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void handleSubmit();
+    } else if (e.key === "Escape" && openMenu) {
+      openMenu = null;
     }
+  }
+
+  function toggleMenu(name: "workspace" | "branch" | "model"): void {
+    openMenu = openMenu === name ? null : name;
+    wtError = null;
+  }
+
+  async function handleCreateWorktree(): Promise<void> {
+    const branch = newWtBranch.trim();
+    if (!branch || wtBusy) return;
+    wtBusy = true;
+    wtError = null;
+    try {
+      await store.createAndAttachWorktree(branch);
+      newWtBranch = "";
+      openMenu = null;
+    } catch (err) {
+      wtError = err instanceof Error ? err.message : String(err);
+    } finally {
+      wtBusy = false;
+    }
+  }
+
+  async function handleAttachWorktree(path: string): Promise<void> {
+    if (wtBusy) return;
+    wtBusy = true;
+    wtError = null;
+    try {
+      await store.attachExistingWorktree(path);
+      openMenu = null;
+    } catch (err) {
+      wtError = err instanceof Error ? err.message : String(err);
+    } finally {
+      wtBusy = false;
+    }
+  }
+
+  async function handleCleanWorktree(path: string): Promise<void> {
+    if (wtBusy) return;
+    wtBusy = true;
+    wtError = null;
+    try {
+      await store.cleanWorktree(path, false);
+    } catch (err) {
+      wtError = err instanceof Error ? err.message : String(err);
+    } finally {
+      wtBusy = false;
+    }
+  }
+
+  function handleWindowClick(e: MouseEvent): void {
+    if (!openMenu) return;
+    const target = e.target as HTMLElement | null;
+    if (target && target.closest(".composer-wrapper")) return;
+    openMenu = null;
   }
 
   let daemonHostLabel = $derived.by(() => {
@@ -55,13 +119,41 @@
     return `${used.toLocaleString()} / ${u.limit.toLocaleString()} · ${pct}% KV`;
   });
 
+  let diffSummary = $derived(store.activeSessionDiff);
+  let dirtyCount = $derived.by(() => {
+    const gs = store.gitStatus;
+    if (!gs || !gs.is_repo) return 0;
+    return gs.staged_count + gs.modified_count + gs.untracked_count;
+  });
+
   let canSend = $derived(
     store.connection.connected && (draft.trim().length > 0 || store.attachedFiles.length > 0),
   );
 </script>
 
+<svelte:window onclick={handleWindowClick} />
+
 <div class="composer-dock">
   <div class="composer-wrapper">
+    {#if diffSummary && diffSummary.files.length > 0}
+      <div class="change-bar">
+        <div class="change-left mono">
+          <span class="change-files">
+            {diffSummary.files.length} {diffSummary.files.length === 1 ? "file" : "files"} changed
+          </span>
+          <span class="add">+{diffSummary.total_added}</span>
+          <span class="del">-{diffSummary.total_removed}</span>
+        </div>
+        <button
+          type="button"
+          class="review-btn"
+          onclick={() => store.openDiffReview()}
+        >
+          Review
+        </button>
+      </div>
+    {/if}
+
     <div class="context-bar">
       <div class="ctx-left">
         <span class="host-pill">
@@ -71,33 +163,156 @@
 
         <span class="ctx-sep" aria-hidden="true">·</span>
 
-        <button
-          type="button"
-          class="ctx-btn"
-          title={store.activeWorkspace || "Choose workspace folder"}
-          onclick={() => store.browseWorkspace()}
-        >
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path
-              d="M2 4.2C2 3.54 2.54 3 3.2 3H6.4L7.7 4.4H12.8C13.46 4.4 14 4.94 14 5.6V11.8C14 12.46 13.46 13 12.8 13H3.2C2.54 13 2 12.46 2 11.8V4.2Z"
-              stroke="currentColor"
-              stroke-width="1.25"
-            />
-          </svg>
-          <span class="mono">{shortWorkspaceName(store.activeWorkspace)}</span>
-        </button>
-
-        {#if store.gitBranch}
-          <span class="ctx-sep" aria-hidden="true">·</span>
-          <span class="branch-pill mono" title="Active Git branch">
-            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <circle cx="4.5" cy="3.5" r="1.5" stroke="currentColor" stroke-width="1.3" />
-              <circle cx="4.5" cy="12.5" r="1.5" stroke="currentColor" stroke-width="1.3" />
-              <circle cx="11.5" cy="6" r="1.5" stroke="currentColor" stroke-width="1.3" />
-              <path d="M4.5 5V11M4.5 10.5C4.5 8 11.5 9 11.5 7.5" stroke="currentColor" stroke-width="1.3" />
+        <div class="popover-anchor">
+          <button
+            type="button"
+            class="ctx-btn"
+            title={store.activeWorkspace || "Choose workspace folder"}
+            onclick={() => toggleMenu("workspace")}
+          >
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M2 4.2C2 3.54 2.54 3 3.2 3H6.4L7.7 4.4H12.8C13.46 4.4 14 4.94 14 5.6V11.8C14 12.46 13.46 13 12.8 13H3.2C2.54 13 2 12.46 2 11.8V4.2Z"
+                stroke="currentColor"
+                stroke-width="1.25"
+              />
             </svg>
-            <span>{store.gitBranch}</span>
-          </span>
+            <span class="mono">{shortWorkspaceName(store.activeWorkspace)}</span>
+            <span class="chevron">▾</span>
+          </button>
+
+          {#if openMenu === "workspace"}
+            <div class="popover-menu top">
+              <div class="pop-head">Workspaces</div>
+              {#each store.workspaces as ws (ws)}
+                <button
+                  type="button"
+                  class="pop-item mono"
+                  class:active={ws === store.activeWorkspace}
+                  title={ws}
+                  onclick={() => {
+                    store.setActiveWorkspace(ws);
+                    openMenu = null;
+                  }}
+                >
+                  <span class="pop-label">{shortWorkspaceName(ws)}</span>
+                  <span class="pop-sub">{ws}</span>
+                </button>
+              {/each}
+              <div class="pop-divider"></div>
+              <button
+                type="button"
+                class="pop-item"
+                onclick={() => {
+                  openMenu = null;
+                  void store.browseWorkspace();
+                }}
+              >
+                Open folder…
+              </button>
+            </div>
+          {/if}
+        </div>
+
+        {#if store.gitBranch || store.gitStatus?.is_repo}
+          <span class="ctx-sep" aria-hidden="true">·</span>
+
+          <div class="popover-anchor">
+            <button
+              type="button"
+              class="ctx-btn"
+              title="Git branch & worktree isolation"
+              onclick={() => toggleMenu("branch")}
+            >
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="4.5" cy="3.5" r="1.5" stroke="currentColor" stroke-width="1.3" />
+                <circle cx="4.5" cy="12.5" r="1.5" stroke="currentColor" stroke-width="1.3" />
+                <circle cx="11.5" cy="6" r="1.5" stroke="currentColor" stroke-width="1.3" />
+                <path d="M4.5 5V11M4.5 10.5C4.5 8 11.5 9 11.5 7.5" stroke="currentColor" stroke-width="1.3" />
+              </svg>
+              <span class="mono">{store.gitBranch ?? "HEAD"}</span>
+              {#if dirtyCount > 0}
+                <span class="dirty-dot" title="{dirtyCount} uncommitted change(s)"></span>
+              {/if}
+              {#if store.gitStatus?.is_worktree}
+                <span class="wt-chip mono">WT</span>
+              {/if}
+              <span class="chevron">▾</span>
+            </button>
+
+            {#if openMenu === "branch"}
+              <div class="popover-menu top wide">
+                <div class="pop-head">
+                  <span>Git &amp; Worktrees</span>
+                  {#if store.gitStatus?.dirty}
+                    <span class="dirty-summary mono">
+                      {store.gitStatus.staged_count}S · {store.gitStatus.modified_count}M · {store.gitStatus.untracked_count}U
+                    </span>
+                  {:else}
+                    <span class="dirty-summary mono">clean</span>
+                  {/if}
+                </div>
+
+                {#if wtError}
+                  <div class="pop-err mono">{wtError}</div>
+                {/if}
+
+                <div class="wt-list">
+                  {#each store.worktrees as wt (wt.path)}
+                    <div class="wt-row">
+                      <button
+                        type="button"
+                        class="wt-attach mono"
+                        disabled={wtBusy}
+                        onclick={() => handleAttachWorktree(wt.path)}
+                        title={wt.path}
+                      >
+                        <span class="wt-branch">{wt.branch ?? "detached"}</span>
+                        <span class="wt-tag">
+                          {wt.path === store.activeWorkspace ? "active" : wt.is_main ? "main" : "worktree"}
+                        </span>
+                      </button>
+                      {#if !wt.is_main}
+                        <button
+                          type="button"
+                          class="wt-del"
+                          title="Clean worktree"
+                          disabled={wtBusy}
+                          onclick={() => handleCleanWorktree(wt.path)}
+                        >
+                          ×
+                        </button>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+
+                <div class="pop-divider"></div>
+                <div class="wt-create">
+                  <input
+                    type="text"
+                    class="wt-input mono"
+                    bind:value={newWtBranch}
+                    placeholder="new-worktree-branch"
+                    onkeydown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleCreateWorktree();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    class="wt-create-btn"
+                    disabled={wtBusy || !newWtBranch.trim() || !store.connection.connected}
+                    onclick={() => handleCreateWorktree()}
+                  >
+                    {wtBusy ? "…" : "Isolate"}
+                  </button>
+                </div>
+              </div>
+            {/if}
+          </div>
         {/if}
       </div>
 
@@ -150,24 +365,76 @@
             </svg>
           </button>
 
-          <button
-            type="button"
-            class="model-pill"
-            title="Configure models & runtime"
-            onclick={() => store.openSettings("models")}
-          >
-            <span class="model-name">{store.activeModelLabel}</span>
-            <span class="chevron">▾</span>
-          </button>
+          <div class="popover-anchor">
+            <button
+              type="button"
+              class="model-pill"
+              title="Select Orchestrator or specific model"
+              onclick={() => toggleMenu("model")}
+            >
+              <span class="model-name">{store.activeModelLabel}</span>
+              <span class="chevron">▾</span>
+            </button>
+
+            {#if openMenu === "model"}
+              <div class="popover-menu top wide">
+                <div class="pop-head">Model &amp; Orchestrator</div>
+                <button
+                  type="button"
+                  class="pop-item"
+                  class:active={store.selectedProfile === "orchestrator" || !store.selectedProfile}
+                  onclick={() => {
+                    void store.setSessionProfile("orchestrator");
+                    openMenu = null;
+                  }}
+                >
+                  <span class="pop-label">Orchestrator (Role Map)</span>
+                  <span class="pop-sub mono">
+                    {store.roleMapping.planner || "auto"} → {store.roleMapping.executor || "auto"}
+                  </span>
+                </button>
+
+                {#if store.modelOptions.length > 0}
+                  <div class="pop-divider"></div>
+                  {#each store.modelOptions as opt (opt.spec)}
+                    <button
+                      type="button"
+                      class="pop-item mono"
+                      class:active={store.selectedProfile === opt.spec}
+                      onclick={() => {
+                        void store.setSessionProfile(opt.spec);
+                        openMenu = null;
+                      }}
+                    >
+                      <span class="pop-label">{opt.label}</span>
+                      <span class="pop-sub">{opt.providerId}</span>
+                    </button>
+                  {/each}
+                {/if}
+
+                <div class="pop-divider"></div>
+                <button
+                  type="button"
+                  class="pop-item"
+                  onclick={() => {
+                    openMenu = null;
+                    store.openSettings("models");
+                  }}
+                >
+                  Configure Models &amp; Role Map…
+                </button>
+              </div>
+            {/if}
+          </div>
 
           <div class="mode-switch" role="group" aria-label="Execution mode">
             <button
               type="button"
               class="mode-opt"
-              class:active={store.draftMode === "direct"}
-              onclick={() => store.setMode("direct")}
+              class:active={store.draftMode === "auto"}
+              onclick={() => store.setMode("auto")}
             >
-              Direct
+              Auto
             </button>
             <button
               type="button"
@@ -181,6 +448,19 @@
         </div>
 
         <div class="controls-right">
+          <select
+            class="autonomy-select mono"
+            aria-label="Autonomy policy"
+            title="Autonomy level: Ask, Auto-Edit, or Turbo"
+            value={store.autonomy}
+            onchange={(e) =>
+              void store.setAutonomy((e.currentTarget as HTMLSelectElement).value as AutonomyLevel)}
+          >
+            <option value="ask">Ask</option>
+            <option value="auto_edit">Auto-Edit</option>
+            <option value="turbo">Turbo</option>
+          </select>
+
           {#if store.isTurnRunning}
             <button
               type="button"
@@ -230,6 +510,52 @@
     flex-direction: column;
   }
 
+  .change-bar {
+    margin: 0 18px;
+    height: 28px;
+    padding: 0 10px 0 12px;
+    background: var(--bg-chrome);
+    border: 1px solid var(--border-subtle);
+    border-bottom: none;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+  }
+
+  .change-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-secondary);
+  }
+
+  .add {
+    color: var(--status-ok);
+  }
+
+  .del {
+    color: var(--status-err);
+  }
+
+  .review-btn {
+    height: 20px;
+    padding: 0 9px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .review-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+
   .context-bar {
     margin: 0 12px;
     height: 30px;
@@ -252,7 +578,6 @@
     align-items: center;
     gap: 7px;
     min-width: 0;
-    overflow: hidden;
   }
 
   .host-pill {
@@ -278,6 +603,12 @@
     color: var(--border-strong);
   }
 
+  .popover-anchor {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+
   .ctx-btn {
     border: none;
     background: transparent;
@@ -296,18 +627,195 @@
     color: var(--text-primary);
   }
 
-  .ctx-btn span {
+  .dirty-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--status-warn);
+  }
+
+  .wt-chip {
+    font-size: 9.5px;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .popover-menu {
+    position: absolute;
+    left: 0;
+    bottom: calc(100% + 6px);
+    z-index: 40;
+    min-width: 230px;
+    max-height: 280px;
+    overflow-y: auto;
+    padding: 6px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.72);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .popover-menu.wide {
+    min-width: 280px;
+  }
+
+  .pop-head {
+    padding: 4px 8px 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .dirty-summary {
+    font-weight: 400;
+    color: var(--text-secondary);
+  }
+
+  .pop-item {
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 6px 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    text-align: left;
+  }
+
+  .pop-item:hover,
+  .pop-item.active {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .pop-label {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .branch-pill {
-    display: inline-flex;
+  .pop-sub {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pop-divider {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 4px 2px;
+  }
+
+  .pop-err {
+    padding: 4px 8px;
+    font-size: 11px;
+    color: var(--status-err);
+  }
+
+  .wt-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .wt-row {
+    display: flex;
     align-items: center;
     gap: 4px;
+  }
+
+  .wt-attach {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    padding: 5px 8px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+
+  .wt-attach:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .wt-branch {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .wt-tag {
+    font-size: 10px;
     color: var(--text-muted);
-    flex-shrink: 0;
+  }
+
+  .wt-del {
+    width: 22px;
+    height: 22px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+  }
+
+  .wt-del:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--status-err);
+  }
+
+  .wt-create {
+    display: flex;
+    gap: 6px;
+    padding: 4px 2px 2px;
+  }
+
+  .wt-input {
+    flex: 1;
+    min-width: 0;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chrome);
+    color: var(--text-primary);
+    font-size: 11.5px;
+  }
+
+  .wt-create-btn {
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: none;
+    background: var(--cta-bg);
+    color: var(--cta-text);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .wt-create-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
   }
 
   .kv-pill {
@@ -480,6 +988,22 @@
 
   .mode-opt.active {
     background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  .autonomy-select {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-context-bar);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .autonomy-select:hover {
+    border-color: var(--border-strong);
     color: var(--text-primary);
   }
 

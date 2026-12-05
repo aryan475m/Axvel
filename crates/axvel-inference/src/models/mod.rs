@@ -7,6 +7,7 @@ pub mod gguf;
 
 pub use downloader::{
     DownloadProgress, DownloadRequest, compute_file_sha256, download_with_resume,
+    resolve_hf_lfs_sha256,
 };
 pub use error::ModelError;
 pub use fit::{

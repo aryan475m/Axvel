@@ -7,27 +7,44 @@ use std::sync::Arc;
 use axvel_agent::{
     AgentRunner, ApprovalBroker, McpHost, PolicyConfig, PolicyEngine, SkillRegistry, ToolRegistry,
 };
-use axvel_core::{AxvelConfig, AxvelPaths, BlobStore, EventBus, Store};
+use axvel_core::{AxvelConfig, AxvelPaths, BlobStore, EventBus, Store, StoredEndpointRecord};
 use axvel_inference::hw::HardwareProbeCache;
-use axvel_inference::providers::{ProviderRouter, RoutingPolicy};
+use axvel_inference::providers::{
+    AnthropicConfig, AnthropicProvider, EndpointConfig, EndpointKind, GeminiConfig, GeminiProvider,
+    KeyringSecretStore, OpenAiCompatConfig, OpenAiCompatProvider, Provider, ProviderCaps,
+    ProviderRouter, RoutingPolicy, SecretStore,
+};
 use axvel_inference::runtime::RuntimeSupervisor;
 use axvel_ipc::{AuthToken, ConnectionContext, IpcEndpoint, IpcServer, load_or_create_token};
-use axvel_protocol::events::EventTopic;
+use axvel_protocol::events::{EventTopic, RuntimeLogData};
 use axvel_protocol::ids::SessionId;
 use axvel_protocol::jsonrpc::JsonRpcNotification;
-use tokio::sync::Mutex;
+use axvel_protocol::methods::DownloadStatusDto;
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 use ulid::Ulid;
 
 use crate::error::DaemonError;
 use crate::rpc::DaemonRpcHandler;
+
+/// Tracked model download job state held by [`DaemonService`].
+#[derive(Clone)]
+pub struct TrackedDownload {
+    /// Current status DTO exposed to `model.downloads`.
+    pub status: DownloadStatusDto,
+    /// Cancellation token to abort the download.
+    pub cancel: CancellationToken,
+}
 
 /// Optional wiring overrides when constructing [`DaemonService`].
 #[derive(Default)]
 pub struct DaemonOptions {
     /// Pre-populated provider router (defaults to an empty `PreferLocal` router).
     pub router: Option<Arc<ProviderRouter>>,
+    /// Secret store implementation for provider API keys (defaults to OS keychain).
+    pub secrets: Option<Arc<dyn SecretStore>>,
     /// Policy rules & approval mode override.
     pub policy: PolicyConfig,
     /// Optional workspace root for pre-loading workspace skills / local policy.
@@ -47,9 +64,13 @@ pub struct DaemonService {
     event_bus: EventBus,
     hw_cache: Arc<HardwareProbeCache>,
     router: Arc<ProviderRouter>,
+    secrets: Arc<dyn SecretStore>,
+    http_client: reqwest::Client,
     runtime_supervisor: Arc<Mutex<RuntimeSupervisor>>,
+    downloads: Arc<Mutex<HashMap<String, TrackedDownload>>>,
     agent: AgentRunner,
     subscriptions: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    log_forwarder: Mutex<Option<JoinHandle<()>>>,
     shutdown_token: CancellationToken,
     socket_name: String,
 }
@@ -74,7 +95,27 @@ impl DaemonService {
         let router = opts
             .router
             .unwrap_or_else(|| Arc::new(ProviderRouter::new(RoutingPolicy::PreferLocal)));
-        let runtime_supervisor = Arc::new(Mutex::new(RuntimeSupervisor::default()));
+        let secrets = opts
+            .secrets
+            .unwrap_or_else(|| Arc::new(KeyringSecretStore::new()));
+        let http_client = reqwest::Client::new();
+
+        // Hydrate persisted endpoints & routing policy from SQLite + SecretStore.
+        hydrate_providers(&store, &router, secrets.as_ref()).await;
+
+        let (log_tx, mut log_rx) = mpsc::unbounded_channel::<(String, String)>();
+        let runtime_supervisor = Arc::new(Mutex::new(
+            RuntimeSupervisor::new(500).with_log_sink(log_tx),
+        ));
+
+        let log_bus = event_bus.clone();
+        let log_forwarder = tokio::spawn(async move {
+            while let Some((runtime_id, line)) = log_rx.recv().await {
+                if let Ok(payload) = serde_json::to_value(RuntimeLogData { runtime_id, line }) {
+                    let _ = log_bus.publish(None, EventTopic::RuntimeLog, payload).await;
+                }
+            }
+        });
 
         let mut policy_engine = PolicyEngine::new(opts.policy);
         if let Some(ref ws) = opts.workspace {
@@ -114,9 +155,13 @@ impl DaemonService {
             event_bus,
             hw_cache,
             router,
+            secrets,
+            http_client,
             runtime_supervisor,
+            downloads: Arc::new(Mutex::new(HashMap::new())),
             agent,
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
+            log_forwarder: Mutex::new(Some(log_forwarder)),
             shutdown_token: CancellationToken::new(),
             socket_name,
         })
@@ -162,6 +207,24 @@ impl DaemonService {
     #[must_use]
     pub fn router(&self) -> &Arc<ProviderRouter> {
         &self.router
+    }
+
+    /// Borrow secret store used for provider API keys.
+    #[must_use]
+    pub fn secrets(&self) -> &Arc<dyn SecretStore> {
+        &self.secrets
+    }
+
+    /// Borrow shared HTTP client for downloads and provider probes.
+    #[must_use]
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http_client
+    }
+
+    /// Borrow active/completed model download tracker.
+    #[must_use]
+    pub fn downloads(&self) -> &Arc<Mutex<HashMap<String, TrackedDownload>>> {
+        &self.downloads
     }
 
     /// Borrow supervised sidecar runtime manager.
@@ -274,10 +337,19 @@ impl DaemonService {
     pub async fn shutdown(&self) {
         self.shutdown_token.cancel();
         {
+            let guard = self.downloads.lock().await;
+            for dl in guard.values() {
+                dl.cancel.cancel();
+            }
+        }
+        {
             let mut guard = self.subscriptions.lock().await;
             for (_, handle) in guard.drain() {
                 handle.abort();
             }
+        }
+        if let Some(handle) = self.log_forwarder.lock().await.take() {
+            handle.abort();
         }
         {
             let mut sup = self.runtime_supervisor.lock().await;
@@ -285,5 +357,109 @@ impl DaemonService {
         }
         self.agent.mcp().shutdown_all().await;
         self.store.shutdown().await;
+    }
+}
+
+/// Construct a [`Provider`] and [`EndpointConfig`] from a stored endpoint record + keychain secret.
+pub fn build_provider_from_record(
+    rec: &StoredEndpointRecord,
+    secrets: &dyn SecretStore,
+) -> Result<(EndpointConfig, Arc<dyn Provider>), DaemonError> {
+    let kind = match rec.kind.as_str() {
+        "anthropic" => EndpointKind::Anthropic,
+        "gemini" => EndpointKind::Gemini,
+        _ => EndpointKind::OpenAiCompat,
+    };
+
+    let api_key = match rec.key_ref.as_deref() {
+        Some(kref) => secrets.get_secret(kref).unwrap_or_else(|err| {
+            warn!("failed to read secret '{kref}' from SecretStore: {err}");
+            None
+        }),
+        None => None,
+    };
+
+    let is_local = rec
+        .routing_json
+        .get("is_local")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let default_model = rec
+        .routing_json
+        .get("default_model")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let models: Vec<String> = serde_json::from_value(rec.models_json.clone()).unwrap_or_default();
+    let base_url = if rec.base_url.trim().is_empty() {
+        None
+    } else {
+        Some(rec.base_url.clone())
+    };
+
+    let provider: Arc<dyn Provider> = match kind {
+        EndpointKind::OpenAiCompat | EndpointKind::Mock => {
+            let url = base_url
+                .clone()
+                .unwrap_or_else(|| "https://api.openai.com".to_owned());
+            Arc::new(OpenAiCompatProvider::new(OpenAiCompatConfig {
+                id: rec.id.clone(),
+                base_url: url,
+                api_key,
+                llama_cpp_extras: is_local,
+                caps: ProviderCaps {
+                    tools: true,
+                    grammar: false,
+                    vision: false,
+                    prompt_cache: true,
+                    slots: false,
+                },
+            }))
+        }
+        EndpointKind::Anthropic => {
+            let url = base_url
+                .clone()
+                .unwrap_or_else(|| "https://api.anthropic.com".to_owned());
+            Arc::new(AnthropicProvider::new(AnthropicConfig {
+                id: rec.id.clone(),
+                base_url: url,
+                api_key: api_key.unwrap_or_default(),
+            }))
+        }
+        EndpointKind::Gemini => {
+            let url = base_url
+                .clone()
+                .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_owned());
+            Arc::new(GeminiProvider::new(GeminiConfig {
+                id: rec.id.clone(),
+                base_url: url,
+                api_key: api_key.unwrap_or_default(),
+            }))
+        }
+    };
+
+    let cfg = EndpointConfig {
+        id: rec.id.clone(),
+        kind,
+        base_url,
+        key_ref: rec.key_ref.clone(),
+        is_local,
+        default_model,
+        models,
+    };
+    Ok((cfg, provider))
+}
+
+async fn hydrate_providers(store: &Store, router: &ProviderRouter, secrets: &dyn SecretStore) {
+    if let Ok(records) = store.list_endpoints().await {
+        for rec in records {
+            if let Ok((cfg, prov)) = build_provider_from_record(&rec, secrets) {
+                router.upsert(cfg, prov);
+            }
+        }
+    }
+    if let Ok(Some(policy_val)) = store.load_routing_policy().await
+        && let Ok(policy) = serde_json::from_value::<RoutingPolicy>(policy_val)
+    {
+        router.set_policy(policy);
     }
 }

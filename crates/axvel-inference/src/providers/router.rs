@@ -62,6 +62,8 @@ pub struct EndpointStatus {
     pub healthy: bool,
     /// Observed EWMA latency in milliseconds, if any.
     pub ewma_latency_ms: Option<f64>,
+    /// Whether a secret store key reference is configured.
+    pub has_api_key: bool,
 }
 
 /// Strategy used by [`ProviderRouter::select`] to pick an active provider.
@@ -120,6 +122,24 @@ impl ProviderRouter {
         if let Ok(mut guard) = self.policy.write() {
             *guard = policy;
         }
+    }
+
+    /// Return a snapshot of the active routing policy.
+    #[must_use]
+    pub fn policy(&self) -> RoutingPolicy {
+        self.policy
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or(RoutingPolicy::PreferLocal)
+    }
+
+    /// Return the configured [`EndpointConfig`] for `id` if registered.
+    #[must_use]
+    pub fn get_endpoint_config(&self, id: &str) -> Option<EndpointConfig> {
+        self.endpoints
+            .read()
+            .ok()
+            .and_then(|m| m.get(id).map(|ep| ep.config.clone()))
     }
 
     /// Insert or update an endpoint and its [`Provider`] implementation.
@@ -221,6 +241,7 @@ impl ProviderRouter {
                 models: ep.config.models.clone(),
                 healthy: ep.healthy,
                 ewma_latency_ms: ep.ewma_latency_ms,
+                has_api_key: ep.config.key_ref.is_some(),
             })
             .collect()
     }
@@ -300,6 +321,63 @@ impl ProviderRouter {
         self.select_with_model(role).map(|(provider, _)| provider)
     }
 
+    /// Return `true` when active policy is `RoleMap` with distinct targets for `role_a` and `role_b`.
+    #[must_use]
+    pub fn has_distinct_roles(&self, role_a: &str, role_b: &str) -> bool {
+        let Ok(guard) = self.policy.read() else {
+            return false;
+        };
+        if let RoutingPolicy::RoleMap(ref map) = *guard {
+            let a = map.get(role_a);
+            let b = map.get(role_b);
+            return match (a, b) {
+                (Some(va), Some(vb)) => va != vb,
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
+            };
+        }
+        false
+    }
+
+    /// Select a healthy [`Provider`] and resolve its target model identifier, honoring an optional
+    /// session profile (`"orchestrator"` or `"endpoint_id::model"` or `"model_name"`).
+    pub fn select_with_profile(
+        &self,
+        profile: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<(Arc<dyn Provider>, String), ProviderError> {
+        let clean = profile.map(str::trim).filter(|s| !s.is_empty());
+        match clean {
+            None | Some("orchestrator") => self.select_with_model(role),
+            Some(spec) => {
+                if let Some((ep_id, model_name)) = spec.split_once("::") {
+                    let map = self
+                        .endpoints
+                        .read()
+                        .map_err(|_| ProviderError::Stream("router lock poisoned".into()))?;
+                    if let Some(ep) = map.get(ep_id).filter(|ep| ep.healthy) {
+                        let resolved = if model_name.is_empty() {
+                            default_model_for(ep)
+                        } else {
+                            model_name.to_owned()
+                        };
+                        return Ok((Arc::clone(&ep.provider), resolved));
+                    }
+                    drop(map);
+                    let (prov, fallback_model) = self.select_with_model(role)?;
+                    let resolved = if model_name.is_empty() {
+                        fallback_model
+                    } else {
+                        model_name.to_owned()
+                    };
+                    return Ok((prov, resolved));
+                }
+                let (prov, _) = self.select_with_model(role)?;
+                Ok((prov, spec.to_owned()))
+            }
+        }
+    }
+
     /// Select a healthy [`Provider`] and resolve its target model identifier.
     pub fn select_with_model(
         &self,
@@ -326,28 +404,39 @@ impl ProviderRouter {
                 .filter(|ep| ep.healthy)
         };
 
-        let pick = |ep: &RegisteredEndpoint| {
-            let model = ep
-                .config
-                .default_model
-                .clone()
-                .or_else(|| ep.config.models.first().cloned())
-                .unwrap_or_else(|| "default".to_owned());
-            (Arc::clone(&ep.provider), model)
-        };
+        let pick = |ep: &RegisteredEndpoint| (Arc::clone(&ep.provider), default_model_for(ep));
 
         match policy {
-            RoutingPolicy::Explicit(target_id) => map
-                .get(&target_id)
-                .filter(|ep| ep.healthy)
-                .map(pick)
-                .ok_or(ProviderError::NoAvailableProvider),
+            RoutingPolicy::Explicit(target_spec) => {
+                let (target_id, model_override) = split_target_spec(&target_spec);
+                map.get(target_id)
+                    .filter(|ep| ep.healthy)
+                    .map(|ep| {
+                        let model = model_override
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| default_model_for(ep));
+                        (Arc::clone(&ep.provider), model)
+                    })
+                    .ok_or(ProviderError::NoAvailableProvider)
+            }
             RoutingPolicy::RoleMap(role_map) => {
-                if let Some(r) = role
-                    && let Some(target_id) = role_map.get(r)
-                    && let Some(ep) = map.get(target_id).filter(|ep| ep.healthy)
-                {
-                    return Ok(pick(ep));
+                let target_spec = role.and_then(|r| {
+                    role_map.get(r).or_else(|| {
+                        if r == "executor" {
+                            role_map.get("coder")
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some(spec) = target_spec {
+                    let (target_id, model_override) = split_target_spec(spec);
+                    if let Some(ep) = map.get(target_id).filter(|ep| ep.healthy) {
+                        let model = model_override
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| default_model_for(ep));
+                        return Ok((Arc::clone(&ep.provider), model));
+                    }
                 }
                 healthy_in_order()
                     .next()
@@ -373,4 +462,20 @@ impl ProviderRouter {
                 .ok_or(ProviderError::NoAvailableProvider),
         }
     }
+}
+
+fn split_target_spec(spec: &str) -> (&str, Option<&str>) {
+    match spec.split_once("::") {
+        Some((ep, model)) if !model.trim().is_empty() => (ep.trim(), Some(model.trim())),
+        Some((ep, _)) => (ep.trim(), None),
+        None => (spec.trim(), None),
+    }
+}
+
+fn default_model_for(ep: &RegisteredEndpoint) -> String {
+    ep.config
+        .default_model
+        .clone()
+        .or_else(|| ep.config.models.first().cloned())
+        .unwrap_or_else(|| "default".to_owned())
 }

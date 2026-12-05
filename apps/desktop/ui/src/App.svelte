@@ -3,6 +3,7 @@
   import CommandPalette from "./components/CommandPalette.svelte";
   import Composer from "./components/Composer.svelte";
   import InspectorDrawer from "./components/InspectorDrawer.svelte";
+  import ModelsRuntimeView from "./components/ModelsRuntimeView.svelte";
   import SettingsModal from "./components/SettingsModal.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import SkillsMcpView from "./components/SkillsMcpView.svelte";
@@ -38,6 +39,8 @@
         store.commandPaletteOpen = false;
       } else if (store.settingsOpen) {
         store.closeSettings();
+      } else if (store.inspectorExpanded) {
+        store.inspectorExpanded = false;
       }
     }
   }
@@ -61,18 +64,22 @@
       <Sidebar />
     {/if}
 
-    <main
-      class="main-canvas"
-      class:sidebar-closed={!store.sidebarOpen}
-      class:inspector-open={store.inspectorOpen}
-    >
-      {#if store.activeView === "skills_mcp"}
-        <SkillsMcpView />
-      {:else}
-        <Timeline />
-        <Composer />
-      {/if}
-    </main>
+    {#if !(store.inspectorOpen && store.inspectorExpanded)}
+      <main
+        class="main-canvas"
+        class:sidebar-closed={!store.sidebarOpen}
+        class:inspector-open={store.inspectorOpen}
+      >
+        {#if store.activeView === "skills_mcp"}
+          <SkillsMcpView />
+        {:else if store.activeView === "models_runtime"}
+          <ModelsRuntimeView />
+        {:else}
+          <Timeline />
+          <Composer />
+        {/if}
+      </main>
+    {/if}
 
     {#if store.inspectorOpen}
       <InspectorDrawer />

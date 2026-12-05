@@ -10,8 +10,8 @@ use axvel_agent::{ApprovePolicy, PolicyConfig};
 use axvel_core::{AxvelConfig, AxvelPaths};
 use axvel_daemon::{DaemonOptions, DaemonService};
 use axvel_inference::providers::{
-    EndpointConfig, EndpointKind, OpenAiCompatConfig, OpenAiCompatProvider, ProviderCaps,
-    ProviderRouter, RoutingPolicy,
+    EndpointConfig, EndpointKind, MemorySecretStore, OpenAiCompatConfig, OpenAiCompatProvider,
+    ProviderCaps, ProviderRouter, RoutingPolicy, SecretStore,
 };
 use axvel_ipc::{AuthToken, IpcClient, IpcEndpoint, read_token};
 use axvel_protocol::events::EventEnvelope;
@@ -388,6 +388,12 @@ async fn start_embedded_daemon(
         );
     }
 
+    let secrets: Option<Arc<dyn SecretStore>> = if in_memory_store {
+        Some(Arc::new(MemorySecretStore::new()))
+    } else {
+        None
+    };
+
     let socket_name = format!("desktop-{}", Ulid::generate());
     let service = Arc::new(
         DaemonService::new(
@@ -395,6 +401,7 @@ async fn start_embedded_daemon(
             config,
             DaemonOptions {
                 router: Some(router),
+                secrets,
                 policy: PolicyConfig {
                     approve_policy: ApprovePolicy::Strict,
                     rules: Vec::new(),

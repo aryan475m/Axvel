@@ -93,6 +93,12 @@ impl AxvelPaths {
         self.root.join("checkpoints")
     }
 
+    /// Managed isolated Git worktrees (`~/.axvel/worktrees`).
+    #[must_use]
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.root.join("worktrees")
+    }
+
     /// Workspace-local config override path (`<workspace>/.axvel/config.toml`).
     #[must_use]
     pub fn workspace_config_file(workspace_root: &Path) -> PathBuf {
@@ -109,6 +115,7 @@ impl AxvelPaths {
             &self.models_dir(),
             &self.runtimes_dir(),
             &self.checkpoints_dir(),
+            &self.worktrees_dir(),
         ] {
             std::fs::create_dir_all(dir)?;
         }

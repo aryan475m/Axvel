@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use axvel_core::{AxvelPaths, EventBus};
 use axvel_protocol::events::{ApprovalRequestedData, EventTopic, RiskLevel};
 use axvel_protocol::ids::{ApprovalId, SessionId};
-use axvel_protocol::methods::{ApprovalDecision, ApprovalRespondParams};
+use axvel_protocol::methods::{ApprovalDecision, ApprovalRespondParams, AutonomyLevel};
 use globset::{Glob, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,17 +32,37 @@ pub enum PolicyDecision {
     Deny,
 }
 
-/// High-level approval policy mode (typically selected via CLI `--approve-policy`).
+/// High-level approval policy mode (typically selected via CLI `--approve-policy` or UI autonomy).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovePolicy {
-    /// Ask on workspace writes, shell execution, and network calls unless allowlisted.
+    /// Ask on workspace writes, shell execution, and network calls unless allowlisted (`Ask`).
     #[default]
     Strict,
-    /// Headless CI mode: allow non-denied workspace writes; ask/deny non-allowlisted exec/net.
+    /// Auto-approve non-denied workspace writes; prompt on shell execution and network calls (`Auto-Edit`).
     Ci,
-    /// Allow all actions that are not explicitly denied by policy rules.
+    /// Auto-approve workspace edits and non-destructive shell/net actions while preserving built-in denies (`Turbo`).
     Auto,
+}
+
+impl From<AutonomyLevel> for ApprovePolicy {
+    fn from(value: AutonomyLevel) -> Self {
+        match value {
+            AutonomyLevel::Ask => Self::Strict,
+            AutonomyLevel::AutoEdit => Self::Ci,
+            AutonomyLevel::Turbo => Self::Auto,
+        }
+    }
+}
+
+impl From<ApprovePolicy> for AutonomyLevel {
+    fn from(value: ApprovePolicy) -> Self {
+        match value {
+            ApprovePolicy::Strict => Self::Ask,
+            ApprovePolicy::Ci => Self::AutoEdit,
+            ApprovePolicy::Auto => Self::Turbo,
+        }
+    }
 }
 
 /// Declared side effects of a tool invocation for policy inspection.
@@ -130,6 +150,7 @@ pub struct PolicyEngine {
     config_rules: Vec<PolicyRule>,
     project_rules: Vec<PolicyRule>,
     session_rules: HashMap<SessionId, Vec<PolicyRule>>,
+    session_policies: HashMap<SessionId, ApprovePolicy>,
     approve_policy: ApprovePolicy,
 }
 
@@ -148,6 +169,7 @@ impl PolicyEngine {
             config_rules: config.rules,
             project_rules: Vec::new(),
             session_rules: HashMap::new(),
+            session_policies: HashMap::new(),
             approve_policy: config.approve_policy,
         }
     }
@@ -155,6 +177,34 @@ impl PolicyEngine {
     /// Update the fallback [`ApprovePolicy`].
     pub fn set_approve_policy(&mut self, policy: ApprovePolicy) {
         self.approve_policy = policy;
+    }
+
+    /// Return the global fallback [`ApprovePolicy`].
+    #[must_use]
+    pub const fn approve_policy(&self) -> ApprovePolicy {
+        self.approve_policy
+    }
+
+    /// Set a session-scoped [`ApprovePolicy`] override.
+    pub fn set_session_approve_policy(&mut self, session_id: SessionId, policy: ApprovePolicy) {
+        self.session_policies.insert(session_id, policy);
+    }
+
+    /// Return the effective [`ApprovePolicy`] for `session_id` (or global default).
+    #[must_use]
+    pub fn effective_approve_policy(&self, session_id: Option<&SessionId>) -> ApprovePolicy {
+        session_id
+            .and_then(|sid| self.session_policies.get(sid).copied())
+            .unwrap_or(self.approve_policy)
+    }
+
+    /// Total number of active rules across built-in, config, project, and session scopes.
+    #[must_use]
+    pub fn rule_count(&self) -> usize {
+        self.builtin_rules.len()
+            + self.config_rules.len()
+            + self.project_rules.len()
+            + self.session_rules.values().map(Vec::len).sum::<usize>()
     }
 
     /// Load project-scoped approvals from `<workspace>/.axvel/policy.local.toml` if present.
@@ -301,7 +351,7 @@ impl PolicyEngine {
             };
         }
 
-        default_effect_evaluation(tool, effects, self.approve_policy)
+        default_effect_evaluation(tool, effects, self.effective_approve_policy(session_id))
     }
 }
 
@@ -328,9 +378,20 @@ fn default_builtin_rules() -> Vec<PolicyRule> {
                 cmd_prefix: vec![
                     "rm -rf /".to_owned(),
                     "rm -rf ~".to_owned(),
+                    "rm -rf .".to_owned(),
                     "mkfs".to_owned(),
                     "dd if=".to_owned(),
                     ":(){".to_owned(),
+                    "format ".to_owned(),
+                    "del /s /q".to_owned(),
+                    "rd /s /q".to_owned(),
+                    "remove-item -recurse -force".to_owned(),
+                    "git reset --hard".to_owned(),
+                    "git push --force".to_owned(),
+                    "git push -f".to_owned(),
+                    "git clean -fd".to_owned(),
+                    "shutdown".to_owned(),
+                    "reboot".to_owned(),
                 ],
                 ..RuleMatch::default()
             },
@@ -494,7 +555,13 @@ fn rule_matches(rule: &PolicyRule, tool: &str, effects: &Effects) -> bool {
         return true;
     }
 
-    if !c.cmd_prefix.is_empty() && matches_cmd_prefix(&c.cmd_prefix, effects) {
+    if !c.cmd_prefix.is_empty()
+        && matches_cmd_prefix(
+            &c.cmd_prefix,
+            effects,
+            rule.decision == PolicyDecision::Deny,
+        )
+    {
         return true;
     }
     if !c.path_glob.is_empty() && matches_path_glob(&c.path_glob, effects) {
@@ -507,18 +574,67 @@ fn rule_matches(rule: &PolicyRule, tool: &str, effects: &Effects) -> bool {
     false
 }
 
-fn matches_cmd_prefix(prefixes: &[String], effects: &Effects) -> bool {
+fn matches_cmd_prefix(prefixes: &[String], effects: &Effects, check_all_segments: bool) -> bool {
     match effects {
         Effects::Exec { cmd, .. } => {
-            let trimmed = cmd.trim();
-            prefixes.iter().any(|p| {
-                let p = p.trim();
-                trimmed == p || trimmed.starts_with(&format!("{p} "))
-            })
+            if check_all_segments {
+                split_shell_segments(cmd).into_iter().any(|seg| {
+                    let lower = seg.to_ascii_lowercase();
+                    prefixes.iter().any(|p| {
+                        let p_lower = p.trim().to_ascii_lowercase();
+                        lower == p_lower
+                            || lower.starts_with(&format!("{p_lower} "))
+                            || lower.starts_with(&p_lower)
+                    })
+                })
+            } else {
+                let trimmed = cmd.trim();
+                prefixes.iter().any(|p| {
+                    let p = p.trim();
+                    trimmed == p || trimmed.starts_with(&format!("{p} "))
+                })
+            }
         }
-        Effects::Composite(items) => items.iter().any(|e| matches_cmd_prefix(prefixes, e)),
+        Effects::Composite(items) => items
+            .iter()
+            .any(|e| matches_cmd_prefix(prefixes, e, check_all_segments)),
         _ => false,
     }
+}
+
+fn split_shell_segments(cmd: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_sep = bytes[i] == b';'
+            || bytes[i] == b'\n'
+            || bytes[i] == b'|'
+            || (bytes[i] == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&');
+        if is_sep {
+            let part = cmd[start..i].trim();
+            if !part.is_empty() {
+                segments.push(part);
+            }
+            if (bytes[i] == b'&' || bytes[i] == b'|')
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == bytes[i]
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    let tail = cmd[start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    segments
 }
 
 fn matches_path_glob(globs: &[String], effects: &Effects) -> bool {

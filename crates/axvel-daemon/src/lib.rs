@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod error;
+pub mod git;
 pub mod rpc;
 pub mod service;
 

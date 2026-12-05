@@ -457,3 +457,63 @@ fn state_file_path(dest: &Path) -> PathBuf {
     os.push(".part.json");
     PathBuf::from(os)
 }
+
+/// Resolve the expected 64-character lowercase SHA-256 hex digest for a Hugging Face LFS file
+/// via `/api/models/{repo}/paths-info/main` (falling back to `HEAD` `x-linked-etag` / `etag`).
+pub async fn resolve_hf_lfs_sha256(
+    client: &reqwest::Client,
+    repo: &str,
+    file: &str,
+) -> Result<String, ModelError> {
+    let clean_repo = repo.trim().trim_matches('/');
+    let clean_file = file.trim().trim_start_matches('/');
+    let info_url = format!("https://huggingface.co/api/models/{clean_repo}/paths-info/main");
+
+    if let Ok(resp) = client
+        .post(&info_url)
+        .json(&serde_json::json!({ "paths": [clean_file] }))
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<serde_json::Value>().await
+        && let Some(items) = val.as_array()
+    {
+        for item in items {
+            if let Some(oid) = item
+                .get("lfs")
+                .and_then(|l| l.get("oid"))
+                .and_then(|v| v.as_str())
+                && is_sha256_hex(oid)
+            {
+                return Ok(oid.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let resolve_url = format!("https://huggingface.co/{clean_repo}/resolve/main/{clean_file}");
+    let head = client.head(&resolve_url).send().await?;
+    if !head.status().is_success() {
+        return Err(ModelError::Server {
+            status: head.status().as_u16(),
+            message: format!("failed to resolve HF LFS SHA-256 for {clean_repo}/{clean_file}"),
+        });
+    }
+
+    for hdr in ["x-linked-etag", "etag"] {
+        if let Some(val) = head.headers().get(hdr).and_then(|v| v.to_str().ok()) {
+            let stripped = val.trim().trim_matches('"').trim_start_matches("W/\"");
+            if is_sha256_hex(stripped) {
+                return Ok(stripped.to_ascii_lowercase());
+            }
+        }
+    }
+
+    Err(ModelError::Server {
+        status: 422,
+        message: format!("no SHA-256 LFS digest advertised for {clean_repo}/{clean_file}"),
+    })
+}
+
+fn is_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}

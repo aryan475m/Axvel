@@ -1,12 +1,13 @@
 //! Acceptance tests for 3-tier context prefix byte-stability, LRU tail budget eviction,
 //! schema-validated compaction (+ retry), lossless `recall`, and direct vs plan agent loops.
 
+use std::collections::HashMap;
 use std::fs;
 use std::sync::{Arc, RwLock};
 
 use axvel_agent::{
     AgentRunner, ApprovalBroker, ApprovePolicy, ContextEngine, PolicyConfig, PolicyEngine,
-    SkillRegistry, ToolRegistry,
+    SkillRegistry, ToolRegistry, capture_workspace_snapshot, diff_workspace_against_snapshot,
 };
 use axvel_core::config::ContextConfig;
 use axvel_core::{BlobStore, EventBus, Store};
@@ -14,7 +15,8 @@ use axvel_inference::providers::{
     ChatEvent, EndpointConfig, EndpointKind, Message, MockProvider, ProviderRouter, Role,
     RoutingPolicy, ScriptedResponse, StopReason, TokenUsage,
 };
-use axvel_protocol::methods::{ContentPart, SessionMode};
+use axvel_protocol::events::EventTopic;
+use axvel_protocol::methods::{ContentPart, RewindScope, SessionMode};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -331,4 +333,185 @@ async fn agent_loop_plan_mode_blocks_mutations_and_direct_mode_patches() {
         .expect("tool calls");
     assert_eq!(tcs.len(), 1);
     assert!(tcs[0].ok);
+}
+
+#[tokio::test]
+async fn auto_mode_planner_to_executor_and_snapshot_diff_rewind() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join("src")).expect("mkdir");
+    fs::write(ws.join("src/lib.rs"), "pub fn num() -> i32 { 1 }\n").expect("write initial");
+
+    let store = Store::open_in_memory().await.expect("store");
+    let blobs = BlobStore::new(tmp.path().join("blobs")).expect("blobs");
+    let bus = EventBus::new(store.clone(), 500);
+
+    let planner = Arc::new(MockProvider::new(
+        "planner-ep",
+        vec![ScriptedResponse::Events(vec![
+            ChatEvent::TextDelta(
+                "## Execution Plan\n1. Read src/lib.rs\n2. Update num() to 7".to_owned(),
+            ),
+            ChatEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            },
+        ])],
+    ));
+    let executor = Arc::new(MockProvider::new(
+        "executor-ep",
+        vec![
+            ScriptedResponse::Events(vec![
+                ChatEvent::ToolCallDone {
+                    id: "call_edit".to_owned(),
+                    name: "edit_file".to_owned(),
+                    arguments: json!({
+                        "path": "src/lib.rs",
+                        "blocks": [{
+                            "search": "pub fn num() -> i32 { 1 }",
+                            "replace": "pub fn num() -> i32 { 7 }"
+                        }]
+                    }),
+                },
+                ChatEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]),
+            ScriptedResponse::Events(vec![
+                ChatEvent::TextDelta("Updated num() to 7.".to_owned()),
+                ChatEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+        ],
+    ));
+
+    let mut role_map = HashMap::new();
+    role_map.insert("planner".to_owned(), "planner-ep::plan-m".to_owned());
+    role_map.insert("executor".to_owned(), "executor-ep::exec-m".to_owned());
+    let router = Arc::new(ProviderRouter::new(RoutingPolicy::RoleMap(role_map)));
+    router.upsert(
+        EndpointConfig {
+            id: "planner-ep".to_owned(),
+            kind: EndpointKind::Mock,
+            base_url: None,
+            key_ref: None,
+            is_local: false,
+            default_model: Some("plan-m".to_owned()),
+            models: vec!["plan-m".to_owned()],
+        },
+        planner.clone(),
+    );
+    router.upsert(
+        EndpointConfig {
+            id: "executor-ep".to_owned(),
+            kind: EndpointKind::Mock,
+            base_url: None,
+            key_ref: None,
+            is_local: true,
+            default_model: Some("exec-m".to_owned()),
+            models: vec!["exec-m".to_owned()],
+        },
+        executor.clone(),
+    );
+
+    let policy = Arc::new(RwLock::new(PolicyEngine::new(PolicyConfig {
+        approve_policy: ApprovePolicy::Auto,
+        rules: Vec::new(),
+    })));
+
+    let runner = AgentRunner::new(
+        store.clone(),
+        blobs.clone(),
+        bus.clone(),
+        router,
+        policy,
+        Arc::new(ApprovalBroker::new()),
+        Arc::new(RwLock::new(
+            SkillRegistry::load_from_roots(vec![]).expect("skills"),
+        )),
+        Arc::new(axvel_agent::McpHost::new()),
+        Arc::new(ToolRegistry::standard()),
+        ContextConfig::default(),
+    );
+
+    let session = store
+        .create_session(
+            &ws,
+            "auto-test",
+            SessionMode::Auto,
+            Some("orchestrator".to_owned()),
+        )
+        .await
+        .expect("create session");
+
+    let turn = runner
+        .run_turn(
+            &session.id,
+            vec![ContentPart::Text {
+                text: "Implement the multi-file update to num()".to_owned(),
+            }],
+        )
+        .await
+        .expect("auto turn");
+    assert_eq!(turn.status, "completed");
+    assert_eq!(planner.recorded_requests().len(), 1);
+    assert_eq!(executor.recorded_requests().len(), 2);
+    assert_eq!(
+        fs::read_to_string(ws.join("src/lib.rs")).expect("read patched"),
+        "pub fn num() -> i32 { 7 }\n"
+    );
+
+    // Check ArtifactUpdated was emitted for the Execution Plan.
+    let events = store
+        .query_events_since(
+            0,
+            Some(session.id.clone()),
+            vec![EventTopic::ArtifactUpdated],
+            50,
+        )
+        .await
+        .expect("events");
+    assert_eq!(events.len(), 1);
+
+    // Diff session should report src/lib.rs modified (+1 -1).
+    let diff = runner
+        .diff_session(&session.id, None, None)
+        .await
+        .expect("diff session");
+    assert_eq!(diff.files.len(), 1);
+    assert_eq!(diff.files[0].path, "src/lib.rs");
+    assert_eq!(diff.total_added, 1);
+    assert_eq!(diff.total_removed, 1);
+
+    // Direct snapshot diff helper check with added file.
+    let snap1 = capture_workspace_snapshot(&ws, &blobs).expect("snap1");
+    fs::write(ws.join("src/extra.rs"), "pub fn extra() {}\n").expect("extra");
+    let snap_diff = diff_workspace_against_snapshot(&ws, &blobs, &snap1, None).expect("snap diff");
+    assert_eq!(snap_diff.files.len(), 1);
+    assert_eq!(snap_diff.files[0].status, "added");
+
+    // Rewind `Both` to the pre-turn checkpoint restores both code and chat, and creates `pre_rewind`.
+    let cps = store.list_checkpoints(&session.id).await.expect("cps");
+    let pre_turn_cp = &cps[0];
+    runner
+        .rewind(&session.id, &pre_turn_cp.id, RewindScope::Both)
+        .await
+        .expect("rewind both");
+
+    assert_eq!(
+        fs::read_to_string(ws.join("src/lib.rs")).expect("restored"),
+        "pub fn num() -> i32 { 1 }\n"
+    );
+    assert!(!ws.join("src/extra.rs").exists());
+    let msgs_after = store
+        .list_messages(&session.id, 0, 100)
+        .await
+        .expect("msgs after rewind");
+    assert!(msgs_after.is_empty());
+
+    let cps_after = store
+        .list_checkpoints(&session.id)
+        .await
+        .expect("cps after");
+    assert!(cps_after.iter().any(|c| c.kind == "pre_rewind"));
 }

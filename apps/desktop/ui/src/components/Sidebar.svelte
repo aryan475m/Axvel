@@ -65,7 +65,8 @@
       <button
         type="button"
         class="nav-row"
-        onclick={() => store.openSettings("models")}
+        class:active={store.activeView === "models_runtime"}
+        onclick={() => store.openModelsRuntime()}
       >
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.3" />
@@ -74,6 +75,9 @@
           <rect x="9" y="9" width="4.5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.3" />
         </svg>
         <span>Models &amp; Runtime</span>
+        {#if store.installedModels.length > 0}
+          <span class="nav-count mono">{store.installedModels.length}</span>
+        {/if}
       </button>
     </nav>
   </div>
@@ -89,14 +93,32 @@
             {@const isActive =
               store.activeView === "session" && session.id === store.activeSessionId}
             {@const isPinned = store.isSessionPinned(session.id)}
+            {@const liveState = store.sessionStatus(session.id)}
+            {@const isWorktree =
+              store.gitStatus?.repo_root &&
+              session.workspace_root.replace(/\\/g, "/").toLowerCase() !==
+                store.gitStatus.repo_root.replace(/\\/g, "/").toLowerCase()}
             <div class="session-row" class:active={isActive}>
               <button
                 type="button"
                 class="session-btn"
                 onclick={() => store.selectSession(session.id)}
-                title={session.title}
+                title={`${session.title} · ${liveState}`}
               >
+                <span
+                  class="state-dot"
+                  class:running={liveState === "running"}
+                  class:approval={liveState === "approval"}
+                  aria-hidden="true"
+                ></span>
                 <span class="session-title">{session.title}</span>
+                {#if liveState === "approval"}
+                  <span class="state-badge approval mono">Approve</span>
+                {:else if liveState === "running"}
+                  <span class="state-badge running mono">Run</span>
+                {:else if isWorktree}
+                  <span class="state-badge wt mono">WT</span>
+                {/if}
               </button>
               <div class="row-right">
                 <span class="session-age mono">{formatRelative(session.updated_at)}</span>
@@ -132,14 +154,28 @@
         <div class="session-group">
           {#each store.recentSessions as session (session.id)}
             {@const isPinned = store.isSessionPinned(session.id)}
+            {@const liveState = store.sessionStatus(session.id)}
+            {@const isWorktree =
+              store.gitStatus?.repo_root &&
+              session.workspace_root.replace(/\\/g, "/").toLowerCase() !==
+                store.gitStatus.repo_root.replace(/\\/g, "/").toLowerCase()}
             <div class="session-row">
               <button
                 type="button"
                 class="session-btn"
                 onclick={() => store.selectSession(session.id)}
-                title={session.title}
+                title={`${session.title} · ${liveState}`}
               >
+                <span
+                  class="state-dot"
+                  class:running={liveState === "running"}
+                  class:approval={liveState === "approval"}
+                  aria-hidden="true"
+                ></span>
                 <span class="session-title">{session.title}</span>
+                {#if isWorktree}
+                  <span class="state-badge wt mono">WT</span>
+                {/if}
               </button>
               <div class="row-right">
                 <span class="session-age mono">{formatRelative(session.updated_at)}</span>
@@ -341,6 +377,46 @@
     text-align: left;
     display: flex;
     align-items: center;
+    gap: 7px;
+  }
+
+  .state-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--border-strong);
+    flex-shrink: 0;
+  }
+
+  .state-dot.running {
+    background: var(--status-ok);
+  }
+
+  .state-dot.approval {
+    background: var(--status-warn);
+  }
+
+  .state-badge {
+    font-size: 9.5px;
+    padding: 0 5px;
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+
+  .state-badge.approval {
+    background: var(--status-warn-bg);
+    color: var(--status-warn);
+  }
+
+  .state-badge.running {
+    background: var(--status-ok-bg);
+    color: var(--status-ok);
+  }
+
+  .state-badge.wt {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
   }
 
   .session-title {
