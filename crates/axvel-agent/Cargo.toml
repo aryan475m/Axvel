@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+axvel-browser.workspace = true
 axvel-code.workspace = true
 axvel-core.workspace = true
 axvel-hooks.workspace = true

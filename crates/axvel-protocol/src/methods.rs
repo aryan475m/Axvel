@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::browser::*;
 use crate::events::{DiagnosticItem, EventTopic};
 use crate::hw::HardwareSnapshot;
 use crate::ids::{ApprovalId, CheckpointId, ModelId, SessionId, TurnId, WorkspaceId};
@@ -2589,6 +2590,24 @@ mod tests {
                 .parse::<EventTopic>()
                 .expect("parse artifact.created"),
             EventTopic::ArtifactCreated
+        );
+        assert_eq!(
+            "browser.updated"
+                .parse::<EventTopic>()
+                .expect("parse browser.updated"),
+            EventTopic::BrowserUpdated
+        );
+        assert_eq!(
+            "browser.console_entry"
+                .parse::<EventTopic>()
+                .expect("parse browser.console_entry"),
+            EventTopic::BrowserConsoleEntry
+        );
+        assert_eq!(
+            "browser.network_entry"
+                .parse::<EventTopic>()
+                .expect("parse browser.network_entry"),
+            EventTopic::BrowserNetworkEntry
         );
         assert!("nonexistent.topic".parse::<EventTopic>().is_err());
     }

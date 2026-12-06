@@ -1,6 +1,7 @@
 //! Wire protocol, JSON-RPC 2.0 envelopes, typed RPC methods, event topics,
 //! prefixed identifiers, and hardware DTOs for Axvel.
 
+pub mod browser;
 pub mod error;
 pub mod events;
 pub mod hw;

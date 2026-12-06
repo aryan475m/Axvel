@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 axvel-agent.workspace = true
 axvel-artifacts.workspace = true
+axvel-browser.workspace = true
 axvel-code.workspace = true
 axvel-core.workspace = true
 axvel-exec.workspace = true

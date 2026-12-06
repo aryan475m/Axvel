@@ -1,6 +1,7 @@
 //! Fixed tool registry, spill-over blob paging, file read deduplication,
 //! and lazy nested `AGENTS.md` discovery.
 
+pub mod browser;
 pub mod builtin;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
+use axvel_browser::BrowserManager;
 use axvel_core::{BlobStore, Store};
 use axvel_inference::providers::ToolSpec;
 use axvel_protocol::ids::SessionId;
@@ -40,6 +42,8 @@ pub struct ToolCtx<'a> {
     pub skills: &'a RwLock<SkillRegistry>,
     /// Supervised MCP host.
     pub mcp: &'a McpHost,
+    /// Optional headless browser manager.
+    pub browser: Option<&'a BrowserManager>,
     /// Cancellation token for the active turn.
     pub cancel: &'a CancellationToken,
 }
@@ -256,7 +260,7 @@ pub fn discover_nested_agents_md(
     discovered
 }
 
-/// Fixed registry holding the 12 core + meta tools in deterministic order.
+/// Fixed registry holding the 19 core, browser, and meta tools in deterministic order.
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     specs: Arc<[ToolSpec]>,
@@ -269,9 +273,15 @@ impl Default for ToolRegistry {
 }
 
 impl ToolRegistry {
-    /// Construct the fixed Milestone 1 tool registry.
+    /// Construct the fixed tool registry with default browser URL rules.
     #[must_use]
     pub fn standard() -> Self {
+        Self::with_browser_allow_file_urls(false)
+    }
+
+    /// Construct the fixed tool registry configuring whether `file://` URLs are allowed.
+    #[must_use]
+    pub fn with_browser_allow_file_urls(allow_file_urls: bool) -> Self {
         let items: Vec<Arc<dyn Tool>> = vec![
             Arc::new(builtin::ReadFileTool::new()),
             Arc::new(builtin::ListDirTool::new()),
@@ -285,6 +295,13 @@ impl ToolRegistry {
             Arc::new(builtin::LoadSkillTool::new()),
             Arc::new(builtin::DescribeToolTool::new()),
             Arc::new(builtin::CallToolTool::new()),
+            Arc::new(browser::BrowserNavigateTool::new(allow_file_urls)),
+            Arc::new(browser::BrowserSnapshotTool::new()),
+            Arc::new(browser::BrowserClickTool::new()),
+            Arc::new(browser::BrowserTypeTool::new()),
+            Arc::new(browser::BrowserConsoleTool::new()),
+            Arc::new(browser::BrowserScreenshotTool::new()),
+            Arc::new(browser::BrowserEvalTool::new()),
         ];
 
         let mut tools = BTreeMap::new();

@@ -172,7 +172,7 @@ async fn tools_read_dedup_spillover_patch_and_nested_agents() {
     let mcp = McpHost::new();
     let cancel = CancellationToken::new();
     let registry = ToolRegistry::standard();
-    assert_eq!(registry.specs().len(), 12);
+    assert_eq!(registry.specs().len(), 19);
 
     let ctx = ToolCtx {
         session_id: &session.id,
@@ -184,6 +184,7 @@ async fn tools_read_dedup_spillover_patch_and_nested_agents() {
         read_tracker: &tracker,
         skills: &skills,
         mcp: &mcp,
+        browser: None,
         cancel: &cancel,
     };
 
@@ -321,5 +322,79 @@ fn autonomy_levels_and_turbo_built_in_denies() {
     assert_eq!(
         engine.evaluate(None, "shell", &force_push).decision,
         PolicyDecision::Deny
+    );
+}
+
+#[test]
+fn browser_tools_policy_routing() {
+    let ws = PathBuf::from(".");
+    let registry = ToolRegistry::standard();
+    let nav = registry.get("browser_navigate").expect("browser_navigate");
+    let eval_tool = registry.get("browser_eval").expect("browser_eval");
+    let snapshot = registry.get("browser_snapshot").expect("browser_snapshot");
+
+    let mut strict = PolicyEngine::new(PolicyConfig {
+        approve_policy: ApprovePolicy::Strict,
+        rules: Vec::new(),
+    });
+
+    // Loopback URLs are low-risk and allowed even under Strict policy.
+    for local_url in [
+        "http://localhost:3000/app",
+        "http://127.0.0.1:8080",
+        "http://[::1]:5173/",
+    ] {
+        let fx = nav.effects(&ws, &json!({ "url": local_url }));
+        let ev = strict.evaluate(None, "browser_navigate", &fx);
+        assert_eq!(
+            ev.decision,
+            PolicyDecision::Allow,
+            "expected allow for {local_url}"
+        );
+    }
+
+    // External URLs require approval under Strict and Ci, allowed under Auto.
+    let ext_fx = nav.effects(&ws, &json!({ "url": "https://example.com/docs" }));
+    assert_eq!(
+        strict.evaluate(None, "browser_navigate", &ext_fx).decision,
+        PolicyDecision::Ask
+    );
+    strict.set_approve_policy(ApprovePolicy::Ci);
+    assert_eq!(
+        strict.evaluate(None, "browser_navigate", &ext_fx).decision,
+        PolicyDecision::Ask
+    );
+    strict.set_approve_policy(ApprovePolicy::Auto);
+    assert_eq!(
+        strict.evaluate(None, "browser_navigate", &ext_fx).decision,
+        PolicyDecision::Allow
+    );
+
+    // Blocked schemes remain denied even under Auto policy.
+    for bad_url in [
+        "javascript:alert(1)",
+        "chrome://settings",
+        "file:///etc/passwd",
+    ] {
+        let fx = nav.effects(&ws, &json!({ "url": bad_url }));
+        assert_eq!(
+            strict.evaluate(None, "browser_navigate", &fx).decision,
+            PolicyDecision::Deny,
+            "expected deny for {bad_url}"
+        );
+    }
+
+    // `browser_eval` routes through execution approval under Strict/Ci.
+    let eval_fx = eval_tool.effects(&ws, &json!({ "script": "document.title" }));
+    strict.set_approve_policy(ApprovePolicy::Strict);
+    let eval_decision = strict.evaluate(None, "browser_eval", &eval_fx);
+    assert_eq!(eval_decision.decision, PolicyDecision::Ask);
+    assert_eq!(eval_decision.risk, axvel_protocol::events::RiskLevel::High);
+
+    // Read-only DOM snapshot is low-risk and allowed.
+    let snap_fx = snapshot.effects(&ws, &json!({}));
+    assert_eq!(
+        strict.evaluate(None, "browser_snapshot", &snap_fx).decision,
+        PolicyDecision::Allow
     );
 }

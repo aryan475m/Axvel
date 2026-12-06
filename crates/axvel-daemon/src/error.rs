@@ -2,6 +2,7 @@
 
 use axvel_agent::AgentError;
 use axvel_artifacts::ArtifactError;
+use axvel_browser::BrowserError;
 use axvel_code::CodeError;
 use axvel_core::CoreError;
 use axvel_exec::ExecError;
@@ -45,6 +46,10 @@ pub enum DaemonError {
     /// Versioned artifact persistence error.
     #[error("artifact error: {0}")]
     Artifact(#[from] ArtifactError),
+
+    /// Headless browser automation error.
+    #[error("browser error: {0}")]
+    Browser(#[from] BrowserError),
 
     /// Multi-agent DAG orchestrator error.
     #[error("orchestrator error: {0}")]

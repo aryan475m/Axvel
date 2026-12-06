@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use axvel_agent::{AgentError, ApprovePolicy, McpServerStatus};
+use axvel_agent::{AgentError, ApprovePolicy, Effects, McpServerStatus, PolicyDecision};
 use axvel_artifacts::{AddCommentRequest, ArtifactError};
+use axvel_browser::{BrowserError, UrlClassification, classify_url, discover_browser};
 use axvel_code::{CodeError, RepoMapIndex, SearchOptions, search_workspace};
 use axvel_core::{InstalledModelRecord, StoredEndpointRecord};
 use axvel_exec::{ExecError, PtySpawnSpec};
@@ -39,7 +40,12 @@ use axvel_protocol::methods::{
     ArtifactsCommentResult, ArtifactsGet, ArtifactsGetParams, ArtifactsGetResult, ArtifactsList,
     ArtifactsListParams, ArtifactsListResult, ArtifactsResolveComment,
     ArtifactsResolveCommentParams, ArtifactsResolveCommentResult, ArtifactsSetStatus,
-    ArtifactsSetStatusParams, ArtifactsSetStatusResult, AutonomyLevel, CheckpointCreate,
+    ArtifactsSetStatusParams, ArtifactsSetStatusResult, AutonomyLevel, BrowserAction,
+    BrowserActionKind, BrowserActionParams, BrowserClose, BrowserCloseParams, BrowserCloseResult,
+    BrowserConsole, BrowserConsoleParams, BrowserConsoleResult, BrowserNavigate,
+    BrowserNavigateParams, BrowserNetwork, BrowserNetworkParams, BrowserNetworkResult, BrowserOpen,
+    BrowserOpenParams, BrowserPageResult, BrowserScreenshot, BrowserScreenshotParams,
+    BrowserSnapshot, BrowserSnapshotParams, BrowserStatus, BrowserStatusParams, CheckpointCreate,
     CheckpointCreateParams, CheckpointDiff, CheckpointDiffParams, CheckpointList,
     CheckpointListParams, CheckpointListResult, CheckpointSummary, CodeRepoMap, CodeRepoMapParams,
     CodeRepoMapResult, CodeSearch, CodeSearchMatch, CodeSearchParams, CodeSearchResult,
@@ -415,6 +421,42 @@ impl DaemonRpcHandler {
                 Ok(p) => self.handle_artifacts_set_status(p).await,
                 Err(e) => Err(e),
             },
+            BrowserOpen::METHOD => match parse_params::<BrowserOpenParams>(params) {
+                Ok(p) => self.handle_browser_open(p).await,
+                Err(e) => Err(e),
+            },
+            BrowserNavigate::METHOD => match parse_params::<BrowserNavigateParams>(params) {
+                Ok(p) => self.handle_browser_navigate(p).await,
+                Err(e) => Err(e),
+            },
+            BrowserAction::METHOD => match parse_params::<BrowserActionParams>(params) {
+                Ok(p) => self.handle_browser_action(p).await,
+                Err(e) => Err(e),
+            },
+            BrowserSnapshot::METHOD => match parse_params::<BrowserSnapshotParams>(params) {
+                Ok(p) => self.handle_browser_snapshot(p).await,
+                Err(e) => Err(e),
+            },
+            BrowserScreenshot::METHOD => match parse_params::<BrowserScreenshotParams>(params) {
+                Ok(p) => self.handle_browser_screenshot(p).await,
+                Err(e) => Err(e),
+            },
+            BrowserConsole::METHOD => match parse_params::<BrowserConsoleParams>(params) {
+                Ok(p) => self.handle_browser_console(p).await,
+                Err(e) => Err(e),
+            },
+            BrowserNetwork::METHOD => match parse_params::<BrowserNetworkParams>(params) {
+                Ok(p) => self.handle_browser_network(p).await,
+                Err(e) => Err(e),
+            },
+            BrowserStatus::METHOD => match parse_params::<BrowserStatusParams>(params) {
+                Ok(p) => self.handle_browser_status(p).await,
+                Err(e) => Err(e),
+            },
+            BrowserClose::METHOD => match parse_params::<BrowserCloseParams>(params) {
+                Ok(p) => self.handle_browser_close(p).await,
+                Err(e) => Err(e),
+            },
             other => Err(JsonRpcError::new(
                 error_codes::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),
@@ -494,6 +536,22 @@ impl DaemonRpcHandler {
                 lsp.total_errors,
                 lsp.total_warnings
             ),
+        });
+
+        let active_browsers = self.service.browser_manager().active_session_count().await;
+        let browser_msg =
+            match discover_browser(self.service.config().browser.executable_path.as_deref()) {
+                Ok(found) => format!(
+                    "{} ({}) · {active_browsers} active session(s)",
+                    found.name,
+                    found.path.display()
+                ),
+                Err(err) => format!("not detected ({err}) · {active_browsers} active session(s)"),
+            };
+        checks.push(DoctorCheck {
+            name: "browser".to_owned(),
+            ok: true,
+            message: browser_msg,
         });
 
         let healthy = checks.iter().all(|c| c.ok);
@@ -666,6 +724,11 @@ impl DaemonRpcHandler {
         &self,
         params: SessionDeleteParams,
     ) -> Result<Value, JsonRpcError> {
+        let _ = self
+            .service
+            .browser_manager()
+            .close(&params.session_id)
+            .await;
         let ok = self
             .service
             .store()
@@ -2667,6 +2730,202 @@ impl DaemonRpcHandler {
                 .await;
         }
     }
+
+    fn enforce_browser_url_policy(
+        &self,
+        session_id: &SessionId,
+        raw_url: &str,
+    ) -> Result<(), JsonRpcError> {
+        let allow_file = self.service.config().browser.allow_file_urls;
+        match classify_url(raw_url, allow_file) {
+            UrlClassification::Local { .. } => Ok(()),
+            UrlClassification::Blocked { reason } => Err(JsonRpcError::new(
+                error_codes::POLICY_DENIED,
+                format!("blocked URL '{raw_url}': {reason}"),
+                None,
+            )),
+            UrlClassification::External { host, .. } => {
+                let eval = {
+                    let policy = self
+                        .service
+                        .agent()
+                        .policy()
+                        .read()
+                        .map_err(|_| internal_err("policy lock poisoned"))?;
+                    policy.evaluate(Some(session_id), "browser_navigate", &Effects::Net(host))
+                };
+                match eval.decision {
+                    PolicyDecision::Allow => Ok(()),
+                    PolicyDecision::Ask | PolicyDecision::Deny => Err(JsonRpcError::new(
+                        error_codes::POLICY_DENIED,
+                        format!(
+                            "browser navigation to external URL '{raw_url}' denied by policy: {}",
+                            eval.reason
+                        ),
+                        None,
+                    )),
+                }
+            }
+        }
+    }
+
+    fn enforce_browser_eval_policy(
+        &self,
+        session_id: &SessionId,
+        script: &str,
+    ) -> Result<(), JsonRpcError> {
+        let preview: String = script.chars().take(60).collect();
+        let eval = {
+            let policy = self
+                .service
+                .agent()
+                .policy()
+                .read()
+                .map_err(|_| internal_err("policy lock poisoned"))?;
+            policy.evaluate(
+                Some(session_id),
+                "browser_eval",
+                &Effects::Exec {
+                    cmd: format!("browser_eval {preview}"),
+                    cwd: None,
+                },
+            )
+        };
+        match eval.decision {
+            PolicyDecision::Allow => Ok(()),
+            PolicyDecision::Ask | PolicyDecision::Deny => Err(JsonRpcError::new(
+                error_codes::POLICY_DENIED,
+                format!("browser eval denied by policy: {}", eval.reason),
+                None,
+            )),
+        }
+    }
+
+    async fn handle_browser_open(&self, params: BrowserOpenParams) -> Result<Value, JsonRpcError> {
+        if let Some(ref url) = params.url {
+            self.enforce_browser_url_policy(&params.session_id, url)?;
+        }
+        let page = self
+            .service
+            .browser_manager()
+            .open(&params.session_id, params.url.as_deref(), params.viewport)
+            .await
+            .map_err(browser_to_rpc)?;
+        ok_json(BrowserPageResult { page })
+    }
+
+    async fn handle_browser_navigate(
+        &self,
+        params: BrowserNavigateParams,
+    ) -> Result<Value, JsonRpcError> {
+        self.enforce_browser_url_policy(&params.session_id, &params.url)?;
+        let page = self
+            .service
+            .browser_manager()
+            .navigate(&params.session_id, &params.url, None)
+            .await
+            .map_err(browser_to_rpc)?;
+        ok_json(BrowserPageResult { page })
+    }
+
+    async fn handle_browser_action(
+        &self,
+        params: BrowserActionParams,
+    ) -> Result<Value, JsonRpcError> {
+        if params.action == BrowserActionKind::Eval {
+            let script = params.script.as_deref().unwrap_or("");
+            self.enforce_browser_eval_policy(&params.session_id, script)?;
+        }
+        let res = self
+            .service
+            .browser_manager()
+            .execute_action(&params)
+            .await
+            .map_err(browser_to_rpc)?;
+        ok_json(res)
+    }
+
+    async fn handle_browser_snapshot(
+        &self,
+        params: BrowserSnapshotParams,
+    ) -> Result<Value, JsonRpcError> {
+        let snap = self
+            .service
+            .browser_manager()
+            .dom_snapshot(&params.session_id)
+            .await
+            .map_err(browser_to_rpc)?;
+        ok_json(snap)
+    }
+
+    async fn handle_browser_screenshot(
+        &self,
+        params: BrowserScreenshotParams,
+    ) -> Result<Value, JsonRpcError> {
+        let shot = self
+            .service
+            .browser_manager()
+            .screenshot(&params.session_id, params.full_page.unwrap_or(false))
+            .await
+            .map_err(browser_to_rpc)?;
+        ok_json(shot)
+    }
+
+    async fn handle_browser_console(
+        &self,
+        params: BrowserConsoleParams,
+    ) -> Result<Value, JsonRpcError> {
+        let entries = self
+            .service
+            .browser_manager()
+            .console(&params.session_id, params.limit)
+            .await
+            .map_err(browser_to_rpc)?;
+        ok_json(BrowserConsoleResult { entries })
+    }
+
+    async fn handle_browser_network(
+        &self,
+        params: BrowserNetworkParams,
+    ) -> Result<Value, JsonRpcError> {
+        let entries = self
+            .service
+            .browser_manager()
+            .network(
+                &params.session_id,
+                params.errors_only.unwrap_or(false),
+                params.limit,
+            )
+            .await
+            .map_err(browser_to_rpc)?;
+        ok_json(BrowserNetworkResult { entries })
+    }
+
+    async fn handle_browser_status(
+        &self,
+        params: BrowserStatusParams,
+    ) -> Result<Value, JsonRpcError> {
+        let status = self
+            .service
+            .browser_manager()
+            .status(&params.session_id)
+            .await
+            .map_err(browser_to_rpc)?;
+        ok_json(status)
+    }
+
+    async fn handle_browser_close(
+        &self,
+        params: BrowserCloseParams,
+    ) -> Result<Value, JsonRpcError> {
+        let closed = self
+            .service
+            .browser_manager()
+            .close(&params.session_id)
+            .await
+            .map_err(browser_to_rpc)?;
+        ok_json(BrowserCloseResult { closed })
+    }
 }
 
 fn exec_to_rpc(err: ExecError) -> JsonRpcError {
@@ -2986,6 +3245,18 @@ fn artifact_to_rpc(err: ArtifactError) -> JsonRpcError {
     let code = match &err {
         ArtifactError::NotFound(_) | ArtifactError::InvalidVersion { .. } => error_codes::NOT_FOUND,
         ArtifactError::InvalidInput(_) => error_codes::INVALID_PARAMS,
+        _ => error_codes::INTERNAL_ERROR,
+    };
+    JsonRpcError::new(code, err.to_string(), None)
+}
+
+fn browser_to_rpc(err: BrowserError) -> JsonRpcError {
+    let code = match &err {
+        BrowserError::UrlBlocked { .. } | BrowserError::ApprovalRequired { .. } => {
+            error_codes::POLICY_DENIED
+        }
+        BrowserError::SessionNotFound(_) => error_codes::NOT_FOUND,
+        BrowserError::InvalidInput(_) => error_codes::INVALID_PARAMS,
         _ => error_codes::INTERNAL_ERROR,
     };
     JsonRpcError::new(code, err.to_string(), None)

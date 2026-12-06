@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::browser::{BrowserConsoleEntryDto, BrowserNetworkEntryDto};
 use crate::error::ProtocolError;
 use crate::ids::{ApprovalId, CheckpointId, SessionId, ToolCallId, TurnId};
 use crate::orchestrator::{
@@ -89,6 +90,15 @@ pub enum EventTopic {
     /// Session metadata (such as title) was updated.
     #[serde(rename = "session.updated")]
     SessionUpdated,
+    /// Browser page state or active status changed.
+    #[serde(rename = "browser.updated")]
+    BrowserUpdated,
+    /// A browser console log or exception entry was captured.
+    #[serde(rename = "browser.console_entry")]
+    BrowserConsoleEntry,
+    /// A browser network response or failure entry was captured.
+    #[serde(rename = "browser.network_entry")]
+    BrowserNetworkEntry,
 }
 
 impl EventTopic {
@@ -120,6 +130,9 @@ impl EventTopic {
             Self::TerminalOutput => "terminal.output",
             Self::TerminalExit => "terminal.exit",
             Self::SessionUpdated => "session.updated",
+            Self::BrowserUpdated => "browser.updated",
+            Self::BrowserConsoleEntry => "browser.console_entry",
+            Self::BrowserNetworkEntry => "browser.network_entry",
         }
     }
 }
@@ -159,6 +172,9 @@ impl FromStr for EventTopic {
             "terminal.output" => Ok(Self::TerminalOutput),
             "terminal.exit" => Ok(Self::TerminalExit),
             "session.updated" => Ok(Self::SessionUpdated),
+            "browser.updated" => Ok(Self::BrowserUpdated),
+            "browser.console_entry" => Ok(Self::BrowserConsoleEntry),
+            "browser.network_entry" => Ok(Self::BrowserNetworkEntry),
             _ => Err(ProtocolError::UnknownEventTopic(s.to_owned())),
         }
     }
@@ -523,4 +539,41 @@ pub struct DiagnosticsUpdatedData {
     pub total_errors: usize,
     /// Total cached warning count across the workspace.
     pub total_warnings: usize,
+}
+
+/// Payload for `browser.updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserUpdatedData {
+    /// Owning session identifier.
+    pub session_id: SessionId,
+    /// Whether a browser session is currently active.
+    pub active: bool,
+    /// Current page URL if active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Current document title if active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Total console error/exception entries in the session ring buffer.
+    pub console_errors: usize,
+    /// Total failed/HTTP>=400 network entries in the session ring buffer.
+    pub network_errors: usize,
+}
+
+/// Payload for `browser.console_entry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserConsoleEntryData {
+    /// Owning session identifier.
+    pub session_id: SessionId,
+    /// Captured console log or exception entry.
+    pub entry: BrowserConsoleEntryDto,
+}
+
+/// Payload for `browser.network_entry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserNetworkEntryData {
+    /// Owning session identifier.
+    pub session_id: SessionId,
+    /// Captured network response or failure entry.
+    pub entry: BrowserNetworkEntryDto,
 }

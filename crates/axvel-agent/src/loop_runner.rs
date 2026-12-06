@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Instant;
 
+use axvel_browser::BrowserManager;
 use axvel_core::config::ContextConfig;
 use axvel_core::{
     ApprovalRecord, BlobStore, CheckpointRecord, EventBus, Store, ToolCallRecord, TurnRecord,
@@ -112,6 +113,7 @@ pub struct AgentRunner {
     tools: Arc<ToolRegistry>,
     lsp: Arc<LspPool>,
     hooks: Arc<HookRunner>,
+    browser: Option<Arc<BrowserManager>>,
     context_cfg: ContextConfig,
     default_max_steps: usize,
     sessions: Arc<AsyncMutex<HashMap<SessionId, Arc<AsyncMutex<SessionRuntime>>>>>,
@@ -153,6 +155,7 @@ impl AgentRunner {
             tools,
             lsp: Arc::new(LspPool::default()),
             hooks: Arc::new(HookRunner::empty()),
+            browser: None,
             context_cfg,
             default_max_steps,
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -179,6 +182,19 @@ impl AgentRunner {
     pub fn with_hooks(mut self, hooks: Arc<HookRunner>) -> Self {
         self.hooks = hooks;
         self
+    }
+
+    /// Attach a shared [`BrowserManager`] for session-scoped browser tools.
+    #[must_use]
+    pub fn with_browser(mut self, browser: Arc<BrowserManager>) -> Self {
+        self.browser = Some(browser);
+        self
+    }
+
+    /// Borrow the optional headless browser manager.
+    #[must_use]
+    pub fn browser(&self) -> Option<&Arc<BrowserManager>> {
+        self.browser.as_ref()
     }
 
     /// Borrow the shared LSP client pool.
@@ -705,6 +721,7 @@ impl AgentRunner {
                     read_tracker: &read_tracker,
                     skills: &self.skills,
                     mcp: &self.mcp,
+                    browser: self.browser.as_deref(),
                     cancel: &cancel,
                 };
 
@@ -1832,6 +1849,7 @@ impl AgentRunner {
             read_tracker: &rt.read_tracker,
             skills: &self.skills,
             mcp: &self.mcp,
+            browser: self.browser.as_deref(),
             cancel: &prepared.cancel,
         };
 

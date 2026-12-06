@@ -9,6 +9,7 @@ use axvel_agent::{
     AgentRunner, ApprovalBroker, McpHost, PolicyConfig, PolicyEngine, SkillRegistry, ToolRegistry,
 };
 use axvel_artifacts::ArtifactStore;
+use axvel_browser::BrowserManager;
 use axvel_core::{AxvelConfig, AxvelPaths, BlobStore, EventBus, Store, StoredEndpointRecord};
 use axvel_exec::{PtyEvent, PtyManager};
 use axvel_hooks::HookRunner;
@@ -77,6 +78,7 @@ pub struct DaemonService {
     pty_manager: Arc<PtyManager>,
     lsp_pool: Arc<LspPool>,
     hook_runner: Arc<HookRunner>,
+    browser_manager: Arc<BrowserManager>,
     downloads: Arc<Mutex<HashMap<String, TrackedDownload>>>,
     agent: AgentRunner,
     artifacts: Arc<ArtifactStore>,
@@ -176,9 +178,17 @@ impl DaemonService {
             opts.workspace.as_deref(),
         )?));
         let mcp = Arc::new(McpHost::new());
-        let tools = Arc::new(ToolRegistry::standard());
+        let tools = Arc::new(ToolRegistry::with_browser_allow_file_urls(
+            config.browser.allow_file_urls,
+        ));
         let lsp_pool = Arc::new(LspPool::new(config.lsp.clone()));
         let hook_runner = Arc::new(HookRunner::new(paths.config_file()));
+        let browser_manager = Arc::new(BrowserManager::new(
+            config.browser.clone(),
+            blobs.clone(),
+            Some(store.clone()),
+            Some(event_bus.clone()),
+        ));
 
         let agent = AgentRunner::new(
             store.clone(),
@@ -194,7 +204,8 @@ impl DaemonService {
         )
         .with_max_steps(config.effective_agent_max_steps())
         .with_lsp(Arc::clone(&lsp_pool))
-        .with_hooks(Arc::clone(&hook_runner));
+        .with_hooks(Arc::clone(&hook_runner))
+        .with_browser(Arc::clone(&browser_manager));
 
         let artifacts = Arc::new(ArtifactStore::new(store.clone(), blobs.clone()).await?);
         let orch_store = OrchestratorStore::new(store.clone()).await?;
@@ -238,6 +249,7 @@ impl DaemonService {
             pty_manager,
             lsp_pool,
             hook_runner,
+            browser_manager,
             downloads: Arc::new(Mutex::new(HashMap::new())),
             agent,
             artifacts,
@@ -334,6 +346,12 @@ impl DaemonService {
         &self.hook_runner
     }
 
+    /// Borrow session-scoped headless CDP browser manager.
+    #[must_use]
+    pub fn browser_manager(&self) -> &Arc<BrowserManager> {
+        &self.browser_manager
+    }
+
     /// Borrow multi-turn agent runner.
     #[must_use]
     pub fn agent(&self) -> &AgentRunner {
@@ -388,6 +406,7 @@ impl DaemonService {
             "hooks".to_owned(),
             "artifacts".to_owned(),
             "orchestrator".to_owned(),
+            "browser".to_owned(),
         ];
         let handler = Arc::new(DaemonRpcHandler::new(Arc::clone(self)));
         let server = IpcServer::bind(
@@ -486,6 +505,7 @@ impl DaemonService {
         self.orchestrator.shutdown_all().await;
         self.lsp_pool.shutdown_all().await;
         self.agent.mcp().shutdown_all().await;
+        self.browser_manager.close_all().await;
         self.store.shutdown().await;
     }
 }

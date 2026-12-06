@@ -10,7 +10,7 @@ pub mod paths;
 pub mod store;
 
 pub use blobs::{BlobEntry, BlobStore};
-pub use config::{AgentConfig, AxvelConfig, OrchestratorConfig};
+pub use config::{AgentConfig, AxvelConfig, BrowserConfig, OrchestratorConfig};
 pub use error::CoreError;
 pub use events::{EventBus, EventSubscription};
 pub use logging::{LogGuard, init_logging};

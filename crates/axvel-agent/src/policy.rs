@@ -398,6 +398,15 @@ fn default_builtin_rules() -> Vec<PolicyRule> {
             decision: PolicyDecision::Deny,
             reason: Some("destructive shell command is denied by default".to_owned()),
         },
+        PolicyRule {
+            tool: "browser_navigate".to_owned(),
+            match_criteria: RuleMatch {
+                host: vec!["blocked:".to_owned()],
+                ..RuleMatch::default()
+            },
+            decision: PolicyDecision::Deny,
+            reason: Some("navigation to blocked URL scheme is denied by default".to_owned()),
+        },
     ]
 }
 

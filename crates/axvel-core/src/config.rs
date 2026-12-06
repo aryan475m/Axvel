@@ -1,7 +1,7 @@
 //! Layered TOML configuration (`defaults < global < workspace < AXVEL_* env < overrides`).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use figment::Figment;
 use figment::providers::{Env, Format, Serialized, Toml};
@@ -31,6 +31,42 @@ pub struct AxvelConfig {
     pub lsp: LspConfig,
     /// Multi-agent orchestrator concurrency and role-to-model routing settings.
     pub orchestrator: OrchestratorConfig,
+    /// Headless CDP browser automation settings.
+    pub browser: BrowserConfig,
+}
+
+/// Headless CDP browser discovery, safety, and telemetry settings (`[browser]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserConfig {
+    /// Optional explicit path to a Chromium-based browser executable.
+    pub executable_path: Option<PathBuf>,
+    /// Allow `file://` URLs in browser navigation (disabled by default for safety).
+    pub allow_file_urls: bool,
+    /// Default viewport width in pixels (default `1280`).
+    pub default_viewport_width: u32,
+    /// Default viewport height in pixels (default `800`).
+    pub default_viewport_height: u32,
+    /// Maximum console entries retained per browser session ring buffer (default `200`).
+    pub max_console_entries: usize,
+    /// Maximum network entries retained per browser session ring buffer (default `200`).
+    pub max_network_entries: usize,
+    /// Default timeout in milliseconds for browser launch and CDP operations (default `30000`).
+    pub timeout_ms: u64,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            executable_path: None,
+            allow_file_urls: false,
+            default_viewport_width: 1280,
+            default_viewport_height: 800,
+            max_console_entries: 200,
+            max_network_entries: 200,
+            timeout_ms: 30_000,
+        }
+    }
 }
 
 /// Interactive agent execution settings (`[agent]`).
