@@ -13,8 +13,10 @@ use axvel_orchestrator::{
     AgentRole, DebuggerContext, InferenceSemaphore, NodeExecContext, NodeExecOutput, NodeExecutor,
     NodeStatus, OrchestrationRun, OrchestratorEngine, OrchestratorError, OrchestratorStore,
     PlanOutput, PlannedTask, PlannerContext, ReviewOutput, RunStatus, SlotPool, StartRunRequest,
-    TaskNode, WorktreeCoordinator, compute_stages, validate_dag,
+    TaskNode, WorktreeCoordinator, compute_stages, role_system_prompt, validate_dag,
 };
+use axvel_protocol::events::{EventTopic, OrchestratorNodeUpdatedData, OrchestratorRunUpdatedData};
+use axvel_protocol::orchestrator::OrchestrationRunStatusDto;
 use chrono::Utc;
 use tempfile::TempDir;
 use tokio::sync::{Barrier, Mutex, Notify};
@@ -191,11 +193,11 @@ impl NodeExecutor for ScriptedTestExecutor {
     }
 }
 
-async fn setup_engine(
+async fn setup_engine_with_bus(
     tmp: &TempDir,
     executor: Arc<dyn NodeExecutor>,
     config: OrchestratorConfig,
-) -> OrchestratorEngine {
+) -> (OrchestratorEngine, EventBus) {
     let paths = AxvelPaths::from_root(tmp.path().join("axvel-home"));
     paths.ensure_dirs().expect("ensure dirs");
     let store = Store::open_in_memory().await.expect("open store");
@@ -207,7 +209,23 @@ async fn setup_engine(
             .expect("artifacts"),
     );
     let orch_store = OrchestratorStore::new(store).await.expect("orch store");
-    OrchestratorEngine::new(orch_store, artifacts, event_bus, paths, config, executor)
+    let engine = OrchestratorEngine::new(
+        orch_store,
+        artifacts,
+        event_bus.clone(),
+        paths,
+        config,
+        executor,
+    );
+    (engine, event_bus)
+}
+
+async fn setup_engine(
+    tmp: &TempDir,
+    executor: Arc<dyn NodeExecutor>,
+    config: OrchestratorConfig,
+) -> OrchestratorEngine {
+    setup_engine_with_bus(tmp, executor, config).await.0
 }
 
 async fn wait_for_run_status(
@@ -716,4 +734,182 @@ async fn parallel_coders_isolate_in_scratch_worktrees_and_merge_sequentially_wit
         fs::read_to_string(ws.join("README.md")).expect("main preserved"),
         "# Uncommitted local edit\n"
     );
+}
+
+#[test]
+fn role_system_prompts_include_host_environment_and_tool_guidance() {
+    for role in [
+        AgentRole::Planner,
+        AgentRole::Coder,
+        AgentRole::Reviewer,
+        AgentRole::Debugger,
+    ] {
+        let prompt = role_system_prompt(role);
+        assert!(prompt.contains("## Host Environment"), "role {role:?}");
+        assert!(
+            prompt.contains(&format!("- OS: `{}`", std::env::consts::OS)),
+            "role {role:?}"
+        );
+        assert!(prompt.contains("read_file"), "role {role:?}");
+        assert!(
+            prompt.contains("Prefer built-in workspace tools"),
+            "role {role:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn orchestrator_emits_live_slot_utilization_during_execution_and_on_completion_or_cancel() {
+    // Part 1: Active permit observed via OrchestratorNodeUpdated, then drops to 0 on completion.
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws-slots");
+    fs::create_dir_all(&ws).expect("mkdir");
+
+    let exec = Arc::new(ScriptedTestExecutor {
+        diamond_barrier: Some(Arc::new(Barrier::new(2))),
+        ..ScriptedTestExecutor::new(SlotPool::Cloud)
+    });
+    let (engine, bus) = setup_engine_with_bus(&tmp, exec, OrchestratorConfig::default()).await;
+    let (mut sub, _) = bus
+        .subscribe(
+            None,
+            None,
+            vec![
+                EventTopic::OrchestratorNodeUpdated,
+                EventTopic::OrchestratorRunUpdated,
+            ],
+        )
+        .await
+        .expect("subscribe");
+
+    let snap = engine
+        .start_preplanned_run(
+            StartRunRequest {
+                session_id: "s_slots".to_owned(),
+                workspace: ws.clone(),
+                goal: "Live slot telemetry".to_owned(),
+                auto_approve_plan: true,
+                max_local_slots: Some(1),
+                max_cloud_slots: Some(3),
+            },
+            vec![
+                TaskNode::new("b", "Branch B", "Work B", AgentRole::Coder, vec![], 0),
+                TaskNode::new("c", "Branch C", "Work C", AgentRole::Coder, vec![], 0),
+            ],
+        )
+        .await
+        .expect("start preplanned");
+
+    let done = wait_for_run_status(&engine, &snap.run.id, &[RunStatus::Completed]).await;
+    assert_eq!(done.slots.cloud_in_use, 0);
+
+    let mut observed_in_use = false;
+    let mut final_cloud_in_use = None;
+    while let Ok(Some(env)) = tokio::time::timeout(Duration::from_millis(100), sub.recv()).await {
+        match env.topic {
+            EventTopic::OrchestratorNodeUpdated => {
+                let data: OrchestratorNodeUpdatedData =
+                    serde_json::from_value(env.data).expect("decode node_updated");
+                if data.slots.cloud_in_use >= 1 {
+                    observed_in_use = true;
+                }
+                final_cloud_in_use = Some(data.slots.cloud_in_use);
+            }
+            EventTopic::OrchestratorRunUpdated => {
+                let data: OrchestratorRunUpdatedData =
+                    serde_json::from_value(env.data).expect("decode run_updated");
+                if data.slots.cloud_in_use >= 1 {
+                    observed_in_use = true;
+                }
+                final_cloud_in_use = Some(data.slots.cloud_in_use);
+                if data.run.status == OrchestrationRunStatusDto::Completed {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        observed_in_use,
+        "must observe cloud_in_use >= 1 while nodes hold InferenceSemaphore permits"
+    );
+    assert_eq!(final_cloud_in_use, Some(0));
+
+    // Part 2: Cancellation immediately drops local_in_use back to 0 in emitted events.
+    let tmp2 = TempDir::new().expect("tempdir 2");
+    let ws2 = tmp2.path().join("ws-slots-cancel");
+    fs::create_dir_all(&ws2).expect("mkdir 2");
+
+    let hang_notify = Arc::new(Notify::new());
+    let exec_cancel = Arc::new(ScriptedTestExecutor {
+        hang_notify: Some(Arc::clone(&hang_notify)),
+        ..ScriptedTestExecutor::new(SlotPool::Local)
+    });
+    let (engine2, bus2) =
+        setup_engine_with_bus(&tmp2, exec_cancel, OrchestratorConfig::default()).await;
+    let (mut sub2, _) = bus2
+        .subscribe(
+            None,
+            None,
+            vec![
+                EventTopic::OrchestratorNodeUpdated,
+                EventTopic::OrchestratorRunUpdated,
+            ],
+        )
+        .await
+        .expect("subscribe 2");
+
+    let snap2 = engine2
+        .start_preplanned_run(
+            StartRunRequest {
+                session_id: "s_slots_cancel".to_owned(),
+                workspace: ws2,
+                goal: "Cancel slot telemetry".to_owned(),
+                auto_approve_plan: true,
+                max_local_slots: Some(1),
+                max_cloud_slots: Some(3),
+            },
+            vec![TaskNode::new(
+                "hang",
+                "Hang",
+                "Wait for cancel",
+                AgentRole::Coder,
+                vec![],
+                0,
+            )],
+        )
+        .await
+        .expect("start cancel run");
+
+    hang_notify.notified().await;
+    assert_eq!(engine2.slot_utilization().local_in_use, 1);
+
+    let (_, _, slots_after_cancel) = engine2.cancel_run(&snap2.run.id).await.expect("cancel_run");
+    assert_eq!(slots_after_cancel.local_in_use, 0);
+
+    let mut observed_local_in_use = false;
+    let mut last_local_in_use = None;
+    while let Ok(Some(env)) = tokio::time::timeout(Duration::from_millis(100), sub2.recv()).await {
+        match env.topic {
+            EventTopic::OrchestratorNodeUpdated => {
+                let data: OrchestratorNodeUpdatedData =
+                    serde_json::from_value(env.data).expect("decode node_updated");
+                if data.slots.local_in_use >= 1 {
+                    observed_local_in_use = true;
+                }
+                last_local_in_use = Some(data.slots.local_in_use);
+            }
+            EventTopic::OrchestratorRunUpdated => {
+                let data: OrchestratorRunUpdatedData =
+                    serde_json::from_value(env.data).expect("decode run_updated");
+                last_local_in_use = Some(data.slots.local_in_use);
+                if data.run.status == OrchestrationRunStatusDto::Canceled {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(observed_local_in_use);
+    assert_eq!(last_local_in_use, Some(0));
 }

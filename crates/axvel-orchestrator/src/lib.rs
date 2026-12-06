@@ -15,7 +15,7 @@ pub use engine::OrchestratorEngine;
 pub use error::OrchestratorError;
 pub use executor::{
     AgentNodeExecutor, DebuggerContext, NodeExecContext, NodeExecOutput, NodeExecutor, PlanOutput,
-    PlannedTask, PlannerContext, ReviewOutput,
+    PlannedTask, PlannerContext, ReviewOutput, role_system_prompt,
 };
 pub use model::{
     AgentRole, NodeStatus, OrchestrationRun, RunSnapshot, RunStatus, SlotUtilization,

@@ -2157,7 +2157,7 @@ class AxvelStore {
     try {
       const res = await listOrchestrations(this.activeSessionId);
       this.orchestrationRuns = res.runs;
-      this.slotUtilization = res.slots;
+      this.applySlots(res.slots);
       if (!this.selectedRunId && res.runs.length > 0) {
         this.selectedRunId = res.runs[0].id;
       }
@@ -2174,7 +2174,7 @@ class AxvelStore {
     try {
       const detail = await getOrchestration(runId);
       this.orchestrationDetails = { ...this.orchestrationDetails, [runId]: detail };
-      this.slotUtilization = detail.slots;
+      this.applySlots(detail.slots);
       this.orchestrationRuns = this.orchestrationRuns.some((r) => r.id === runId)
         ? this.orchestrationRuns.map((r) => (r.id === runId ? detail.run : r))
         : [detail.run, ...this.orchestrationRuns];
@@ -2238,7 +2238,7 @@ class AxvelStore {
         goal: cleanGoal,
         autoApprovePlan,
       });
-      this.slotUtilization = res.slots;
+      this.applySlots(res.slots);
       this.selectedRunId = res.run.id;
       this.orchestrationRuns = [
         res.run,
@@ -2297,7 +2297,7 @@ class AxvelStore {
     if (!this.connection.connected) return;
     try {
       const res = await cancelOrchestration(runId);
-      this.slotUtilization = res.slots;
+      this.applySlots(res.slots);
       this.orchestrationRuns = this.orchestrationRuns.map((r) =>
         r.id === runId ? res.run : r,
       );
@@ -2355,12 +2355,22 @@ class AxvelStore {
     }
   }
 
+  private applySlots(slots: SlotUtilizationDto | null | undefined): void {
+    if (!slots) return;
+    this.slotUtilization = {
+      local_in_use: slots.local_in_use,
+      local_max: slots.local_max,
+      cloud_in_use: slots.cloud_in_use,
+      cloud_max: slots.cloud_max,
+    };
+  }
+
   private applyOrchestratorRunResult(res: {
     run: OrchestrationRunDto;
     nodes: OrchestratorGetResult["nodes"];
     slots: SlotUtilizationDto;
   }): void {
-    this.slotUtilization = res.slots;
+    this.applySlots(res.slots);
     this.orchestrationRuns = this.orchestrationRuns.some((r) => r.id === res.run.id)
       ? this.orchestrationRuns.map((r) => (r.id === res.run.id ? res.run : r))
       : [res.run, ...this.orchestrationRuns];
@@ -2854,7 +2864,7 @@ class AxvelStore {
       }
       case "orchestrator.run_updated": {
         const data = ev.data as OrchestratorRunUpdatedData;
-        this.slotUtilization = data.slots;
+        this.applySlots(data.slots);
         const exists = this.orchestrationRuns.some((r) => r.id === data.run.id);
         this.orchestrationRuns = exists
           ? this.orchestrationRuns.map((r) => (r.id === data.run.id ? data.run : r))
@@ -2876,7 +2886,7 @@ class AxvelStore {
       }
       case "orchestrator.node_updated": {
         const data = ev.data as OrchestratorNodeUpdatedData;
-        this.slotUtilization = data.slots;
+        this.applySlots(data.slots);
         const prev = this.orchestrationDetails[data.run_id];
         if (prev) {
           const exists = prev.nodes.some((n) => n.id === data.node.id);

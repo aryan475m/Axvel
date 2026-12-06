@@ -674,6 +674,52 @@ pub struct MessageRecordLite {
     pub message: Message,
 }
 
+/// Detect the default host shell string deterministically for system prompt injection.
+#[must_use]
+pub fn detect_host_shell() -> String {
+    #[cfg(windows)]
+    {
+        "PowerShell (pwsh.exe / powershell.exe)".to_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned())
+    }
+}
+
+/// Format a deterministic `## Host Environment` prompt block for `(os, arch, shell)`.
+#[must_use]
+pub fn format_host_environment_block(os: &str, arch: &str, shell: &str) -> String {
+    let shell_guidance = if os.eq_ignore_ascii_case("windows") {
+        "- When `shell` is required on Windows, use native PowerShell / Windows syntax (the `shell` tool invokes `cmd /C`, so wrap multi-step scripts with `powershell -NoProfile -Command \"...\"` or use native Windows commands). Avoid Unix-only commands, flags, or redirects (`find ... 2>/dev/null`, `ls -la`, `head`, `tail`, `cat`, `grep`, `rm -rf`, or `/dev/null`; use `NUL` in `cmd` or `$null` in PowerShell)."
+    } else {
+        "- When `shell` is required, use POSIX-compatible syntax matching the configured host shell."
+    };
+
+    format!(
+        "## Host Environment\n\
+         - OS: `{os}`\n\
+         - Architecture: `{arch}`\n\
+         - Shell: `{shell}`\n\
+         - Prefer built-in workspace tools (`read_file`, `edit_file`, `write_file`, `list_dir`, `search`, `repo_map`) over spawning `shell` commands for file discovery, directory listing, content search, and inspection.\n\
+         {shell_guidance}"
+    )
+}
+
+/// Render the host environment block for the current host OS, architecture, and shell.
+#[must_use]
+pub fn host_environment_block() -> String {
+    format_host_environment_block(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &detect_host_shell(),
+    )
+}
+
 fn build_frozen_prefix(
     workspace_root: &Path,
     mode: SessionMode,
@@ -685,6 +731,7 @@ fn build_frozen_prefix(
 ) -> FrozenPrefixSnapshot {
     let mut parts = Vec::new();
     parts.push(SYSTEM_PROMPT_MD.trim().to_owned());
+    parts.push(host_environment_block());
     let mode_instruction = match mode {
         SessionMode::Auto => {
             "`Auto` — Handle simple localized edits immediately. For complex multi-file changes, inspect first and write a concise `## Execution Plan` before applying edits."

@@ -113,6 +113,7 @@ pub struct AgentRunner {
     lsp: Arc<LspPool>,
     hooks: Arc<HookRunner>,
     context_cfg: ContextConfig,
+    default_max_steps: usize,
     sessions: Arc<AsyncMutex<HashMap<SessionId, Arc<AsyncMutex<SessionRuntime>>>>>,
     active_cancels: Arc<StdMutex<HashMap<SessionId, CancellationToken>>>,
 }
@@ -139,6 +140,7 @@ impl AgentRunner {
         tools: Arc<ToolRegistry>,
         context_cfg: ContextConfig,
     ) -> Self {
+        let default_max_steps = context_cfg.max_steps_per_turn.max(1);
         Self {
             store,
             blobs,
@@ -152,9 +154,17 @@ impl AgentRunner {
             lsp: Arc::new(LspPool::default()),
             hooks: Arc::new(HookRunner::empty()),
             context_cfg,
+            default_max_steps,
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    /// Override the default per-turn step limit (`[agent] max_steps`).
+    #[must_use]
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.default_max_steps = max_steps.max(1);
+        self
     }
 
     /// Attach a shared [`LspPool`] for post-edit diagnostics and bounded self-heal.
@@ -301,6 +311,17 @@ impl AgentRunner {
         prepared: PreparedTurn,
         input: Vec<ContentPart>,
     ) -> Result<TurnRecord, AgentError> {
+        self.execute_prepared_turn_with_max_steps(prepared, input, None)
+            .await
+    }
+
+    /// Execute a prepared turn with an optional per-turn maximum step override.
+    pub async fn execute_prepared_turn_with_max_steps(
+        &self,
+        prepared: PreparedTurn,
+        input: Vec<ContentPart>,
+        max_steps_override: Option<usize>,
+    ) -> Result<TurnRecord, AgentError> {
         struct ActiveTurnGuard {
             active_cancels: Arc<StdMutex<HashMap<SessionId, CancellationToken>>>,
             session_id: SessionId,
@@ -319,7 +340,9 @@ impl AgentRunner {
             active_cancels: Arc::clone(&self.active_cancels),
             session_id: session_id.clone(),
         };
-        let outcome = self.execute_turn_inner(&prepared, input).await;
+        let outcome = self
+            .execute_turn_inner(&prepared, input, max_steps_override)
+            .await;
         if let Ok(session) = self.store.get_session(&session_id).await {
             let (ok_flag, summary_text) = match &outcome {
                 Ok(turn) => (true, format!("turn {} {}", turn.idx, turn.status)),
@@ -1038,6 +1061,7 @@ impl AgentRunner {
         &self,
         prepared: &PreparedTurn,
         input: Vec<ContentPart>,
+        max_steps_override: Option<usize>,
     ) -> Result<TurnRecord, AgentError> {
         let session = self.store.get_session(&prepared.turn.session_id).await?;
         if let Ok(mut policy) = self.policy.write() {
@@ -1169,7 +1193,7 @@ impl AgentRunner {
                 .await;
         }
 
-        let max_steps = self.context_cfg.max_steps_per_turn.max(1);
+        let max_steps = max_steps_override.unwrap_or(self.default_max_steps).max(1);
         let max_self_heal_retries = self.context_cfg.max_self_heal_retries;
         let mut acc_prompt = 0_u64;
         let mut acc_completion = 0_u64;

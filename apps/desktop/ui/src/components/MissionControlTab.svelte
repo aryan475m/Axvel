@@ -137,6 +137,7 @@
       <span class="mc-title">Mission Control</span>
       <span
         class="slots-pill mono"
+        class:active={store.slotUtilization.local_in_use > 0 || store.slotUtilization.cloud_in_use > 0}
         title="Active inference semaphore utilization across local and cloud pools"
       >
         Slots: {store.slotUtilization.local_in_use}/{store.slotUtilization.local_max} local ·
@@ -455,6 +456,12 @@
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     white-space: nowrap;
+  }
+
+  .slots-pill.active {
+    border-color: var(--border-strong);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
   }
 
   .mc-scroll {

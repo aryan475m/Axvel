@@ -192,6 +192,7 @@ impl DaemonService {
             tools,
             config.context.clone(),
         )
+        .with_max_steps(config.effective_agent_max_steps())
         .with_lsp(Arc::clone(&lsp_pool))
         .with_hooks(Arc::clone(&hook_runner));
 

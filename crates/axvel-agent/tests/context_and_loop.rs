@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock};
 use axvel_agent::{
     AgentRunner, ApprovalBroker, ApprovePolicy, ContextEngine, PolicyConfig, PolicyEngine,
     SkillRegistry, ToolRegistry, capture_workspace_snapshot, diff_workspace_against_snapshot,
+    format_host_environment_block,
 };
 use axvel_core::config::ContextConfig;
 use axvel_core::{BlobStore, EventBus, Store};
@@ -34,7 +35,7 @@ fn prefix_byte_stability_and_lru_slice_eviction() {
         compact_at_pct: 75,
         hard_ceiling_pct: 90,
         keep_recent_turns: 2,
-        context_window: 1000,
+        context_window: 1300,
         repo_map_budget_tokens: 200,
         spill_threshold_bytes: 4096,
         max_steps_per_turn: 10,
@@ -516,4 +517,60 @@ async fn auto_mode_planner_to_executor_and_snapshot_diff_rewind() {
         .await
         .expect("cps after");
     assert!(cps_after.iter().any(|c| c.kind == "pre_rewind"));
+}
+
+#[test]
+fn host_environment_block_is_in_frozen_prefix_and_deterministic() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path();
+    fs::create_dir_all(ws.join("src")).expect("mkdir");
+    fs::write(ws.join("src/lib.rs"), "pub fn ping() {}\n").expect("write lib.rs");
+
+    let registry = ToolRegistry::standard();
+    let cfg = ContextConfig::default();
+
+    let mut ctx1 = ContextEngine::initialize(
+        ws,
+        SessionMode::Auto,
+        cfg.clone(),
+        registry.specs(),
+        &[],
+        &[],
+    );
+    let ctx2 = ContextEngine::initialize(ws, SessionMode::Auto, cfg, registry.specs(), &[], &[]);
+
+    let prefix1 = ctx1.frozen_prefix();
+    let prefix2 = ctx2.frozen_prefix();
+    assert_eq!(prefix1.prefix_hash, prefix2.prefix_hash);
+
+    let system_text = prefix1.system_message.joined_text();
+    assert!(system_text.contains("## Host Environment"));
+    assert!(system_text.contains(&format!("- OS: `{}`", std::env::consts::OS)));
+    assert!(system_text.contains(&format!("- Architecture: `{}`", std::env::consts::ARCH)));
+    assert!(system_text.contains("read_file"));
+    assert!(system_text.contains("edit_file"));
+    assert!(system_text.contains("write_file"));
+    assert!(system_text.contains("list_dir"));
+    assert!(system_text.contains("search"));
+    assert!(system_text.contains("Prefer built-in workspace tools"));
+
+    let initial_hash = ctx1.stable_prefix_hash();
+    ctx1.begin_turn(1);
+    ctx1.push_turn_message(1, Message::text(Role::User, "List files"));
+    ctx1.push_turn_message(2, Message::text(Role::Assistant, "Using list_dir"));
+    assert_eq!(ctx1.stable_prefix_hash(), initial_hash);
+}
+
+#[test]
+fn windows_host_environment_warns_against_unix_shell_patterns() {
+    let block = format_host_environment_block(
+        "windows",
+        "x86_64",
+        "PowerShell (pwsh.exe / powershell.exe)",
+    );
+    assert!(block.contains("- OS: `windows`"));
+    assert!(block.contains("- Shell: `PowerShell (pwsh.exe / powershell.exe)`"));
+    assert!(block.contains("PowerShell / Windows syntax"));
+    assert!(block.contains("find ... 2>/dev/null"));
+    assert!(block.contains("ls -la"));
 }

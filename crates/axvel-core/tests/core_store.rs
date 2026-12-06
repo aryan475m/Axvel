@@ -478,3 +478,63 @@ async fn usage_summary_aggregates_turns_sessions_models_and_windows() {
 
     store.shutdown().await;
 }
+
+#[test]
+fn config_step_limits_defaults_backcompat_and_overrides() {
+    let defaults = AxvelConfig::default();
+    assert_eq!(defaults.agent.max_steps, 25);
+    assert_eq!(defaults.orchestrator.planner_max_steps, 20);
+    assert_eq!(defaults.orchestrator.coder_max_steps, 40);
+    assert_eq!(defaults.orchestrator.reviewer_max_steps, 25);
+    assert_eq!(defaults.orchestrator.debugger_max_steps, 40);
+    assert_eq!(defaults.orchestrator.max_steps_for_role("coder"), 40);
+    assert_eq!(defaults.orchestrator.max_steps_for_role("debugger"), 40);
+    assert_eq!(defaults.orchestrator.max_steps_for_role("planner"), 20);
+    assert_eq!(defaults.orchestrator.max_steps_for_role("reviewer"), 25);
+    assert_eq!(defaults.effective_agent_max_steps(), 25);
+
+    // Existing TOML configs without [agent] or orchestrator *_max_steps keys must deserialize cleanly.
+    let dir = TempDir::new().expect("tempdir");
+    let paths = AxvelPaths::from_root(dir.path().join("axvel-home"));
+    paths.ensure_dirs().expect("ensure dirs");
+    std::fs::write(
+        paths.config_file(),
+        r#"
+[orchestrator]
+max_local_slots = 2
+"#,
+    )
+    .expect("write legacy config");
+
+    let legacy = AxvelConfig::load(&paths, None, None).expect("load legacy config");
+    assert_eq!(legacy.orchestrator.max_local_slots, 2);
+    assert_eq!(legacy.orchestrator.coder_max_steps, 40);
+    assert_eq!(legacy.orchestrator.debugger_max_steps, 40);
+    assert_eq!(legacy.orchestrator.planner_max_steps, 20);
+    assert_eq!(legacy.orchestrator.reviewer_max_steps, 25);
+    assert_eq!(legacy.agent.max_steps, 25);
+
+    // Custom overrides via layered TOML must be honored.
+    let override_figment = Figment::from(Toml::string(
+        r#"
+[agent]
+max_steps = 55
+
+[orchestrator]
+planner_max_steps = 30
+coder_max_steps = 64
+reviewer_max_steps = 32
+debugger_max_steps = 48
+"#,
+    ));
+    let custom =
+        AxvelConfig::load(&paths, None, Some(override_figment)).expect("load custom config");
+    assert_eq!(custom.agent.max_steps, 55);
+    assert_eq!(custom.effective_agent_max_steps(), 55);
+    assert_eq!(custom.orchestrator.planner_max_steps, 30);
+    assert_eq!(custom.orchestrator.coder_max_steps, 64);
+    assert_eq!(custom.orchestrator.reviewer_max_steps, 32);
+    assert_eq!(custom.orchestrator.debugger_max_steps, 48);
+    assert_eq!(custom.orchestrator.max_steps_for_role("coder"), 64);
+    assert_eq!(custom.orchestrator.max_steps_for_role("debugger"), 48);
+}

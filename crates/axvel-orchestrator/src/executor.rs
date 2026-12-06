@@ -141,6 +141,44 @@ pub trait NodeExecutor: Send + Sync {
     ) -> Result<NodeExecOutput, OrchestratorError>;
 }
 
+/// Build the role-specific system prompt with the deterministic host OS and shell environment block.
+#[must_use]
+pub fn role_system_prompt(role: AgentRole) -> String {
+    let base = match role {
+        AgentRole::Planner => concat!(
+            "You are the Axvel Orchestrator Planner.\n",
+            "Decompose the user goal into a clean Task DAG of `coder` and `reviewer` nodes.\n",
+            "Return JSON matching:\n",
+            "```json\n",
+            "{\n",
+            "  \"title\": \"Short plan title\",\n",
+            "  \"markdown\": \"# Plan\\n...\",\n",
+            "  \"tasks\": [\n",
+            "    { \"id\": \"implement\", \"title\": \"...\", \"description\": \"...\", \"role\": \"coder\", \"deps\": [] },\n",
+            "    { \"id\": \"review\", \"title\": \"Review changes\", \"description\": \"...\", \"role\": \"reviewer\", \"deps\": [\"implement\"] }\n",
+            "  ]\n",
+            "}\n",
+            "```\n",
+            "Use short lowercase snake_case IDs, avoid cycles, and include a final `reviewer` node."
+        ),
+        AgentRole::Coder => concat!(
+            "You are an Axvel Orchestrator Coder.\n",
+            "Implement the assigned task carefully in the workspace, keeping changes clean and minimal.\n",
+            "Verify edited files and fix any LSP/compiler errors surfaced after edits."
+        ),
+        AgentRole::Reviewer => concat!(
+            "You are an Axvel Orchestrator Reviewer.\n",
+            "Inspect diffs and code quality in read-only mode. Do not modify files.\n",
+            "Return a structured Markdown review report starting with `STATUS: PASS` or `STATUS: FAIL`."
+        ),
+        AgentRole::Debugger => concat!(
+            "You are an Axvel Orchestrator Debugger.\n",
+            "Analyze the concrete failure output or compiler/LSP diagnostics and apply a minimal, verified fix."
+        ),
+    };
+    format!("{base}\n\n{}", axvel_agent::host_environment_block())
+}
+
 /// Production [`NodeExecutor`] wired to `AgentRunner`, `ProviderRouter`, and `OrchestratorConfig`.
 #[derive(Clone)]
 pub struct AgentNodeExecutor {
@@ -162,6 +200,12 @@ impl AgentNodeExecutor {
             router,
             config,
         }
+    }
+
+    /// Configured maximum step cap for `role`.
+    #[must_use]
+    pub fn max_steps_for_role(&self, role: AgentRole) -> usize {
+        self.config.max_steps_for_role(role.as_str())
     }
 
     fn role_override(&self, role: AgentRole) -> Option<String> {
@@ -247,22 +291,7 @@ impl NodeExecutor for AgentNodeExecutor {
             user_prompt.push('\n');
         }
 
-        let system_prompt = concat!(
-            "You are the Axvel Orchestrator Planner.\n",
-            "Decompose the user goal into a clean Task DAG of `coder` and `reviewer` nodes.\n",
-            "Return JSON matching:\n",
-            "```json\n",
-            "{\n",
-            "  \"title\": \"Short plan title\",\n",
-            "  \"markdown\": \"# Plan\\n...\",\n",
-            "  \"tasks\": [\n",
-            "    { \"id\": \"implement\", \"title\": \"...\", \"description\": \"...\", \"role\": \"coder\", \"deps\": [] },\n",
-            "    { \"id\": \"review\", \"title\": \"Review changes\", \"description\": \"...\", \"role\": \"reviewer\", \"deps\": [\"implement\"] }\n",
-            "  ]\n",
-            "}\n",
-            "```\n",
-            "Use short lowercase snake_case IDs, avoid cycles, and include a final `reviewer` node."
-        );
+        let system_prompt = role_system_prompt(AgentRole::Planner);
 
         let chat_req = ChatRequest::new(
             model,
@@ -310,15 +339,10 @@ impl NodeExecutor for AgentNodeExecutor {
                     parent_session_id: sid,
                     role: AgentRole::Coder.as_str().to_owned(),
                     profile_override: self.role_override(AgentRole::Coder),
-                    system_prompt: concat!(
-                        "You are an Axvel Orchestrator Coder.\n",
-                        "Implement the assigned task carefully in the workspace, keeping changes clean and minimal.\n",
-                        "Verify edited files and fix any LSP/compiler errors surfaced after edits."
-                    )
-                    .to_owned(),
+                    system_prompt: role_system_prompt(AgentRole::Coder),
                     user_prompt: prompt,
                     read_only: false,
-                    max_steps: 20,
+                    max_steps: self.max_steps_for_role(AgentRole::Coder),
                 },
                 cancel,
             )
@@ -376,15 +400,10 @@ impl NodeExecutor for AgentNodeExecutor {
                     parent_session_id: sid,
                     role: AgentRole::Reviewer.as_str().to_owned(),
                     profile_override: self.role_override(AgentRole::Reviewer),
-                    system_prompt: concat!(
-                        "You are an Axvel Orchestrator Reviewer.\n",
-                        "Inspect diffs and code quality in read-only mode. Do not modify files.\n",
-                        "Return a structured Markdown review report starting with `STATUS: PASS` or `STATUS: FAIL`."
-                    )
-                    .to_owned(),
+                    system_prompt: role_system_prompt(AgentRole::Reviewer),
                     user_prompt: prompt,
                     read_only: true,
-                    max_steps: 12,
+                    max_steps: self.max_steps_for_role(AgentRole::Reviewer),
                 },
                 cancel,
             )
@@ -439,14 +458,10 @@ impl NodeExecutor for AgentNodeExecutor {
                     parent_session_id: sid,
                     role: AgentRole::Debugger.as_str().to_owned(),
                     profile_override: self.role_override(AgentRole::Debugger),
-                    system_prompt: concat!(
-                        "You are an Axvel Orchestrator Debugger.\n",
-                        "Analyze the concrete failure output or compiler/LSP diagnostics and apply a minimal, verified fix."
-                    )
-                    .to_owned(),
+                    system_prompt: role_system_prompt(AgentRole::Debugger),
                     user_prompt: prompt,
                     read_only: false,
-                    max_steps: 16,
+                    max_steps: self.max_steps_for_role(AgentRole::Debugger),
                 },
                 cancel,
             )

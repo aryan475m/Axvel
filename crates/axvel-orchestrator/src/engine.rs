@@ -658,6 +658,9 @@ async fn run_planning_phase(
             return;
         }
     };
+    engine
+        .emit_node_updated(&run_id, &run.session_id, &plan_node)
+        .await;
 
     let (prior_plan, unresolved_comments) = if let Some(ref aid) = run.plan_artifact_id {
         let doc = engine.artifacts.get_artifact(aid, None).await.ok();
@@ -691,7 +694,12 @@ async fn run_planning_phase(
     }
 
     let plan_out = match plan_res {
-        Ok(out) => out,
+        Ok(out) => {
+            engine
+                .emit_node_updated(&run_id, &run.session_id, &plan_node)
+                .await;
+            out
+        }
         Err(err) => {
             fail_planning(&engine, &mut run, &mut plan_node, err.to_string()).await;
             return;
@@ -1052,8 +1060,11 @@ async fn drive_dag(engine: OrchestratorEngine, run_id: String, cancel: Cancellat
                                 .map_or_else(|| run.workspace.clone(), |l| l.worktree_path.clone());
                             let dbg_pool = engine.executor.slot_pool_for_role(AgentRole::Debugger);
                             let dbg_res = match engine.acquire_slots(&run_cap, dbg_pool, &cancel).await {
-                                Ok(_permit) => {
+                                Ok(permit) => {
                                     engine
+                                        .emit_node_updated(&run_id, &run.session_id, &debug_node)
+                                        .await;
+                                    let res = engine
                                         .executor
                                         .run_debugger(
                                             DebuggerContext {
@@ -1064,7 +1075,9 @@ async fn drive_dag(engine: OrchestratorEngine, run_id: String, cancel: Cancellat
                                             },
                                             cancel.clone(),
                                         )
-                                        .await
+                                        .await;
+                                    drop(permit);
+                                    res
                                 }
                                 Err(err) => Err(err),
                             };
@@ -1099,6 +1112,9 @@ async fn drive_dag(engine: OrchestratorEngine, run_id: String, cancel: Cancellat
                                     debug_node.status = NodeStatus::Canceled;
                                     debug_node.updated_at = Utc::now();
                                     let _ = engine.store.update_node(&run_id, &debug_node).await;
+                                    engine
+                                        .emit_node_updated(&run_id, &run.session_id, &debug_node)
+                                        .await;
                                     nodes.push(debug_node);
                                     cancel.cancel();
                                 }
@@ -1179,7 +1195,7 @@ async fn execute_single_node(
     cancel: CancellationToken,
 ) -> NodeOutcome {
     let pool = engine.executor.slot_pool_for_role(node.role);
-    let _permit = match engine.acquire_slots(&run_cap, pool, &cancel).await {
+    let permit = match engine.acquire_slots(&run_cap, pool, &cancel).await {
         Ok(p) => p,
         Err(OrchestratorError::Cancelled) => {
             return NodeOutcome::Canceled {
@@ -1196,6 +1212,9 @@ async fn execute_single_node(
             };
         }
     };
+    engine
+        .emit_node_updated(&run.id, &run.session_id, &node)
+        .await;
 
     let effective_workspace = lease
         .as_ref()
@@ -1211,7 +1230,10 @@ async fn execute_single_node(
         AgentRole::Coder | AgentRole::Debugger | AgentRole::Planner => {
             match engine.executor.run_coder(ctx, cancel.clone()).await {
                 Ok(out) => {
-                    drop(_permit);
+                    drop(permit);
+                    engine
+                        .emit_node_updated(&run.id, &run.session_id, &node)
+                        .await;
                     let mut summary = out.summary;
                     let mut final_branch = lease.as_ref().map(|l| l.branch.clone());
                     if let Some(ref l) = lease {
@@ -1245,21 +1267,36 @@ async fn execute_single_node(
                         worktree_branch: final_branch,
                     }
                 }
-                Err(OrchestratorError::Cancelled) => NodeOutcome::Canceled {
-                    node_id: node.id,
-                    lease,
-                },
-                Err(err) => NodeOutcome::Failed {
-                    node_id: node.id,
-                    error: err.to_string(),
-                    retryable: true,
-                    lease,
-                },
+                Err(OrchestratorError::Cancelled) => {
+                    drop(permit);
+                    engine
+                        .emit_node_updated(&run.id, &run.session_id, &node)
+                        .await;
+                    NodeOutcome::Canceled {
+                        node_id: node.id,
+                        lease,
+                    }
+                }
+                Err(err) => {
+                    drop(permit);
+                    engine
+                        .emit_node_updated(&run.id, &run.session_id, &node)
+                        .await;
+                    NodeOutcome::Failed {
+                        node_id: node.id,
+                        error: err.to_string(),
+                        retryable: true,
+                        lease,
+                    }
+                }
             }
         }
         AgentRole::Reviewer => match engine.executor.run_reviewer(ctx, cancel.clone()).await {
             Ok(review) => {
-                drop(_permit);
+                drop(permit);
+                engine
+                    .emit_node_updated(&run.id, &run.session_id, &node)
+                    .await;
                 let art_status = if review.passed {
                     ArtifactStatus::Approved
                 } else {
@@ -1294,16 +1331,28 @@ async fn execute_single_node(
                     worktree_branch: None,
                 }
             }
-            Err(OrchestratorError::Cancelled) => NodeOutcome::Canceled {
-                node_id: node.id,
-                lease,
-            },
-            Err(err) => NodeOutcome::Failed {
-                node_id: node.id,
-                error: err.to_string(),
-                retryable: false,
-                lease,
-            },
+            Err(OrchestratorError::Cancelled) => {
+                drop(permit);
+                engine
+                    .emit_node_updated(&run.id, &run.session_id, &node)
+                    .await;
+                NodeOutcome::Canceled {
+                    node_id: node.id,
+                    lease,
+                }
+            }
+            Err(err) => {
+                drop(permit);
+                engine
+                    .emit_node_updated(&run.id, &run.session_id, &node)
+                    .await;
+                NodeOutcome::Failed {
+                    node_id: node.id,
+                    error: err.to_string(),
+                    retryable: false,
+                    lease,
+                }
+            }
         },
     }
 }

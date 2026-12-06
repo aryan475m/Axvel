@@ -13,7 +13,8 @@ pub mod tools;
 pub use context::{
     CompactedFileState, CompactionDecision, CompactionSummary, ContextBudgetStatus, ContextEngine,
     FrozenPrefixSnapshot, MessageRecordLite, RecallPointer, TailFileSlice, TailTurn,
-    TokenCalibrator, parse_and_validate_compaction,
+    TokenCalibrator, detect_host_shell, format_host_environment_block, host_environment_block,
+    parse_and_validate_compaction,
 };
 pub use error::{AgentError, ToolError};
 pub use loop_runner::{AgentRunner, PreparedTurn, SubagentTaskRequest, SubagentTaskResult};

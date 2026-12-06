@@ -21,6 +21,8 @@ pub struct AxvelConfig {
     pub logging: LoggingConfig,
     /// Local/remote inference defaults.
     pub inference: InferenceConfig,
+    /// Interactive agent loop settings.
+    pub agent: AgentConfig,
     /// 3-tier context engine & compaction budgets.
     pub context: ContextConfig,
     /// SQLite & event log retention settings.
@@ -29,6 +31,20 @@ pub struct AxvelConfig {
     pub lsp: LspConfig,
     /// Multi-agent orchestrator concurrency and role-to-model routing settings.
     pub orchestrator: OrchestratorConfig,
+}
+
+/// Interactive agent execution settings (`[agent]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    /// Maximum reasoning/tool steps per interactive user turn (default 25).
+    pub max_steps: usize,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self { max_steps: 25 }
+    }
 }
 
 /// Daemon process configuration.
@@ -210,6 +226,14 @@ pub struct OrchestratorConfig {
     pub max_cloud_slots: usize,
     /// Default maximum debugger retry attempts per failed node (default 2).
     pub default_max_retries: u32,
+    /// Maximum model/tool steps for the `Planner` role (default 20).
+    pub planner_max_steps: usize,
+    /// Maximum model/tool steps for the `Coder` role (default 40).
+    pub coder_max_steps: usize,
+    /// Maximum model/tool steps for the `Reviewer` role (default 25).
+    pub reviewer_max_steps: usize,
+    /// Maximum model/tool steps for the `Debugger` role (default 40).
+    pub debugger_max_steps: usize,
     /// Optional role-to-model overrides (`"planner"`, `"coder"`, `"reviewer"`, `"debugger"` -> `"endpoint::model"` or `"model"`).
     pub role_models: BTreeMap<String, String>,
 }
@@ -220,12 +244,40 @@ impl Default for OrchestratorConfig {
             max_local_slots: 1,
             max_cloud_slots: 3,
             default_max_retries: 2,
+            planner_max_steps: 20,
+            coder_max_steps: 40,
+            reviewer_max_steps: 25,
+            debugger_max_steps: 40,
             role_models: BTreeMap::new(),
         }
     }
 }
 
+impl OrchestratorConfig {
+    /// Resolve the configured maximum step limit for an orchestrator role string.
+    #[must_use]
+    pub fn max_steps_for_role(&self, role: &str) -> usize {
+        match role.trim().to_ascii_lowercase().as_str() {
+            "planner" => self.planner_max_steps.max(1),
+            "coder" | "executor" => self.coder_max_steps.max(1),
+            "reviewer" => self.reviewer_max_steps.max(1),
+            "debugger" => self.debugger_max_steps.max(1),
+            _ => self.coder_max_steps.max(1),
+        }
+    }
+}
+
 impl AxvelConfig {
+    /// Resolve effective interactive turn step limit, preferring `[agent] max_steps` when
+    /// customized and otherwise falling back to `[context] max_steps_per_turn`.
+    #[must_use]
+    pub fn effective_agent_max_steps(&self) -> usize {
+        if self.agent.max_steps != AgentConfig::default().max_steps {
+            self.agent.max_steps.max(1)
+        } else {
+            self.context.max_steps_per_turn.max(1)
+        }
+    }
     /// Load layered configuration:
     /// built-in defaults < `~/.axvel/config.toml` < `<workspace>/.axvel/config.toml` < `AXVEL_*` env < `overrides`.
     pub fn load(
