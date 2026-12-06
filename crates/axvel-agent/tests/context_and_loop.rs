@@ -38,6 +38,7 @@ fn prefix_byte_stability_and_lru_slice_eviction() {
         repo_map_budget_tokens: 200,
         spill_threshold_bytes: 4096,
         max_steps_per_turn: 10,
+        max_self_heal_retries: 3,
     };
 
     let mut ctx =
@@ -101,6 +102,7 @@ async fn compaction_retries_invalid_json_and_preserves_lossless_recall() {
         repo_map_budget_tokens: 256,
         spill_threshold_bytes: 4096,
         max_steps_per_turn: 10,
+        max_self_heal_retries: 3,
     };
     let registry = ToolRegistry::standard();
     let mut ctx =

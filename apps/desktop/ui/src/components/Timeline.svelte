@@ -85,6 +85,9 @@
               status={item.status}
               summary={item.summary}
               blob={item.blob}
+              lspErrors={item.lsp_errors}
+              lspWarnings={item.lsp_warnings}
+              hooksRan={item.hooks_ran}
             />
           {:else if item.kind === "approval"}
             {#if store.activeSessionId}

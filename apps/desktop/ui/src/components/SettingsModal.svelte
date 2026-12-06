@@ -9,9 +9,17 @@
     { id: "models", label: "Models & Runtime" },
     { id: "providers", label: "Providers & Keys" },
     { id: "permissions", label: "Permissions" },
+    { id: "hooks_lsp", label: "Hooks & LSP" },
     { id: "appearance", label: "Appearance" },
     { id: "shortcuts", label: "Shortcuts" },
   ];
+
+  function selectTab(id: SettingsTab): void {
+    store.settingsTab = id;
+    if (id === "hooks_lsp") {
+      void store.refreshLspAndHooks();
+    }
+  }
 
   function handleBackdropClick(e: MouseEvent): void {
     if (e.target === e.currentTarget) {
@@ -31,7 +39,7 @@
           type="button"
           class="nav-item"
           class:active={store.settingsTab === tab.id}
-          onclick={() => (store.settingsTab = tab.id)}
+          onclick={() => selectTab(tab.id)}
         >
           {tab.label}
         </button>
@@ -224,6 +232,109 @@
               </div>
               <span class="status-tag mono err">DENY</span>
             </div>
+          </div>
+        {:else if store.settingsTab === "hooks_lsp"}
+          <div class="group">
+            <div class="group-head">
+              <div class="group-title">Language Servers (LSP)</div>
+              <button
+                type="button"
+                class="link-btn"
+                disabled={!store.connection.connected}
+                onclick={() => void store.refreshLspAndHooks()}
+              >
+                Reload
+              </button>
+            </div>
+            {#if store.lspServers.length === 0}
+              <div class="placeholder-row">Connect to daemon to probe installed language servers.</div>
+            {:else}
+              {#each store.lspServers as srv (`${srv.language_id}:${srv.workspace ?? "global"}`)}
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <div class="setting-name mono">
+                      {srv.language_id}
+                      {#if srv.error_count > 0 || srv.warning_count > 0}
+                        <span class="badge mono" style="margin-left: 6px;">
+                          {srv.error_count} err · {srv.warning_count} warn
+                        </span>
+                      {/if}
+                    </div>
+                    <div class="setting-desc mono" title={srv.resolved_path ?? srv.command}>
+                      {srv.resolved_path ?? srv.command}
+                      {#if srv.last_error}
+                        · {srv.last_error}
+                      {/if}
+                    </div>
+                  </div>
+                  <span
+                    class="status-tag mono"
+                    class:ok={srv.state === "running" || srv.state === "available"}
+                    class:err={srv.state === "error"}
+                    class:muted={srv.state === "unavailable" || srv.state === "disabled"}
+                  >
+                    {srv.state === "running"
+                      ? "RUNNING"
+                      : srv.state === "available"
+                        ? "READY"
+                        : srv.state === "unavailable"
+                          ? "NOT FOUND"
+                          : srv.state.toUpperCase()}
+                  </span>
+                </div>
+              {/each}
+            {/if}
+          </div>
+
+          <div class="group">
+            <div class="group-head">
+              <div class="group-title">Lifecycle Hooks</div>
+              <span class="badge mono">{store.hooks.length} loaded</span>
+            </div>
+            {#if store.hooks.length === 0}
+              <div class="placeholder-row">
+                No lifecycle hooks configured. Define <code class="mono">[[hooks.PreToolUse]]</code> or
+                <code class="mono">[[hooks.PostEdit]]</code> in <code class="mono">~/.axvel/config.toml</code> or
+                <code class="mono">.axvel/config.toml</code>.
+              </div>
+            {:else}
+              {#each store.hooks as hk (`${hk.event}:${hk.source}:${hk.name}`)}
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <div class="setting-name">
+                      <span class="mono">{hk.event}</span> · {hk.name}
+                    </div>
+                    <div class="setting-desc mono" title={hk.command.join(" ")}>
+                      {hk.command.join(" ")}
+                      {#if hk.matcher}
+                        · matcher={hk.matcher}
+                      {/if}
+                      · fail={hk.fail_mode} · {hk.source}
+                      {#if hk.last_execution}
+                        · {hk.last_execution.duration_ms}ms
+                        {#if hk.last_execution.reason}
+                          ({hk.last_execution.reason})
+                        {/if}
+                      {/if}
+                    </div>
+                  </div>
+                  {#if hk.last_execution}
+                    <span
+                      class="status-tag mono"
+                      class:ok={hk.last_execution.decision === "allow" ||
+                        hk.last_execution.decision === "modify"}
+                      class:err={hk.last_execution.decision === "deny" ||
+                        hk.last_execution.decision === "error" ||
+                        hk.last_execution.decision === "timeout"}
+                    >
+                      {hk.last_execution.decision.toUpperCase()}
+                    </span>
+                  {:else}
+                    <span class="badge mono">{hk.timeout_ms}ms</span>
+                  {/if}
+                </div>
+              {/each}
+            {/if}
           </div>
         {:else if store.settingsTab === "appearance"}
           <div class="group">
@@ -587,5 +698,11 @@
   .status-tag.err {
     background: var(--status-err-bg);
     color: var(--status-err);
+  }
+
+  .status-tag.muted {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
   }
 </style>

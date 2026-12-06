@@ -5,3 +5,7 @@
 node_modules/
 /.axvel/
 apps/desktop/ui/dist/
+
+# insta scratch files
+*.pending-snap
+*.snap.new

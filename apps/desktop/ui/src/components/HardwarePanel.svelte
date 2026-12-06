@@ -1,6 +1,7 @@
 <script lang="ts">
   import { store } from "../lib/store.svelte";
   import type { IsolationLevel } from "../lib/types";
+  import ProblemsList from "./ProblemsList.svelte";
 
   function formatIsolation(level: IsolationLevel | null): string {
     switch (level) {
@@ -114,6 +115,23 @@
               : "disconnected"}
           </span>
         </div>
+        <div class="hw-row">
+          <span class="hw-k">LSP Diagnostics</span>
+          <span class="hw-v mono">
+            {#if store.diagnosticsErrors > 0 || store.diagnosticsWarnings > 0}
+              <span class="diag-inline">
+                <span
+                  class="diag-dot-inline"
+                  class:err={store.diagnosticsErrors > 0}
+                  class:warn={store.diagnosticsErrors === 0 && store.diagnosticsWarnings > 0}
+                ></span>
+                {store.diagnosticsErrors} errors · {store.diagnosticsWarnings} warn
+              </span>
+            {:else}
+              Clean ({store.lspServers.filter((s) => s.state === "running").length} active)
+            {/if}
+          </span>
+        </div>
       {:else}
         <div class="hw-empty">Waiting for hardware probe…</div>
       {/if}
@@ -128,6 +146,12 @@
       </button>
     </div>
   </section>
+
+  {#if store.diagnostics.length > 0}
+    <section class="panel-section">
+      <ProblemsList title="Problems" defaultExpanded={false} compact={true} />
+    </section>
+  {/if}
 
   <section class="panel-section tasks-section">
     <div class="section-head">
@@ -254,6 +278,27 @@
   .hw-empty {
     font-size: 12px;
     color: var(--text-muted);
+  }
+
+  .diag-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .diag-dot-inline {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-muted);
+  }
+
+  .diag-dot-inline.err {
+    background: var(--status-err);
+  }
+
+  .diag-dot-inline.warn {
+    background: var(--status-warn);
   }
 
   .quick-links {

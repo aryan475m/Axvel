@@ -69,6 +69,9 @@ export interface ToolFinishedData {
   ok: boolean;
   summary: string;
   blob?: string | null;
+  lsp_errors?: number | null;
+  lsp_warnings?: number | null;
+  hooks_ran?: string[];
 }
 
 export interface ApprovalRequestedData {
@@ -135,6 +138,74 @@ export interface SessionUpdatedData {
   session_id: string;
   title: string;
   updated_at: string;
+}
+
+export type DiagnosticSeverity = "error" | "warning" | "info" | "hint";
+
+export interface DiagnosticItem {
+  file: string;
+  line: number;
+  col: number;
+  severity: DiagnosticSeverity;
+  code?: string | null;
+  source?: string | null;
+  message: string;
+}
+
+export interface DiagnosticsUpdatedData {
+  workspace: string;
+  path?: string | null;
+  call_id?: string | null;
+  diagnostics: DiagnosticItem[];
+  total_errors: number;
+  total_warnings: number;
+}
+
+export interface LspServerStatusDto {
+  language_id: string;
+  command: string;
+  workspace?: string | null;
+  state: string;
+  installed: boolean;
+  resolved_path?: string | null;
+  error_count: number;
+  warning_count: number;
+  last_error?: string | null;
+}
+
+export interface LspStatusResult {
+  servers: LspServerStatusDto[];
+  total_errors: number;
+  total_warnings: number;
+}
+
+export interface LspDiagnosticsResult {
+  workspace: string;
+  diagnostics: DiagnosticItem[];
+  total_errors: number;
+  total_warnings: number;
+}
+
+export interface HookExecutionStatusDto {
+  last_run_at: string;
+  decision: string;
+  duration_ms: number;
+  reason?: string | null;
+}
+
+export interface HookEntryDto {
+  event: string;
+  name: string;
+  command: string[];
+  matcher?: string | null;
+  timeout_ms: number;
+  fail_mode: string;
+  source: string;
+  last_execution?: HookExecutionStatusDto | null;
+}
+
+export interface HooksListResult {
+  hooks: HookEntryDto[];
 }
 
 export interface TerminalSessionDto {
@@ -578,6 +649,8 @@ export interface WorkbenchTab {
   title: string;
   filePath?: string;
   terminalId?: string;
+  targetLine?: number;
+  targetLineSeq?: number;
 }
 
 export interface SideQuestionTabState {
@@ -602,6 +675,7 @@ export type SettingsTab =
   | "models"
   | "providers"
   | "permissions"
+  | "hooks_lsp"
   | "appearance"
   | "shortcuts";
 
@@ -640,6 +714,9 @@ export type TimelineItem =
       status: "running" | "ok" | "error";
       summary?: string;
       blob?: string | null;
+      lsp_errors?: number | null;
+      lsp_warnings?: number | null;
+      hooks_ran?: string[];
       ts: string;
     }
   | {

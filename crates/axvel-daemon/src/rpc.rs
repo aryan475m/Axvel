@@ -25,7 +25,8 @@ use axvel_inference::providers::{
 use axvel_inference::runtime::{KvCacheProfile, RuntimeKind, RuntimeLaunchSpec, RuntimeState};
 use axvel_ipc::{ConnectionContext, RpcHandler};
 use axvel_protocol::events::{
-    DownloadProgressData, EventTopic, RuntimeStateData, SessionUpdatedData, TurnFailedData,
+    DiagnosticSeverity, DownloadProgressData, EventTopic, RuntimeStateData, SessionUpdatedData,
+    TurnFailedData,
 };
 use axvel_protocol::hw::HardwareSnapshot;
 use axvel_protocol::ids::{ModelId, SessionId};
@@ -42,13 +43,14 @@ use axvel_protocol::methods::{
     GitDiff, GitDiffParams, GitRevert, GitRevertParams, GitStage, GitStageParams, GitStageResult,
     GitStatus, GitStatusParams, GitWorktreeAttach, GitWorktreeAttachParams, GitWorktreeCreate,
     GitWorktreeCreateParams, GitWorktreeCreateResult, GitWorktreeList, GitWorktreeListParams,
-    GitWorktreeListResult, GitWorktreeRemove, GitWorktreeRemoveParams, HwSnapshot,
-    InstalledModelDto, McpList, McpListResult, McpRestart, McpRestartParams, McpServerDto,
-    ModelCancelDownload, ModelCancelDownloadParams, ModelDownload, ModelDownloadParams,
-    ModelDownloadResult, ModelDownloads, ModelDownloadsResult, ModelListInstalled,
-    ModelListInstalledResult, ModelRecommend, ModelRecommendParams, ModelRecommendResult,
-    ModelScanLocal, ModelScanLocalParams, ModelScanLocalResult, PolicyGet, PolicyGetParams,
-    PolicySet, PolicySetParams, PolicyStatusResult, ProviderDiscoverLocal,
+    GitWorktreeListResult, GitWorktreeRemove, GitWorktreeRemoveParams, HooksList, HooksListParams,
+    HooksListResult, HwSnapshot, InstalledModelDto, LspDiagnostics, LspDiagnosticsParams,
+    LspDiagnosticsResult, LspStatus, LspStatusParams, McpList, McpListResult, McpRestart,
+    McpRestartParams, McpServerDto, ModelCancelDownload, ModelCancelDownloadParams, ModelDownload,
+    ModelDownloadParams, ModelDownloadResult, ModelDownloads, ModelDownloadsResult,
+    ModelListInstalled, ModelListInstalledResult, ModelRecommend, ModelRecommendParams,
+    ModelRecommendResult, ModelScanLocal, ModelScanLocalParams, ModelScanLocalResult, PolicyGet,
+    PolicyGetParams, PolicySet, PolicySetParams, PolicyStatusResult, ProviderDiscoverLocal,
     ProviderDiscoverLocalResult, ProviderEndpointDto, ProviderGetRouting, ProviderGetRoutingResult,
     ProviderList, ProviderListResult, ProviderRemove, ProviderRemoveParams, ProviderSetRouting,
     ProviderSetRoutingParams, ProviderSyncModels, ProviderSyncModelsParams,
@@ -327,6 +329,18 @@ impl DaemonRpcHandler {
                 Ok(p) => self.handle_terminal_close(p),
                 Err(e) => Err(e),
             },
+            LspStatus::METHOD => match parse_params_default::<LspStatusParams>(params) {
+                Ok(p) => self.handle_lsp_status(p).await,
+                Err(e) => Err(e),
+            },
+            LspDiagnostics::METHOD => match parse_params::<LspDiagnosticsParams>(params) {
+                Ok(p) => self.handle_lsp_diagnostics(p).await,
+                Err(e) => Err(e),
+            },
+            HooksList::METHOD => match parse_params_default::<HooksListParams>(params) {
+                Ok(p) => self.handle_hooks_list(p),
+                Err(e) => Err(e),
+            },
             other => Err(JsonRpcError::new(
                 error_codes::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),
@@ -391,6 +405,20 @@ impl DaemonRpcHandler {
                 "{} · {} active PTY session(s)",
                 axvel_exec::default_isolation_level(),
                 term_count
+            ),
+        });
+
+        let lsp = self.service.lsp_pool().status(None).await;
+        let installed_lsp = lsp.servers.iter().filter(|s| s.installed).count();
+        let running_lsp = lsp.servers.iter().filter(|s| s.state == "running").count();
+        checks.push(DoctorCheck {
+            name: "lsp".to_owned(),
+            ok: true,
+            message: format!(
+                "{installed_lsp}/{} language server(s) detected · {running_lsp} running · {} error(s), {} warning(s)",
+                lsp.servers.len(),
+                lsp.total_errors,
+                lsp.total_warnings
             ),
         });
 
@@ -2255,6 +2283,50 @@ impl DaemonRpcHandler {
             .close(&params.id)
             .map_err(exec_to_rpc)?;
         ok_json(AckResult { ok })
+    }
+
+    async fn handle_lsp_status(&self, params: LspStatusParams) -> Result<Value, JsonRpcError> {
+        let status = self
+            .service
+            .lsp_pool()
+            .status(params.workspace.as_deref())
+            .await;
+        ok_json(status)
+    }
+
+    async fn handle_lsp_diagnostics(
+        &self,
+        params: LspDiagnosticsParams,
+    ) -> Result<Value, JsonRpcError> {
+        let diagnostics = self
+            .service
+            .lsp_pool()
+            .diagnostics(&params.workspace, params.path.as_deref())
+            .await;
+        let mut total_errors = 0_usize;
+        let mut total_warnings = 0_usize;
+        for d in &diagnostics {
+            match d.severity {
+                DiagnosticSeverity::Error => total_errors += 1,
+                DiagnosticSeverity::Warning => total_warnings += 1,
+                DiagnosticSeverity::Info | DiagnosticSeverity::Hint => {}
+            }
+        }
+        ok_json(LspDiagnosticsResult {
+            workspace: params.workspace,
+            diagnostics,
+            total_errors,
+            total_warnings,
+        })
+    }
+
+    fn handle_hooks_list(&self, params: HooksListParams) -> Result<Value, JsonRpcError> {
+        let hooks = self
+            .service
+            .hook_runner()
+            .list_hooks(params.workspace.as_deref())
+            .map_err(internal_err)?;
+        ok_json(HooksListResult { hooks })
     }
 }
 

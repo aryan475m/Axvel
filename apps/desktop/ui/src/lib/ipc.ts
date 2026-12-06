@@ -18,7 +18,10 @@ import type {
   GitStatusResult,
   GitWorktreeDto,
   HardwareSnapshot,
+  HooksListResult,
   InstalledModelDto,
+  LspDiagnosticsResult,
+  LspStatusResult,
   McpServerDto,
   ModelRecommendationDto,
   ModelScanLocalResult,
@@ -766,4 +769,26 @@ export async function fetchTerminalHistory(id: string): Promise<string> {
 export async function closeTerminal(id: string): Promise<boolean> {
   const res = await rpcCall<{ ok: boolean }>("terminal.close", { id });
   return res.ok;
+}
+
+export async function fetchLspStatus(workspace?: string): Promise<LspStatusResult> {
+  return rpcCall<LspStatusResult>("lsp.status", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function fetchLspDiagnostics(
+  workspace: string,
+  path?: string,
+): Promise<LspDiagnosticsResult> {
+  return rpcCall<LspDiagnosticsResult>("lsp.diagnostics", {
+    workspace,
+    path: path ?? null,
+  });
+}
+
+export async function fetchHooksList(workspace?: string): Promise<HooksListResult> {
+  return rpcCall<HooksListResult>("hooks.list", {
+    workspace: workspace ?? null,
+  });
 }

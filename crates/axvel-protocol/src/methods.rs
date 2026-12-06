@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::events::EventTopic;
+use crate::events::{DiagnosticItem, EventTopic};
 use crate::hw::HardwareSnapshot;
 use crate::ids::{ApprovalId, CheckpointId, ModelId, SessionId, TurnId, WorkspaceId};
 use crate::jsonrpc::RpcMethod;
@@ -2201,6 +2201,161 @@ impl RpcMethod for TerminalClose {
     type Result = AckResult;
 }
 
+// ---------------------------------------------------------------------------
+// lsp.*
+// ---------------------------------------------------------------------------
+
+/// `lsp.status` RPC method.
+pub struct LspStatus;
+
+/// Parameters for `lsp.status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LspStatusParams {
+    /// Optional workspace root filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+}
+
+/// Per-language server status entry returned by `lsp.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LspServerStatusDto {
+    /// Normalized language identifier (`"rust"`, `"typescript"`, `"svelte"`, `"python"`, `"c"`).
+    pub language_id: String,
+    /// Configured binary command and arguments.
+    pub command: String,
+    /// Workspace root this server instance is attached to, if running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+    /// Lifecycle state (`"running"`, `"available"`, `"unavailable"`, `"disabled"`, `"error"`).
+    pub state: String,
+    /// Whether the server binary was found on `PATH`.
+    pub installed: bool,
+    /// Resolved executable path when found on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<PathBuf>,
+    /// Cached error count for this server/workspace.
+    pub error_count: usize,
+    /// Cached warning count for this server/workspace.
+    pub warning_count: usize,
+    /// Last startup or protocol error, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Result of `lsp.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LspStatusResult {
+    /// Active and detected language servers.
+    pub servers: Vec<LspServerStatusDto>,
+    /// Total cached error count across matching servers.
+    pub total_errors: usize,
+    /// Total cached warning count across matching servers.
+    pub total_warnings: usize,
+}
+
+impl RpcMethod for LspStatus {
+    const METHOD: &'static str = "lsp.status";
+    type Params = LspStatusParams;
+    type Result = LspStatusResult;
+}
+
+/// `lsp.diagnostics` RPC method.
+pub struct LspDiagnostics;
+
+/// Parameters for `lsp.diagnostics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LspDiagnosticsParams {
+    /// Workspace root directory.
+    pub workspace: PathBuf,
+    /// Optional file path filter (relative to `workspace` or absolute).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+/// Result of `lsp.diagnostics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LspDiagnosticsResult {
+    /// Workspace root queried.
+    pub workspace: PathBuf,
+    /// Normalized diagnostics.
+    pub diagnostics: Vec<DiagnosticItem>,
+    /// Total error count in the returned diagnostics.
+    pub total_errors: usize,
+    /// Total warning count in the returned diagnostics.
+    pub total_warnings: usize,
+}
+
+impl RpcMethod for LspDiagnostics {
+    const METHOD: &'static str = "lsp.diagnostics";
+    type Params = LspDiagnosticsParams;
+    type Result = LspDiagnosticsResult;
+}
+
+// ---------------------------------------------------------------------------
+// hooks.*
+// ---------------------------------------------------------------------------
+
+/// `hooks.list` RPC method.
+pub struct HooksList;
+
+/// Parameters for `hooks.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HooksListParams {
+    /// Optional workspace root to include `<workspace>/.axvel/config.toml` hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+}
+
+/// Most recent execution status for a configured hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HookExecutionStatusDto {
+    /// UTC timestamp of the last execution.
+    pub last_run_at: DateTime<Utc>,
+    /// Decision or outcome (`"allow"`, `"deny"`, `"modify"`, `"error"`, `"timeout"`).
+    pub decision: String,
+    /// Execution duration in milliseconds.
+    pub duration_ms: u64,
+    /// Optional reason, warning, or stderr summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Configured lifecycle hook entry returned by `hooks.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HookEntryDto {
+    /// Lifecycle event (`"SessionStart"`, `"PreToolUse"`, `"PostToolUse"`, `"PreCompact"`, `"PostEdit"`, `"Stop"`).
+    pub event: String,
+    /// Hook display name.
+    pub name: String,
+    /// Command invocation string or argv.
+    pub command: Vec<String>,
+    /// Optional tool name or path glob matcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// Timeout in milliseconds.
+    pub timeout_ms: u64,
+    /// Failure mode (`"open"` or `"closed"`).
+    pub fail_mode: String,
+    /// Configuration source (`"user"` or `"workspace"`).
+    pub source: String,
+    /// Last recorded execution status, if the hook has run in this daemon session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_execution: Option<HookExecutionStatusDto>,
+}
+
+/// Result of `hooks.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HooksListResult {
+    /// Configured hooks across user and workspace layers.
+    pub hooks: Vec<HookEntryDto>,
+}
+
+impl RpcMethod for HooksList {
+    const METHOD: &'static str = "hooks.list";
+    type Params = HooksListParams;
+    type Result = HooksListResult;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2213,12 +2368,18 @@ mod tests {
         let event_schema = schemars::schema_for!(EventEnvelope);
         let term_create_schema = schemars::schema_for!(TerminalCreateParams);
         let term_list_schema = schemars::schema_for!(TerminalListResult);
+        let lsp_status_schema = schemars::schema_for!(LspStatusResult);
+        let lsp_diag_schema = schemars::schema_for!(LspDiagnosticsResult);
+        let hooks_list_schema = schemars::schema_for!(HooksListResult);
 
         assert!(serde_json::to_value(&hello_schema).is_ok());
         assert!(serde_json::to_value(&hw_schema).is_ok());
         assert!(serde_json::to_value(&event_schema).is_ok());
         assert!(serde_json::to_value(&term_create_schema).is_ok());
         assert!(serde_json::to_value(&term_list_schema).is_ok());
+        assert!(serde_json::to_value(&lsp_status_schema).is_ok());
+        assert!(serde_json::to_value(&lsp_diag_schema).is_ok());
+        assert!(serde_json::to_value(&hooks_list_schema).is_ok());
     }
 
     #[test]

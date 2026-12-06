@@ -6,9 +6,22 @@
     status: "running" | "ok" | "error";
     summary?: string;
     blob?: string | null;
+    lspErrors?: number | null;
+    lspWarnings?: number | null;
+    hooksRan?: string[];
   }
 
-  let { name, callId, args, status, summary, blob }: Props = $props();
+  let {
+    name,
+    callId,
+    args,
+    status,
+    summary,
+    blob,
+    lspErrors = null,
+    lspWarnings = null,
+    hooksRan = [],
+  }: Props = $props();
   let expanded = $state(false);
 
   let argsText = $derived.by(() => {
@@ -52,6 +65,25 @@
       {/if}
     </span>
     <span class="tool-right">
+      {#if hooksRan && hooksRan.length > 0}
+        <span class="meta-pill mono" title={`Hooks: ${hooksRan.join(", ")}`}>
+          {hooksRan.length === 1 ? `hook:${hooksRan[0]}` : `${hooksRan.length} hooks`}
+        </span>
+      {/if}
+      {#if lspErrors !== null && lspErrors !== undefined}
+        <span
+          class="meta-pill mono"
+          class:diag-err={lspErrors > 0}
+          class:diag-warn={lspErrors === 0 && (lspWarnings ?? 0) > 0}
+          class:diag-ok={lspErrors === 0 && (lspWarnings ?? 0) === 0}
+        >
+          {lspErrors > 0
+            ? `${lspErrors} err`
+            : (lspWarnings ?? 0) > 0
+              ? `${lspWarnings} warn`
+              : "lsp ok"}
+        </span>
+      {/if}
       <span class="state-label mono">
         {status === "running" ? "running" : status === "ok" ? "done" : "failed"}
       </span>
@@ -71,6 +103,9 @@
           <div class="detail-label">Output</div>
           <pre class="detail-code mono">{summary}</pre>
         </div>
+      {/if}
+      {#if hooksRan && hooksRan.length > 0}
+        <div class="detail-meta mono">hooks: {hooksRan.join(", ")}</div>
       {/if}
       {#if blob}
         <div class="blob-chip mono">blob:{blob.slice(0, 16)}…</div>
@@ -161,6 +196,31 @@
   .state-label {
     font-size: 10.5px;
     color: var(--text-muted);
+  }
+
+  .meta-pill {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+  }
+
+  .meta-pill.diag-err {
+    border-color: rgba(248, 113, 113, 0.35);
+    background: var(--status-err-bg);
+    color: var(--status-err);
+  }
+
+  .meta-pill.diag-warn {
+    border-color: rgba(251, 191, 36, 0.35);
+    background: var(--status-warn-bg);
+    color: var(--status-warn);
+  }
+
+  .meta-pill.diag-ok {
+    color: var(--status-ok);
   }
 
   .chevron {

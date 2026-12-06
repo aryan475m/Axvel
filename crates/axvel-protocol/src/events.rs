@@ -192,6 +192,15 @@ pub struct ToolFinishedData {
     /// Optional content-addressed blob hash if full output spilled to disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<String>,
+    /// Post-edit LSP error count on the modified file(s), when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp_errors: Option<usize>,
+    /// Post-edit LSP warning count on the modified file(s), when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp_warnings: Option<usize>,
+    /// Lifecycle hook names that executed around this tool call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks_ran: Vec<String>,
 }
 
 /// Risk classification surfaced on approval prompts.
@@ -396,4 +405,60 @@ pub struct SessionUpdatedData {
     pub title: String,
     /// Timestamp of the update.
     pub updated_at: DateTime<Utc>,
+}
+
+/// Normalized LSP/compiler diagnostic severity.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    /// Fatal compile or type error.
+    Error,
+    /// Non-fatal compiler or lint warning.
+    Warning,
+    /// Informational diagnostic.
+    Info,
+    /// Subtle editor hint.
+    Hint,
+}
+
+/// Single normalized LSP diagnostic item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiagnosticItem {
+    /// Workspace-relative (or normalized) file path.
+    pub file: String,
+    /// 1-based line number.
+    pub line: u32,
+    /// 1-based column number.
+    pub col: u32,
+    /// Diagnostic severity.
+    pub severity: DiagnosticSeverity,
+    /// Optional diagnostic code (e.g. `"E0308"` or `"ts(2322)"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Optional diagnostic source (e.g. `"rustc"`, `"typescript"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Human-readable diagnostic message.
+    pub message: String,
+}
+
+/// Payload for `diagnostics.updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiagnosticsUpdatedData {
+    /// Workspace root associated with these diagnostics.
+    pub workspace: String,
+    /// Updated file path (workspace-relative), if scoped to a single file notification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Tool call identifier that triggered the post-edit diagnostic check, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<ToolCallId>,
+    /// Diagnostics for the updated file (or full workspace snapshot).
+    pub diagnostics: Vec<DiagnosticItem>,
+    /// Total cached error count across the workspace.
+    pub total_errors: usize,
+    /// Total cached warning count across the workspace.
+    pub total_warnings: usize,
 }

@@ -10,13 +10,16 @@ use axvel_core::config::ContextConfig;
 use axvel_core::{
     ApprovalRecord, BlobStore, CheckpointRecord, EventBus, Store, ToolCallRecord, TurnRecord,
 };
+use axvel_hooks::{HookDecision, HookEvent, HookPayload, HookRunner};
 use axvel_inference::providers::{
     ChatEvent, Message, MessagePart, Provider, ProviderRouter, Role, TokenUsage,
 };
+use axvel_lsp::{LspPool, normalize_display_path};
 use axvel_protocol::events::{
     ArtifactUpdatedData, CheckpointCreatedData, CompactionCompletedData, ContextUsageData,
-    EventTopic, MessageDeltaData, TaskUpdatedData, ToolFinishedData, ToolStartedData,
-    TurnCompletedData, TurnFailedData, TurnStartedData,
+    DiagnosticItem, DiagnosticSeverity, DiagnosticsUpdatedData, EventTopic, MessageDeltaData,
+    TaskUpdatedData, ToolFinishedData, ToolStartedData, TurnCompletedData, TurnFailedData,
+    TurnStartedData,
 };
 use axvel_protocol::ids::{CheckpointId, SessionId, ToolCallId};
 use axvel_protocol::methods::{
@@ -71,9 +74,17 @@ pub struct AgentRunner {
     skills: Arc<RwLock<SkillRegistry>>,
     mcp: Arc<McpHost>,
     tools: Arc<ToolRegistry>,
+    lsp: Arc<LspPool>,
+    hooks: Arc<HookRunner>,
     context_cfg: ContextConfig,
     sessions: Arc<AsyncMutex<HashMap<SessionId, Arc<AsyncMutex<SessionRuntime>>>>>,
     active_cancels: Arc<StdMutex<HashMap<SessionId, CancellationToken>>>,
+}
+
+struct ToolExecOutcome {
+    edited: bool,
+    lsp_error_count: usize,
+    lsp_error_summary: Option<String>,
 }
 
 impl AgentRunner {
@@ -102,10 +113,38 @@ impl AgentRunner {
             skills,
             mcp,
             tools,
+            lsp: Arc::new(LspPool::default()),
+            hooks: Arc::new(HookRunner::empty()),
             context_cfg,
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    /// Attach a shared [`LspPool`] for post-edit diagnostics and bounded self-heal.
+    #[must_use]
+    pub fn with_lsp(mut self, lsp: Arc<LspPool>) -> Self {
+        self.lsp = lsp;
+        self
+    }
+
+    /// Attach a shared [`HookRunner`] for external lifecycle hooks.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Arc<HookRunner>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    /// Borrow the shared LSP client pool.
+    #[must_use]
+    pub fn lsp(&self) -> &Arc<LspPool> {
+        &self.lsp
+    }
+
+    /// Borrow the shared lifecycle hook runner.
+    #[must_use]
+    pub fn hooks(&self) -> &Arc<HookRunner> {
+        &self.hooks
     }
 
     /// Borrow the shared policy engine.
@@ -239,6 +278,29 @@ impl AgentRunner {
             session_id: session_id.clone(),
         };
         let outcome = self.execute_turn_inner(&prepared, input).await;
+        if let Ok(session) = self.store.get_session(&session_id).await {
+            let (ok_flag, summary_text) = match &outcome {
+                Ok(turn) => (true, format!("turn {} {}", turn.idx, turn.status)),
+                Err(err) => (false, err.to_string()),
+            };
+            let _ = self
+                .hooks
+                .run_event(
+                    &session.workspace_root,
+                    HookPayload {
+                        event: HookEvent::Stop,
+                        session_id: Some(session_id.to_string()),
+                        workspace: session.workspace_root.to_string_lossy().into_owned(),
+                        tool: None,
+                        args: None,
+                        paths: Vec::new(),
+                        diagnostics: Vec::new(),
+                        ok: Some(ok_flag),
+                        summary: Some(summary_text),
+                    },
+                )
+                .await;
+        }
 
         match outcome {
             Ok(turn) => Ok(turn),
@@ -494,36 +556,58 @@ impl AgentRunner {
         // Enforce tail file-slice budget and compact if usage crosses `compact_at_pct`.
         let _ = rt.context.enforce_tail_budget();
         if rt.context.usage().needs_compaction && rt.context.tail_turn_count() > 1 {
-            let (cmp_provider, cmp_model) = self
-                .router
-                .select_with_model(Some("router"))
-                .or_else(|_| self.router.select_with_model(None))?;
-            let skills = self.skill_pointers()?;
-            let mcp_ptrs = self.mcp.list_pointers().await;
-            let cmp_rec = rt
-                .context
-                .compact(
-                    cmp_provider.as_ref(),
-                    &cmp_model,
-                    &self.store,
-                    &session.id,
-                    &skills,
-                    &mcp_ptrs,
-                    &prepared.cancel,
+            let pre_compact = self
+                .hooks
+                .run_event(
+                    &session.workspace_root,
+                    HookPayload {
+                        event: HookEvent::PreCompact,
+                        session_id: Some(session.id.to_string()),
+                        workspace: session.workspace_root.to_string_lossy().into_owned(),
+                        tool: None,
+                        args: None,
+                        paths: Vec::new(),
+                        diagnostics: Vec::new(),
+                        ok: None,
+                        summary: Some(format!(
+                            "compacting tail turns (tail_tokens={})",
+                            rt.context.usage().tail_tokens
+                        )),
+                    },
                 )
-                .await?;
-            let cmp_payload = serde_json::to_value(CompactionCompletedData {
-                upto_seq: cmp_rec.upto_seq,
-                tokens_before: cmp_rec.tokens_before,
-                tokens_after: cmp_rec.tokens_after,
-            })?;
-            self.event_bus
-                .publish(
-                    Some(session.id.clone()),
-                    EventTopic::CompactionCompleted,
-                    cmp_payload,
-                )
-                .await?;
+                .await;
+            if pre_compact.decision != HookDecision::Deny {
+                let (cmp_provider, cmp_model) = self
+                    .router
+                    .select_with_model(Some("router"))
+                    .or_else(|_| self.router.select_with_model(None))?;
+                let skills = self.skill_pointers()?;
+                let mcp_ptrs = self.mcp.list_pointers().await;
+                let cmp_rec = rt
+                    .context
+                    .compact(
+                        cmp_provider.as_ref(),
+                        &cmp_model,
+                        &self.store,
+                        &session.id,
+                        &skills,
+                        &mcp_ptrs,
+                        &prepared.cancel,
+                    )
+                    .await?;
+                let cmp_payload = serde_json::to_value(CompactionCompletedData {
+                    upto_seq: cmp_rec.upto_seq,
+                    tokens_before: cmp_rec.tokens_before,
+                    tokens_after: cmp_rec.tokens_after,
+                })?;
+                self.event_bus
+                    .publish(
+                        Some(session.id.clone()),
+                        EventTopic::CompactionCompleted,
+                        cmp_payload,
+                    )
+                    .await?;
+            }
         }
 
         let use_orchestrator_roles = matches!(
@@ -569,8 +653,10 @@ impl AgentRunner {
         }
 
         let max_steps = self.context_cfg.max_steps_per_turn.max(1);
+        let max_self_heal_retries = self.context_cfg.max_self_heal_retries;
         let mut last_usage: Option<TokenUsage> = None;
         let mut repair_attempts = 0_usize;
+        let mut consecutive_error_edits = 0_usize;
 
         for _step in 0..max_steps {
             if prepared.cancel.is_cancelled() {
@@ -839,7 +925,87 @@ impl AgentRunner {
             }
 
             for call in tool_calls {
-                self.execute_tool_call(&mut rt, prepared, call).await?;
+                let outcome = self.execute_tool_call(&mut rt, prepared, call).await?;
+                if outcome.edited {
+                    if outcome.lsp_error_count > 0 {
+                        consecutive_error_edits += 1;
+                        if max_self_heal_retries > 0
+                            && consecutive_error_edits >= max_self_heal_retries
+                        {
+                            let summary_block = outcome.lsp_error_summary.unwrap_or_default();
+                            let cap_text = format!(
+                                "Self-heal retry limit ({max_self_heal_retries}) reached with {} remaining LSP error(s).\n{summary_block}",
+                                outcome.lsp_error_count
+                            );
+                            let assistant_msg = Message::text(Role::Assistant, &cap_text);
+                            let cap_rec = self
+                                .store
+                                .append_message(
+                                    &session.id,
+                                    Some(&prepared.turn.id),
+                                    "assistant",
+                                    serde_json::to_value(&assistant_msg)?,
+                                    0,
+                                    "tail",
+                                )
+                                .await?;
+                            rt.context.push_turn_message(cap_rec.seq, assistant_msg);
+
+                            let delta_payload =
+                                serde_json::to_value(MessageDeltaData { text: cap_text })?;
+                            self.event_bus
+                                .publish(
+                                    Some(session.id.clone()),
+                                    EventTopic::MessageDelta,
+                                    delta_payload,
+                                )
+                                .await?;
+
+                            if session.mode == SessionMode::Auto {
+                                let final_role = match auto_phase {
+                                    AutoPhase::Plan => "planner",
+                                    AutoPhase::Execute => "executor",
+                                };
+                                let final_phase = match auto_phase {
+                                    AutoPhase::Plan => "plan",
+                                    AutoPhase::Execute => "execute",
+                                };
+                                let _ = self
+                                    .publish_task_update(
+                                        &session.id,
+                                        prepared.turn.id.as_str(),
+                                        final_role,
+                                        final_phase,
+                                        "completed",
+                                        "Self-heal retry limit reached",
+                                    )
+                                    .await;
+                            }
+
+                            let usage_val =
+                                last_usage.as_ref().map(serde_json::to_value).transpose()?;
+                            let completed = self
+                                .store
+                                .complete_turn(&prepared.turn.id, "completed", usage_val.clone())
+                                .await?;
+                            let done_payload = serde_json::to_value(TurnCompletedData {
+                                turn_id: completed.id.clone(),
+                                status: completed.status.clone(),
+                                usage: usage_val,
+                            })?;
+                            self.event_bus
+                                .publish(
+                                    Some(session.id.clone()),
+                                    EventTopic::TurnCompleted,
+                                    done_payload,
+                                )
+                                .await?;
+                            return Ok(completed);
+                        }
+                    } else {
+                        consecutive_error_edits = 0;
+                    }
+                }
             }
         }
 
@@ -850,8 +1016,8 @@ impl AgentRunner {
         &self,
         rt: &mut SessionRuntime,
         prepared: &PreparedTurn,
-        call: PendingToolCall,
-    ) -> Result<(), AgentError> {
+        mut call: PendingToolCall,
+    ) -> Result<ToolExecOutcome, AgentError> {
         let session_id = rt.summary.id.clone();
         let workspace_root = rt.summary.workspace_root.clone();
         let tool_call_id = ToolCallId::new();
@@ -859,41 +1025,108 @@ impl AgentRunner {
 
         let Some(tool) = self.tools.get(&call.name) else {
             let err_text = format!("unknown tool '{}'", call.name);
-            return self
-                .record_tool_failure(
-                    rt,
-                    prepared,
-                    tool_call_id,
-                    call,
-                    "deny",
-                    err_text,
-                    started.elapsed().as_millis() as u64,
-                )
-                .await;
+            self.record_tool_failure(
+                rt,
+                prepared,
+                tool_call_id,
+                call,
+                "deny",
+                err_text,
+                started.elapsed().as_millis() as u64,
+                Vec::new(),
+            )
+            .await?;
+            return Ok(ToolExecOutcome {
+                edited: false,
+                lsp_error_count: 0,
+                lsp_error_summary: None,
+            });
         };
 
         let mut effective_args = call.arguments.clone();
-        let effects = tool.effects(&workspace_root, &effective_args);
+        let mut effects = tool.effects(&workspace_root, &effective_args);
+        let initial_paths = extract_paths_from_effects(&effects, &workspace_root);
 
-        // Plan mode read-only guard: forbid Write / Exec mutations.
+        let pre_hook = self
+            .hooks
+            .run_event(
+                &workspace_root,
+                HookPayload {
+                    event: HookEvent::PreToolUse,
+                    session_id: Some(session_id.to_string()),
+                    workspace: workspace_root.to_string_lossy().into_owned(),
+                    tool: Some(call.name.clone()),
+                    args: Some(effective_args.clone()),
+                    paths: initial_paths,
+                    diagnostics: Vec::new(),
+                    ok: None,
+                    summary: None,
+                },
+            )
+            .await;
+
+        let mut hooks_ran = pre_hook.executed_hooks;
+        let pre_messages = pre_hook.messages;
+
+        if pre_hook.decision == HookDecision::Deny {
+            let err_text = format!(
+                "hook denied '{}': {}",
+                call.name,
+                pre_hook
+                    .reason
+                    .unwrap_or_else(|| "blocked by PreToolUse hook".to_owned())
+            );
+            self.record_tool_failure(
+                rt,
+                prepared,
+                tool_call_id,
+                call,
+                "hook_deny",
+                err_text,
+                started.elapsed().as_millis() as u64,
+                hooks_ran,
+            )
+            .await?;
+            return Ok(ToolExecOutcome {
+                edited: false,
+                lsp_error_count: 0,
+                lsp_error_summary: None,
+            });
+        }
+
+        if pre_hook.decision == HookDecision::Modify
+            && let Some(modified) = pre_hook.modified_args
+        {
+            effective_args = modified;
+            call.arguments = effective_args.clone();
+            effects = tool.effects(&workspace_root, &effective_args);
+        }
+
+        // Plan mode read-only guard: forbid Write / Exec mutations (never bypassable by hooks).
         if rt.summary.mode == SessionMode::Plan && is_mutating_effect(&effects) {
             let err_text = format!(
                 "plan mode is read-only: tool '{}' with mutating effects cannot execute",
                 call.name
             );
-            return self
-                .record_tool_failure(
-                    rt,
-                    prepared,
-                    tool_call_id,
-                    call,
-                    "deny",
-                    err_text,
-                    started.elapsed().as_millis() as u64,
-                )
-                .await;
+            self.record_tool_failure(
+                rt,
+                prepared,
+                tool_call_id,
+                call,
+                "deny",
+                err_text,
+                started.elapsed().as_millis() as u64,
+                hooks_ran,
+            )
+            .await?;
+            return Ok(ToolExecOutcome {
+                edited: false,
+                lsp_error_count: 0,
+                lsp_error_summary: None,
+            });
         }
 
+        // Built-in PolicyEngine hard deny rules remain absolute even if a hook allowed or modified args.
         let eval = {
             let policy = self
                 .policy
@@ -905,17 +1138,22 @@ impl AgentRunner {
         let decision_label = match eval.decision {
             PolicyDecision::Deny => {
                 let err_text = format!("policy denied '{}': {}", call.name, eval.reason);
-                return self
-                    .record_tool_failure(
-                        rt,
-                        prepared,
-                        tool_call_id,
-                        call,
-                        "deny",
-                        err_text,
-                        started.elapsed().as_millis() as u64,
-                    )
-                    .await;
+                self.record_tool_failure(
+                    rt,
+                    prepared,
+                    tool_call_id,
+                    call,
+                    "deny",
+                    err_text,
+                    started.elapsed().as_millis() as u64,
+                    hooks_ran,
+                )
+                .await?;
+                return Ok(ToolExecOutcome {
+                    edited: false,
+                    lsp_error_count: 0,
+                    lsp_error_summary: None,
+                });
             }
             PolicyDecision::Allow => "allow",
             PolicyDecision::Ask => {
@@ -943,21 +1181,27 @@ impl AgentRunner {
 
                 if response.decision == ApprovalDecision::Deny {
                     let err_text = format!("user denied tool '{}'", call.name);
-                    return self
-                        .record_tool_failure(
-                            rt,
-                            prepared,
-                            tool_call_id,
-                            call,
-                            "ask_deny",
-                            err_text,
-                            started.elapsed().as_millis() as u64,
-                        )
-                        .await;
+                    self.record_tool_failure(
+                        rt,
+                        prepared,
+                        tool_call_id,
+                        call,
+                        "ask_deny",
+                        err_text,
+                        started.elapsed().as_millis() as u64,
+                        hooks_ran,
+                    )
+                    .await?;
+                    return Ok(ToolExecOutcome {
+                        edited: false,
+                        lsp_error_count: 0,
+                        lsp_error_summary: None,
+                    });
                 }
 
                 if let Some(edited) = response.edited_args {
                     effective_args = edited;
+                    call.arguments = effective_args.clone();
                     let edited_effects = tool.effects(&workspace_root, &effective_args);
                     let re_eval = {
                         let policy = self
@@ -969,17 +1213,22 @@ impl AgentRunner {
                     if re_eval.decision == PolicyDecision::Deny {
                         let err_text =
                             format!("edited arguments violate policy: {}", re_eval.reason);
-                        return self
-                            .record_tool_failure(
-                                rt,
-                                prepared,
-                                tool_call_id,
-                                call,
-                                "deny",
-                                err_text,
-                                started.elapsed().as_millis() as u64,
-                            )
-                            .await;
+                        self.record_tool_failure(
+                            rt,
+                            prepared,
+                            tool_call_id,
+                            call,
+                            "deny",
+                            err_text,
+                            started.elapsed().as_millis() as u64,
+                            hooks_ran,
+                        )
+                        .await?;
+                        return Ok(ToolExecOutcome {
+                            edited: false,
+                            lsp_error_count: 0,
+                            lsp_error_summary: None,
+                        });
                     }
                 }
                 "ask_allow"
@@ -1016,7 +1265,7 @@ impl AgentRunner {
         let duration_ms = started.elapsed().as_millis() as u64;
 
         match exec_res {
-            Ok(out) => {
+            Ok(mut out) => {
                 for p in &out.mutated_paths {
                     rt.context.record_repo_delta(p);
                 }
@@ -1049,6 +1298,132 @@ impl AgentRunner {
                         .upsert_file_slice(rel, out.content.clone(), prepared.turn.idx);
                 }
 
+                for msg in pre_messages {
+                    out.content.push('\n');
+                    out.content.push_str(&msg);
+                }
+
+                let is_edit_tool =
+                    (call.name == "edit_file" || call.name == "write_file") && out.ok;
+                let mut lsp_errors: Option<usize> = None;
+                let mut lsp_warnings: Option<usize> = None;
+                let mut lsp_error_summary: Option<String> = None;
+
+                let mutated_rel_paths: Vec<String> = out
+                    .mutated_paths
+                    .iter()
+                    .map(|p| normalize_display_path(&workspace_root, p))
+                    .collect();
+
+                if is_edit_tool && !out.mutated_paths.is_empty() {
+                    let mut collected_diags = Vec::new();
+                    let mut any_server = false;
+                    let mut file_err_cnt = 0_usize;
+                    let mut file_warn_cnt = 0_usize;
+
+                    for mutated_path in &out.mutated_paths {
+                        let report = self
+                            .lsp
+                            .notify_file_changed_and_wait(&workspace_root, mutated_path, None)
+                            .await;
+                        if report.server_available {
+                            any_server = true;
+                        }
+                        for d in &report.diagnostics {
+                            match d.severity {
+                                DiagnosticSeverity::Error => file_err_cnt += 1,
+                                DiagnosticSeverity::Warning => file_warn_cnt += 1,
+                                DiagnosticSeverity::Info | DiagnosticSeverity::Hint => {}
+                            }
+                        }
+                        if report.server_available || !report.diagnostics.is_empty() {
+                            let diag_payload = serde_json::to_value(DiagnosticsUpdatedData {
+                                workspace: workspace_root.to_string_lossy().into_owned(),
+                                path: Some(report.path.clone()),
+                                call_id: Some(tool_call_id.clone()),
+                                diagnostics: report.diagnostics.clone(),
+                                total_errors: report.total_errors,
+                                total_warnings: report.total_warnings,
+                            })?;
+                            self.event_bus
+                                .publish(
+                                    Some(session_id.clone()),
+                                    EventTopic::DiagnosticsUpdated,
+                                    diag_payload,
+                                )
+                                .await?;
+                        }
+                        collected_diags.extend(report.diagnostics);
+                    }
+
+                    if any_server || !collected_diags.is_empty() {
+                        lsp_errors = Some(file_err_cnt);
+                        lsp_warnings = Some(file_warn_cnt);
+                    }
+
+                    let error_items: Vec<&DiagnosticItem> = collected_diags
+                        .iter()
+                        .filter(|d| d.severity == DiagnosticSeverity::Error)
+                        .collect();
+                    if !error_items.is_empty() {
+                        let diag_block = format_lsp_error_block(&error_items);
+                        out.content.push_str("\n\n");
+                        out.content.push_str(&diag_block);
+                        lsp_error_summary = Some(diag_block);
+                    }
+
+                    let post_edit = self
+                        .hooks
+                        .run_event(
+                            &workspace_root,
+                            HookPayload {
+                                event: HookEvent::PostEdit,
+                                session_id: Some(session_id.to_string()),
+                                workspace: workspace_root.to_string_lossy().into_owned(),
+                                tool: Some(call.name.clone()),
+                                args: Some(effective_args.clone()),
+                                paths: mutated_rel_paths.clone(),
+                                diagnostics: collected_diags,
+                                ok: Some(out.ok),
+                                summary: Some(out.summary.clone()),
+                            },
+                        )
+                        .await;
+                    hooks_ran.extend(post_edit.executed_hooks);
+                    for msg in post_edit.messages {
+                        out.content.push('\n');
+                        out.content.push_str(&msg);
+                    }
+                }
+
+                let post_paths = if mutated_rel_paths.is_empty() {
+                    extract_paths_from_effects(&effects, &workspace_root)
+                } else {
+                    mutated_rel_paths
+                };
+                let post_tool = self
+                    .hooks
+                    .run_event(
+                        &workspace_root,
+                        HookPayload {
+                            event: HookEvent::PostToolUse,
+                            session_id: Some(session_id.to_string()),
+                            workspace: workspace_root.to_string_lossy().into_owned(),
+                            tool: Some(call.name.clone()),
+                            args: Some(effective_args.clone()),
+                            paths: post_paths,
+                            diagnostics: Vec::new(),
+                            ok: Some(out.ok),
+                            summary: Some(out.summary.clone()),
+                        },
+                    )
+                    .await;
+                hooks_ran.extend(post_tool.executed_hooks);
+                for msg in post_tool.messages {
+                    out.content.push('\n');
+                    out.content.push_str(&msg);
+                }
+
                 self.store
                     .record_tool_call(ToolCallRecord {
                         id: tool_call_id.clone(),
@@ -1067,6 +1442,9 @@ impl AgentRunner {
                     ok: out.ok,
                     summary: out.summary.clone(),
                     blob: out.output_blob,
+                    lsp_errors,
+                    lsp_warnings,
+                    hooks_ran,
                 })?;
                 self.event_bus
                     .publish(
@@ -1097,7 +1475,11 @@ impl AgentRunner {
                     )
                     .await?;
                 rt.context.push_turn_message(msg_rec.seq, tool_msg);
-                Ok(())
+                Ok(ToolExecOutcome {
+                    edited: is_edit_tool,
+                    lsp_error_count: lsp_errors.unwrap_or(0),
+                    lsp_error_summary,
+                })
             }
             Err(err) => {
                 self.record_tool_failure(
@@ -1108,8 +1490,14 @@ impl AgentRunner {
                     decision_label,
                     err.to_string(),
                     duration_ms,
+                    hooks_ran,
                 )
-                .await
+                .await?;
+                Ok(ToolExecOutcome {
+                    edited: false,
+                    lsp_error_count: 0,
+                    lsp_error_summary: None,
+                })
             }
         }
     }
@@ -1124,6 +1512,7 @@ impl AgentRunner {
         decision: &str,
         err_text: String,
         duration_ms: u64,
+        hooks_ran: Vec<String>,
     ) -> Result<(), AgentError> {
         let session_id = rt.summary.id.clone();
         self.store
@@ -1144,6 +1533,9 @@ impl AgentRunner {
             ok: false,
             summary: err_text.clone(),
             blob: None,
+            lsp_errors: None,
+            lsp_warnings: None,
+            hooks_ran,
         })?;
         self.event_bus
             .publish(
@@ -1280,6 +1672,26 @@ impl AgentRunner {
             disclosed_agents: HashSet::new(),
         }));
         guard.insert(session.id.clone(), Arc::clone(&rt));
+        drop(guard);
+
+        let _ = self
+            .hooks
+            .run_event(
+                &session.workspace_root,
+                HookPayload {
+                    event: HookEvent::SessionStart,
+                    session_id: Some(session.id.to_string()),
+                    workspace: session.workspace_root.to_string_lossy().into_owned(),
+                    tool: None,
+                    args: None,
+                    paths: Vec::new(),
+                    diagnostics: Vec::new(),
+                    ok: Some(true),
+                    summary: Some(session.title.clone()),
+                },
+            )
+            .await;
+
         Ok(rt)
     }
 
@@ -1466,6 +1878,54 @@ fn is_mutating_effect(effects: &Effects) -> bool {
         Effects::Write(_) | Effects::Exec { .. } | Effects::Net(_) => true,
         Effects::Composite(items) => items.iter().any(is_mutating_effect),
     }
+}
+
+fn extract_paths_from_effects(effects: &Effects, workspace_root: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    match effects {
+        Effects::Read(paths) | Effects::Write(paths) => {
+            for p in paths {
+                out.push(normalize_display_path(workspace_root, p));
+            }
+        }
+        Effects::Exec { cwd: Some(p), .. } => {
+            out.push(normalize_display_path(workspace_root, p));
+        }
+        Effects::Composite(items) => {
+            for item in items {
+                out.extend(extract_paths_from_effects(item, workspace_root));
+            }
+        }
+        Effects::None | Effects::Exec { cwd: None, .. } | Effects::Net(_) => {}
+    }
+    out
+}
+
+fn format_lsp_error_block(errors: &[&DiagnosticItem]) -> String {
+    let mut lines = vec![format!(
+        "[LSP Post-Edit Diagnostics: {} error(s)]",
+        errors.len()
+    )];
+    for d in errors.iter().take(20) {
+        let code_part = d
+            .code
+            .as_deref()
+            .map(|c| format!(" [{c}]"))
+            .unwrap_or_default();
+        let src_part = d
+            .source
+            .as_deref()
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- {}:{}:{}{code_part}{src_part}: {}",
+            d.file, d.line, d.col, d.message
+        ));
+    }
+    if errors.len() > 20 {
+        lines.push(format!("... and {} more error(s)", errors.len() - 20));
+    }
+    lines.join("\n")
 }
 
 /// Tolerant fallback tool-call parser for providers without native tool calling (ADR 010).

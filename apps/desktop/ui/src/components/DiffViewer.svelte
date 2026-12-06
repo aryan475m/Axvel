@@ -4,6 +4,7 @@
   import { fetchCheckpointDiff, readWorkspaceFile } from "../lib/ipc";
   import { store } from "../lib/store.svelte";
   import type { DiffHunkDto, DiffLineDto, FileDiffDto, SessionDiffResult } from "../lib/types";
+  import ProblemsList from "./ProblemsList.svelte";
 
   type ScopeOption =
     | { kind: "uncommitted" }
@@ -14,6 +15,7 @@
   let viewMode = $state<"unified" | "split">("unified");
   let showFileRail = $state(true);
   let showFilter = $state(false);
+  let showProblems = $state(false);
   let filterQuery = $state("");
   let activeFilePath = $state<string | null>(null);
   let collapsedFiles = $state<Record<string, boolean>>({});
@@ -374,6 +376,28 @@
     </div>
 
     <div class="toolbar-right">
+      {#if store.diagnosticsErrors > 0 || store.diagnosticsWarnings > 0}
+        <button
+          type="button"
+          class="diag-toolbar-btn mono"
+          class:active={showProblems}
+          title="Toggle LSP problems list"
+          onclick={() => (showProblems = !showProblems)}
+        >
+          <span
+            class="diag-toolbar-dot"
+            class:err={store.diagnosticsErrors > 0}
+            class:warn={store.diagnosticsErrors === 0 && store.diagnosticsWarnings > 0}
+          ></span>
+          <span>
+            {store.diagnosticsErrors} {store.diagnosticsErrors === 1 ? "error" : "errors"}
+            {#if store.diagnosticsWarnings > 0}
+              · {store.diagnosticsWarnings} warn
+            {/if}
+          </span>
+        </button>
+      {/if}
+
       {#if isUncommittedGitScope && store.gitStatus?.is_repo}
         <button
           type="button"
@@ -496,6 +520,12 @@
       </button>
     </div>
   </div>
+
+  {#if showProblems && store.diagnostics.length > 0}
+    <div class="review-problems-wrap">
+      <ProblemsList title="Problems" defaultExpanded={true} compact={true} />
+    </div>
+  {/if}
 
   {#if showFilter}
     <div class="filter-bar">
@@ -1004,6 +1034,48 @@
   .segmented button.active {
     background: var(--bg-elevated);
     color: var(--text-primary);
+  }
+
+  .diag-toolbar-btn {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .diag-toolbar-btn:hover,
+  .diag-toolbar-btn.active {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .diag-toolbar-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-muted);
+  }
+
+  .diag-toolbar-dot.err {
+    background: var(--status-err);
+  }
+
+  .diag-toolbar-dot.warn {
+    background: var(--status-warn);
+  }
+
+  .review-problems-wrap {
+    padding: 8px 12px;
+    background: var(--bg-chrome);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
   }
 
   .filter-bar {

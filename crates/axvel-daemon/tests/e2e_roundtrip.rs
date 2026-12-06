@@ -22,7 +22,8 @@ use axvel_protocol::methods::{
     ContentPart, DaemonDoctor, EmptyParams, EventsSubscribe, EventsSubscribeParams, GitCommit,
     GitCommitParams, GitDiff, GitDiffParams, GitStage, GitStageParams, GitStatus, GitStatusParams,
     GitStatusResult, GitWorktreeCreate, GitWorktreeCreateParams, GitWorktreeList,
-    GitWorktreeListParams, GitWorktreeRemove, GitWorktreeRemoveParams, HwSnapshot, ModelDownload,
+    GitWorktreeListParams, GitWorktreeRemove, GitWorktreeRemoveParams, HooksList, HooksListParams,
+    HwSnapshot, LspDiagnostics, LspDiagnosticsParams, LspStatus, LspStatusParams, ModelDownload,
     ModelDownloadParams, ModelDownloads, ModelListInstalled, ModelListInstalledResult,
     ModelRecommend, ModelRecommendParams, ModelScanLocal, ModelScanLocalParams,
     ModelScanLocalResult, PolicyGet, PolicyGetParams, PolicySet, PolicySetParams,
@@ -1836,4 +1837,91 @@ async fn e2e_auto_titles_default_session_on_first_turn_and_prunes_empty_orphans(
     assert_eq!(restart_ids.len(), 3);
 
     restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn lsp_and_hooks_rpc_roundtrip() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("axvel_home");
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(ws.join(".axvel")).expect("mkdir .axvel");
+    fs::write(
+        ws.join(".axvel").join("config.toml"),
+        r#"
+[[hooks.PostEdit]]
+name = "ws-format-check"
+command = ["echo", "ok"]
+matcher = "**/*.rs"
+timeout_ms = 2000
+fail_mode = "open"
+"#,
+    )
+    .expect("write ws hooks");
+
+    let paths = AxvelPaths::from_root(root);
+    let socket_name = format!("axvel-lsp-hooks-{}", Ulid::generate());
+    let service = Arc::new(
+        DaemonService::new(
+            paths,
+            AxvelConfig::default(),
+            DaemonOptions {
+                router: None,
+                secrets: Some(Arc::new(MemorySecretStore::new())),
+                policy: PolicyConfig::default(),
+                workspace: Some(ws.clone()),
+                socket_name: Some(socket_name),
+                in_memory_store: true,
+            },
+        )
+        .await
+        .expect("daemon service"),
+    );
+
+    let (server, bound_ep, bound_tok) = service.bind_ipc(None, None).expect("bind_ipc");
+    let shutdown = service.shutdown_token().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve(shutdown).await;
+    });
+
+    let (client, _events) = IpcClient::connect(&bound_ep, &bound_tok, ClientKind::Cli)
+        .await
+        .expect("connect");
+
+    let lsp_status = client
+        .call::<LspStatus>(LspStatusParams {
+            workspace: Some(ws.clone()),
+        })
+        .await
+        .expect("lsp.status");
+    assert!(
+        lsp_status
+            .servers
+            .iter()
+            .any(|s| s.language_id == "rust" && s.command.contains("rust-analyzer"))
+    );
+
+    let diags = client
+        .call::<LspDiagnostics>(LspDiagnosticsParams {
+            workspace: ws.clone(),
+            path: None,
+        })
+        .await
+        .expect("lsp.diagnostics");
+    assert_eq!(diags.total_errors, 0);
+    assert!(diags.diagnostics.is_empty());
+
+    let hooks = client
+        .call::<HooksList>(HooksListParams {
+            workspace: Some(ws.clone()),
+        })
+        .await
+        .expect("hooks.list");
+    assert_eq!(hooks.hooks.len(), 1);
+    assert_eq!(hooks.hooks[0].name, "ws-format-check");
+    assert_eq!(hooks.hooks[0].event, "PostEdit");
+    assert_eq!(hooks.hooks[0].source, "workspace");
+
+    drop(client);
+    service.shutdown().await;
+    let _ = server_task.await;
 }

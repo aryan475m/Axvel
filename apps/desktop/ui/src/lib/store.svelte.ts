@@ -20,7 +20,10 @@ import {
   fetchGitStatus,
   fetchGitWorktrees,
   fetchHardwareSnapshot,
+  fetchHooksList,
   fetchInstalledModels,
+  fetchLspDiagnostics,
+  fetchLspStatus,
   fetchMcpList,
   fetchModelDownloads,
   fetchModelRecommendations,
@@ -81,6 +84,8 @@ import type {
   ContentPart,
   ContextUsageData,
   DaemonDoctorResult,
+  DiagnosticItem,
+  DiagnosticsUpdatedData,
   DiscoveredLocalServerDto,
   DownloadProgressData,
   DownloadStatusDto,
@@ -89,8 +94,10 @@ import type {
   GitWorktreeDto,
   HardwareSnapshot,
   HardwareTelemetry,
+  HookEntryDto,
   InstalledModelDto,
   IsolationLevel,
+  LspServerStatusDto,
   MainView,
   McpServerDto,
   MessageDeltaData,
@@ -255,6 +262,11 @@ class AxvelStore {
   routingPolicy = $state<RoutingPolicyDto>("prefer_local");
   skills = $state<SkillPointerDto[]>([]);
   mcpServers = $state<McpServerDto[]>([]);
+  diagnostics = $state<DiagnosticItem[]>([]);
+  diagnosticsErrors = $state<number>(0);
+  diagnosticsWarnings = $state<number>(0);
+  lspServers = $state<LspServerStatusDto[]>([]);
+  hooks = $state<HookEntryDto[]>([]);
   doctorResult = $state<DaemonDoctorResult | null>(null);
   lastSeq = $state<number>(0);
   globalError = $state<string | null>(null);
@@ -993,12 +1005,18 @@ class AxvelStore {
     }
   }
 
-  openFileTab(filePath: string): void {
+  openFileTab(filePath: string, line?: number): void {
     const clean = filePath.trim();
     if (!clean) return;
     const { base } = splitFilePath(clean);
     this.recordRecentFile(clean);
-    this.ensureWorkbenchTab("file", base || clean, { filePath: clean });
+    const tab = this.ensureWorkbenchTab("file", base || clean, { filePath: clean });
+    if (line !== undefined && line > 0) {
+      const nextSeq = (tab.targetLineSeq ?? 0) + 1;
+      this.workbenchTabs = this.workbenchTabs.map((t) =>
+        t.id === tab.id ? { ...t, targetLine: line, targetLineSeq: nextSeq } : t,
+      );
+    }
   }
 
   private recordRecentFile(filePath: string): void {
@@ -1063,6 +1081,7 @@ class AxvelStore {
       void this.refreshModelsAndRuntime();
       void this.refreshRuntimeLogs();
       void this.refreshPolicy();
+      void this.refreshLspAndHooks();
       void this.runDoctor();
       if (tab === "models") {
         void this.scanLocalModels([], true);
@@ -1132,6 +1151,7 @@ class AxvelStore {
       this.refreshSkillsAndMcp(),
       this.refreshModelsAndRuntime(),
       this.refreshTerminals(),
+      this.refreshLspAndHooks(),
     ]);
     if (this.activeWorkspace) {
       await Promise.all([
@@ -1164,6 +1184,29 @@ class AxvelStore {
     if (terms.status === "fulfilled") {
       this.terminals = terms.value.terminals;
       this.defaultIsolation = terms.value.default_isolation;
+    }
+  }
+
+  async refreshLspAndHooks(workspaceOverride?: string): Promise<void> {
+    if (!this.connection.connected) return;
+    const ws = workspaceOverride ?? this.activeWorkspace;
+    const [statusRes, hooksRes, diagRes] = await Promise.allSettled([
+      fetchLspStatus(ws || undefined),
+      fetchHooksList(ws || undefined),
+      ws ? fetchLspDiagnostics(ws) : Promise.resolve(null),
+    ]);
+    if (statusRes.status === "fulfilled") {
+      this.lspServers = statusRes.value.servers;
+      this.diagnosticsErrors = statusRes.value.total_errors;
+      this.diagnosticsWarnings = statusRes.value.total_warnings;
+    }
+    if (hooksRes.status === "fulfilled") {
+      this.hooks = hooksRes.value.hooks;
+    }
+    if (diagRes.status === "fulfilled" && diagRes.value) {
+      this.diagnostics = diagRes.value.diagnostics;
+      this.diagnosticsErrors = diagRes.value.total_errors;
+      this.diagnosticsWarnings = diagRes.value.total_warnings;
     }
   }
 
@@ -1859,6 +1902,7 @@ class AxvelStore {
     this.workspaceFiles = [];
     void this.refreshGitState(path);
     void this.refreshGitDiff(path);
+    void this.refreshLspAndHooks(path);
     if (this.activeSessionId === null) {
       return;
     }
@@ -2192,6 +2236,21 @@ class AxvelStore {
       return;
     }
 
+    if (ev.topic === "diagnostics.updated") {
+      const data = ev.data as DiagnosticsUpdatedData;
+      if (data.path) {
+        const normTarget = normalizePath(data.path);
+        const others = this.diagnostics.filter((d) => normalizePath(d.file) !== normTarget);
+        this.diagnostics = [...others, ...data.diagnostics];
+      } else {
+        this.diagnostics = data.diagnostics;
+      }
+      this.diagnosticsErrors = data.total_errors;
+      this.diagnosticsWarnings = data.total_warnings;
+      void this.refreshLspAndHooks(data.workspace);
+      return;
+    }
+
     const sessionId = ev.session_id;
     if (!sessionId) return;
 
@@ -2263,12 +2322,18 @@ class AxvelStore {
                   status: data.ok ? "ok" : "error",
                   summary: data.summary,
                   blob: data.blob ?? null,
+                  lsp_errors: data.lsp_errors ?? null,
+                  lsp_warnings: data.lsp_warnings ?? null,
+                  hooks_ran: data.hooks_ran ?? [],
                 }
               : prev,
           );
           if (found.kind === "tool" && (found.name === "edit_file" || found.name === "write_file")) {
             void this.refreshSessionDiff(sessionId);
             void this.refreshGitDiff();
+          }
+          if ((data.hooks_ran?.length ?? 0) > 0) {
+            void this.refreshLspAndHooks();
           }
         }
         break;

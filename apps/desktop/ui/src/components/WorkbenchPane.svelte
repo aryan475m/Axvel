@@ -6,6 +6,7 @@
   import DiffViewer from "./DiffViewer.svelte";
   import FileViewerTab from "./FileViewerTab.svelte";
   import HardwarePanel from "./HardwarePanel.svelte";
+  import ProblemsList from "./ProblemsList.svelte";
   import SideQuestionTab from "./SideQuestionTab.svelte";
   import TerminalView from "./TerminalView.svelte";
 
@@ -26,6 +27,9 @@
   });
 
   let cpCount = $derived(store.activeCheckpoints.length);
+  let diagErrors = $derived(store.diagnosticsErrors);
+  let diagWarnings = $derived(store.diagnosticsWarnings);
+  let diagTotal = $derived(diagErrors + diagWarnings);
 
   interface LauncherAction {
     id: string;
@@ -47,7 +51,12 @@
       id: "review",
       label: "Review",
       subtitle: "Inspect diffs, stage hunks, and commit changes",
-      hint: diffCount > 0 ? `${diffCount} changed` : "Clean",
+      hint:
+        diagErrors > 0
+          ? `${diagErrors} err · ${diffCount} changed`
+          : diffCount > 0
+            ? `${diffCount} changed`
+            : "Clean",
       run: () => store.openDiffReview(),
     },
     {
@@ -75,7 +84,10 @@
       id: "hardware",
       label: "Hardware & Runtime",
       subtitle: "CPU/GPU telemetry, sidecar runtime, and diagnostics",
-      hint: store.runtimeStatus?.state ?? "stopped",
+      hint:
+        diagTotal > 0
+          ? `${diagErrors} err · ${diagWarnings} warn`
+          : (store.runtimeStatus?.state ?? "stopped"),
       run: () => store.openHardwareTab(),
     },
   ]);
@@ -174,6 +186,17 @@
             <span class="tab-count mono">{count}</span>
           {/if}
 
+          {#if tab.kind === "review" && diagTotal > 0}
+            <span
+              class="tab-diag mono"
+              class:err={diagErrors > 0}
+              class:warn={diagErrors === 0 && diagWarnings > 0}
+              title={`${diagErrors} errors, ${diagWarnings} warnings`}
+            >
+              ● {diagErrors > 0 ? diagErrors : diagWarnings}
+            </span>
+          {/if}
+
           {#if store.workbenchTabs.length > 1 || tab.kind !== "launcher"}
             <button
               type="button"
@@ -266,7 +289,11 @@
     {#if activeTab.kind === "review"}
       <DiffViewer />
     {:else if activeTab.kind === "file"}
-      <FileViewerTab filePath={activeTab.filePath ?? ""} />
+      <FileViewerTab
+        filePath={activeTab.filePath ?? ""}
+        targetLine={activeTab.targetLine}
+        targetLineSeq={activeTab.targetLineSeq}
+      />
     {:else if activeTab.kind === "side_question"}
       <SideQuestionTab tabId={activeTab.id} />
     {:else if activeTab.kind === "checkpoints"}
@@ -359,6 +386,12 @@
               {/if}
             </div>
           </div>
+
+          {#if store.diagnostics.length > 0}
+            <div class="launcher-section">
+              <ProblemsList title="Problems" defaultExpanded={false} compact={true} />
+            </div>
+          {/if}
 
           <div class="launcher-section">
             <div class="section-head-row">
@@ -520,6 +553,25 @@
     background: var(--bg-chrome);
     color: var(--text-secondary);
     flex-shrink: 0;
+  }
+
+  .tab-diag {
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--bg-chrome);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .tab-diag.err {
+    background: var(--status-err-bg);
+    color: var(--status-err);
+  }
+
+  .tab-diag.warn {
+    background: var(--status-warn-bg);
+    color: var(--status-warn);
   }
 
   .tab-close {

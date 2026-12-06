@@ -1,5 +1,6 @@
 //! Layered TOML configuration (`defaults < global < workspace < AXVEL_* env < overrides`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use figment::Figment;
@@ -24,6 +25,8 @@ pub struct AxvelConfig {
     pub context: ContextConfig,
     /// SQLite & event log retention settings.
     pub storage: StorageConfig,
+    /// Language server pool & post-edit diagnostics settings.
+    pub lsp: LspConfig,
 }
 
 /// Daemon process configuration.
@@ -107,6 +110,8 @@ pub struct ContextConfig {
     pub spill_threshold_bytes: usize,
     /// Maximum agent reasoning/tool steps per user turn (default 25).
     pub max_steps_per_turn: usize,
+    /// Maximum consecutive post-edit self-heal retries per turn (default 3).
+    pub max_self_heal_retries: usize,
 }
 
 impl Default for ContextConfig {
@@ -119,6 +124,7 @@ impl Default for ContextConfig {
             repo_map_budget_tokens: 2_048,
             spill_threshold_bytes: 8_192,
             max_steps_per_turn: 25,
+            max_self_heal_retries: 3,
         }
     }
 }
@@ -135,6 +141,59 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             event_log_max_rows: 50_000,
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Per-language server configuration override under `[lsp.servers.<language>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspServerOverride {
+    /// Executable name or path for the language server.
+    pub command: String,
+    /// CLI arguments passed to the language server.
+    pub args: Vec<String>,
+    /// File extensions (without leading dot, lowercase) handled by this server.
+    pub extensions: Vec<String>,
+    /// Whether this server is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for LspServerOverride {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            args: Vec::new(),
+            extensions: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// Language server pool & post-edit diagnostics configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspConfig {
+    /// Master switch for the LSP client pool (default true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Timeout in milliseconds waiting for post-edit diagnostics (default 2000 ms).
+    pub diagnostics_timeout_ms: u64,
+    /// Optional per-language server overrides keyed by language ID (`"rust"`, `"typescript"`, etc.).
+    pub servers: BTreeMap<String, LspServerOverride>,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            diagnostics_timeout_ms: 2_000,
+            servers: BTreeMap::new(),
         }
     }
 }

@@ -10,6 +10,7 @@ use axvel_agent::{
 };
 use axvel_core::{AxvelConfig, AxvelPaths, BlobStore, EventBus, Store, StoredEndpointRecord};
 use axvel_exec::{PtyEvent, PtyManager};
+use axvel_hooks::HookRunner;
 use axvel_inference::hw::HardwareProbeCache;
 use axvel_inference::providers::{
     AnthropicConfig, AnthropicProvider, EndpointConfig, EndpointKind, GeminiConfig, GeminiProvider,
@@ -18,6 +19,7 @@ use axvel_inference::providers::{
 };
 use axvel_inference::runtime::RuntimeSupervisor;
 use axvel_ipc::{AuthToken, ConnectionContext, IpcEndpoint, IpcServer, load_or_create_token};
+use axvel_lsp::LspPool;
 use axvel_protocol::events::{EventTopic, RuntimeLogData, TerminalExitData, TerminalOutputData};
 use axvel_protocol::ids::SessionId;
 use axvel_protocol::jsonrpc::JsonRpcNotification;
@@ -71,6 +73,8 @@ pub struct DaemonService {
     http_client: reqwest::Client,
     runtime_supervisor: Arc<Mutex<RuntimeSupervisor>>,
     pty_manager: Arc<PtyManager>,
+    lsp_pool: Arc<LspPool>,
+    hook_runner: Arc<HookRunner>,
     downloads: Arc<Mutex<HashMap<String, TrackedDownload>>>,
     agent: AgentRunner,
     subscriptions: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
@@ -169,6 +173,8 @@ impl DaemonService {
         )?));
         let mcp = Arc::new(McpHost::new());
         let tools = Arc::new(ToolRegistry::standard());
+        let lsp_pool = Arc::new(LspPool::new(config.lsp.clone()));
+        let hook_runner = Arc::new(HookRunner::new(paths.config_file()));
 
         let agent = AgentRunner::new(
             store.clone(),
@@ -181,7 +187,9 @@ impl DaemonService {
             mcp,
             tools,
             config.context.clone(),
-        );
+        )
+        .with_lsp(Arc::clone(&lsp_pool))
+        .with_hooks(Arc::clone(&hook_runner));
 
         let socket_name = opts
             .socket_name
@@ -199,6 +207,8 @@ impl DaemonService {
             http_client,
             runtime_supervisor,
             pty_manager,
+            lsp_pool,
+            hook_runner,
             downloads: Arc::new(Mutex::new(HashMap::new())),
             agent,
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
@@ -281,6 +291,18 @@ impl DaemonService {
         &self.pty_manager
     }
 
+    /// Borrow lazy per-workspace LSP client pool.
+    #[must_use]
+    pub fn lsp_pool(&self) -> &Arc<LspPool> {
+        &self.lsp_pool
+    }
+
+    /// Borrow external lifecycle hook runner.
+    #[must_use]
+    pub fn hook_runner(&self) -> &Arc<HookRunner> {
+        &self.hook_runner
+    }
+
     /// Borrow multi-turn agent runner.
     #[must_use]
     pub fn agent(&self) -> &AgentRunner {
@@ -319,6 +341,8 @@ impl DaemonService {
             "skills".to_owned(),
             "mcp".to_owned(),
             "terminal".to_owned(),
+            "lsp".to_owned(),
+            "hooks".to_owned(),
         ];
         let handler = Arc::new(DaemonRpcHandler::new(Arc::clone(self)));
         let server = IpcServer::bind(
@@ -414,6 +438,7 @@ impl DaemonService {
             let mut sup = self.runtime_supervisor.lock().await;
             sup.stop().await;
         }
+        self.lsp_pool.shutdown_all().await;
         self.agent.mcp().shutdown_all().await;
         self.store.shutdown().await;
     }

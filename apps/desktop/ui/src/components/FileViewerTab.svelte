@@ -1,23 +1,40 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { formatFileSize, getFileBadge, splitFilePath } from "../lib/fileIcons";
   import { highlightLines } from "../lib/highlight";
   import { readWorkspaceFile } from "../lib/ipc";
   import { store } from "../lib/store.svelte";
-  import type { WorkspaceReadFileResult } from "../lib/types";
+  import type { DiagnosticItem, WorkspaceReadFileResult } from "../lib/types";
 
   interface Props {
     filePath: string;
+    targetLine?: number;
+    targetLineSeq?: number;
   }
 
-  let { filePath }: Props = $props();
+  let { filePath, targetLine, targetLineSeq }: Props = $props();
 
   let loading = $state(false);
   let error = $state<string | null>(null);
   let fileData = $state<WorkspaceReadFileResult | null>(null);
   let copied = $state(false);
+  let scrollEl: HTMLDivElement | undefined = $state();
 
   let pathInfo = $derived(splitFilePath(filePath));
   let badge = $derived(getFileBadge(filePath));
+  let fileDiagnosticsByLine = $derived.by(() => {
+    const map = new Map<number, DiagnosticItem[]>();
+    const normTarget = filePath.replace(/\\/g, "/").toLowerCase();
+    for (const d of store.diagnostics) {
+      const normDiag = d.file.replace(/\\/g, "/").toLowerCase();
+      if (normDiag === normTarget || normTarget.endsWith(`/${normDiag}`)) {
+        const list = map.get(d.line) ?? [];
+        list.push(d);
+        map.set(d.line, list);
+      }
+    }
+    return map;
+  });
   let renderedLines = $derived.by(() => {
     if (!fileData || fileData.binary || !fileData.content) return [];
     const lang = fileData.language ?? badge.lang;
@@ -52,6 +69,17 @@
     if (_ws && _path) {
       void loadFile();
     }
+  });
+
+  $effect(() => {
+    const line = targetLine;
+    void targetLineSeq;
+    const loaded = renderedLines.length;
+    if (!line || line <= 0 || loaded === 0) return;
+    void tick().then(() => {
+      const row = scrollEl?.querySelector<HTMLElement>(`[data-line="${line}"]`);
+      row?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
   });
 
   function copyPath(): void {
@@ -133,10 +161,26 @@
     {:else if renderedLines.length === 0}
       <div class="fv-state">File is empty.</div>
     {:else}
-      <div class="code-scroll mono">
+      <div class="code-scroll mono" bind:this={scrollEl}>
         {#each renderedLines as htmlLine, idx (idx)}
-          <div class="code-row">
-            <span class="gutter">{idx + 1}</span>
+          {@const lineNum = idx + 1}
+          {@const lineDiags = fileDiagnosticsByLine.get(lineNum)}
+          {@const hasErr = lineDiags?.some((d) => d.severity === "error") ?? false}
+          {@const hasWarn = !hasErr && (lineDiags?.some((d) => d.severity === "warning") ?? false)}
+          <div
+            class="code-row"
+            class:is-target={targetLine === lineNum}
+            class:has-diag-err={hasErr}
+            class:has-diag-warn={hasWarn}
+            data-line={lineNum}
+            title={lineDiags?.map((d) => d.message).join("\n")}
+          >
+            <span class="gutter">
+              {#if lineDiags && lineDiags.length > 0}
+                <span class="diag-dot" class:err={hasErr} class:warn={hasWarn}></span>
+              {/if}
+              <span>{lineNum}</span>
+            </span>
             <span class="code-line">{@html htmlLine}</span>
           </div>
         {/each}
@@ -278,14 +322,46 @@
     background: rgba(255, 255, 255, 0.025);
   }
 
+  .code-row.is-target {
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .code-row.has-diag-err {
+    background: rgba(248, 113, 113, 0.06);
+  }
+
+  .code-row.has-diag-warn {
+    background: rgba(251, 191, 36, 0.05);
+  }
+
   .gutter {
-    width: 52px;
+    width: 56px;
     padding-right: 14px;
     text-align: right;
     color: #52525b;
     flex-shrink: 0;
     user-select: none;
     -webkit-user-select: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+  }
+
+  .diag-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .diag-dot.err {
+    background: var(--status-err);
+  }
+
+  .diag-dot.warn {
+    background: var(--status-warn);
   }
 
   .code-line {
