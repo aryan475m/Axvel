@@ -1,10 +1,13 @@
 import {
+  approveOrchestrationPlan,
   askSideQuestion,
   attachGitWorktree,
   base64ToBytes,
   cancelModelDownload,
+  cancelOrchestration,
   cancelTurn,
   closeTerminal,
+  commentArtifact,
   commitGitChanges,
   connectEventStream,
   createCheckpoint,
@@ -36,10 +39,14 @@ import {
   fetchSessionMessages,
   fetchSkillsList,
   fetchUsageSummary,
+  getArtifact,
   getDaemonStatus,
   getDefaultWorkspaceDir,
+  getOrchestration,
   getWorkspaceGitBranch,
   isConnectionError,
+  listArtifacts,
+  listOrchestrations,
   listSessions,
   listTerminals,
   listWorkspaceFiles,
@@ -55,16 +62,21 @@ import {
   removeGitWorktree,
   removeProvider,
   renameSession,
+  requestOrchestrationPlanChanges,
+  resolveArtifactComment,
   respondApproval,
   restartMcpServer,
   restartRuntime,
+  retryOrchestrationNode,
   revertGitFiles,
   rewindTurn,
   scanLocalModels,
+  setArtifactStatus,
   setPolicy,
   setProviderRouting,
   stageGitFiles,
   startModelDownload,
+  startOrchestration,
   startRuntime,
   stopRuntime,
   submitTurn,
@@ -78,6 +90,11 @@ import type {
   ApprovalDecision,
   ApprovalRequestedData,
   ApprovalScope,
+  ArtifactCreatedData,
+  ArtifactDocumentDto,
+  ArtifactStatus,
+  ArtifactSummaryDto,
+  ArtifactUpdatedData,
   AutonomyLevel,
   BackgroundTaskEntry,
   CheckpointSummary,
@@ -105,6 +122,10 @@ import type {
   ModelOption,
   ModelRecommendationDto,
   ModelScanLocalResult,
+  OrchestrationRunDto,
+  OrchestratorGetResult,
+  OrchestratorNodeUpdatedData,
+  OrchestratorRunUpdatedData,
   ProviderEndpointDto,
   ProviderSyncModelsResult,
   ProviderTestResult,
@@ -122,6 +143,7 @@ import type {
   SideQuestionMessage,
   SideQuestionTabState,
   SkillPointerDto,
+  SlotUtilizationDto,
   TaskUpdatedData,
   TerminalExitData,
   TerminalOutputData,
@@ -270,6 +292,20 @@ class AxvelStore {
   usageLoading = $state(false);
   sessionDiffs = $state<Record<string, SessionDiffResult>>({});
   sessionCheckpoints = $state<Record<string, CheckpointSummary[]>>({});
+
+  /* Orchestration & versioned artifacts */
+  orchestrationRuns = $state<OrchestrationRunDto[]>([]);
+  orchestrationDetails = $state<Record<string, OrchestratorGetResult>>({});
+  selectedRunId = $state<string | null>(null);
+  slotUtilization = $state<SlotUtilizationDto>({
+    local_in_use: 0,
+    local_max: 1,
+    cloud_in_use: 0,
+    cloud_max: 3,
+  });
+  artifacts = $state<ArtifactSummaryDto[]>([]);
+  artifactDocs = $state<Record<string, ArtifactDocumentDto>>({});
+  orchestrationBusy = $state(false);
 
   /* Telemetry, models, runtimes, providers, skills, MCP */
   hwSnapshot = $state<HardwareSnapshot | null>(null);
@@ -459,6 +495,28 @@ class AxvelStore {
         status: "running",
         detail: agentTask ? `${agentTask.role} (${agentTask.phase})` : "Running turn",
         ts: new Date().toISOString(),
+      });
+    }
+
+    for (const run of this.orchestrationRuns) {
+      const active =
+        run.status === "planning" ||
+        run.status === "running" ||
+        run.status === "waiting_approval";
+      tasks.push({
+        id: `orch_${run.id}`,
+        kind: "orchestrator",
+        title: `Run: ${run.goal.slice(0, 48)}${run.goal.length > 48 ? "…" : ""}`,
+        status:
+          run.status === "failed" || run.status === "interrupted"
+            ? "error"
+            : run.status === "completed"
+              ? "ok"
+              : "running",
+        detail: run.status.replace(/_/g, " "),
+        cancellableId: active ? run.id : undefined,
+        runId: run.id,
+        ts: run.updated_at,
       });
     }
 
@@ -736,6 +794,14 @@ class AxvelStore {
         void this.refreshCheckpoints();
       } else if (tab.kind === "hardware") {
         void this.refreshTelemetry();
+      } else if (tab.kind === "mission_control") {
+        void this.refreshOrchestrations();
+      } else if (tab.kind === "artifact") {
+        if (tab.artifactId) {
+          void this.loadArtifact(tab.artifactId);
+        } else {
+          void this.refreshArtifacts();
+        }
       }
     }
   }
@@ -763,14 +829,23 @@ class AxvelStore {
   private ensureWorkbenchTab(
     kind: WorkbenchTabKind,
     title: string,
-    opts?: { filePath?: string; forceNew?: boolean },
+    opts?: { filePath?: string; artifactId?: string; runId?: string; forceNew?: boolean },
   ): WorkbenchTab {
     const existing = opts?.forceNew
       ? undefined
-      : this.workbenchTabs.find((t) =>
-          kind === "file" ? t.kind === "file" && t.filePath === opts?.filePath : t.kind === kind,
-        );
+      : this.workbenchTabs.find((t) => {
+          if (kind === "file") return t.kind === "file" && t.filePath === opts?.filePath;
+          if (kind === "artifact") {
+            return t.kind === "artifact" && t.artifactId === opts?.artifactId;
+          }
+          return t.kind === kind;
+        });
     if (existing) {
+      if (opts?.runId && existing.runId !== opts.runId) {
+        this.workbenchTabs = this.workbenchTabs.map((t) =>
+          t.id === existing.id ? { ...t, runId: opts.runId } : t,
+        );
+      }
       this.activeWorkbenchTabId = existing.id;
       this.workbenchOpen = true;
       return existing;
@@ -781,6 +856,8 @@ class AxvelStore {
       kind,
       title,
       filePath: opts?.filePath,
+      artifactId: opts?.artifactId,
+      runId: opts?.runId,
     };
 
     // If the currently active tab is a clean launcher tab and not forced new, replace it or append
@@ -823,6 +900,14 @@ class AxvelStore {
       void this.refreshCheckpoints();
     } else if (found.kind === "hardware") {
       void this.refreshTelemetry();
+    } else if (found.kind === "mission_control") {
+      void this.refreshOrchestrations();
+    } else if (found.kind === "artifact") {
+      if (found.artifactId) {
+        void this.loadArtifact(found.artifactId);
+      } else {
+        void this.refreshArtifacts();
+      }
     }
   }
 
@@ -878,6 +963,33 @@ class AxvelStore {
     this.ensureWorkbenchTab("hardware", "Hardware");
     if (this.connection.connected) {
       void this.refreshTelemetry();
+    }
+  }
+
+  openMissionControl(runId?: string): void {
+    if (runId) {
+      this.selectedRunId = runId;
+    }
+    this.ensureWorkbenchTab("mission_control", "Mission Control", { runId });
+    if (this.connection.connected) {
+      void this.refreshOrchestrations().then(() => {
+        const target = runId ?? this.selectedRunId ?? this.orchestrationRuns[0]?.id;
+        if (target) {
+          this.selectedRunId = target;
+          void this.refreshOrchestrationDetail(target);
+        }
+      });
+    }
+  }
+
+  openArtifactTab(artifactId?: string, title?: string): void {
+    const label = title?.trim() || "Artifacts";
+    this.ensureWorkbenchTab("artifact", label, { artifactId });
+    if (this.connection.connected) {
+      if (artifactId) {
+        void this.loadArtifact(artifactId);
+      }
+      void this.refreshArtifacts();
     }
   }
 
@@ -1184,6 +1296,8 @@ class AxvelStore {
       this.refreshModelsAndRuntime(),
       this.refreshTerminals(),
       this.refreshLspAndHooks(),
+      this.refreshOrchestrations(),
+      this.refreshArtifacts(),
     ]);
     if (this.activeWorkspace) {
       await Promise.all([
@@ -2033,7 +2147,233 @@ class AxvelStore {
       void this.refreshSessionDiff(sessionId);
       void this.refreshCheckpoints(sessionId);
       void this.refreshUsageSummary(sessionId);
+      void this.refreshOrchestrations();
+      void this.refreshArtifacts();
     }
+  }
+
+  async refreshOrchestrations(): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      const res = await listOrchestrations(this.activeSessionId);
+      this.orchestrationRuns = res.runs;
+      this.slotUtilization = res.slots;
+      if (!this.selectedRunId && res.runs.length > 0) {
+        this.selectedRunId = res.runs[0].id;
+      }
+      if (this.selectedRunId && res.runs.some((r) => r.id === this.selectedRunId)) {
+        await this.refreshOrchestrationDetail(this.selectedRunId);
+      }
+    } catch {
+      /* ignore transient refresh failure */
+    }
+  }
+
+  async refreshOrchestrationDetail(runId: string): Promise<OrchestratorGetResult | null> {
+    if (!this.connection.connected) return null;
+    try {
+      const detail = await getOrchestration(runId);
+      this.orchestrationDetails = { ...this.orchestrationDetails, [runId]: detail };
+      this.slotUtilization = detail.slots;
+      this.orchestrationRuns = this.orchestrationRuns.some((r) => r.id === runId)
+        ? this.orchestrationRuns.map((r) => (r.id === runId ? detail.run : r))
+        : [detail.run, ...this.orchestrationRuns];
+      return detail;
+    } catch {
+      return null;
+    }
+  }
+
+  async refreshArtifacts(runId?: string | null): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      const list = await listArtifacts({
+        sessionId: runId ? null : this.activeSessionId,
+        runId: runId ?? null,
+      });
+      this.artifacts = list;
+    } catch {
+      /* ignore transient refresh failure */
+    }
+  }
+
+  async loadArtifact(artifactId: string, version?: number | null): Promise<ArtifactDocumentDto | null> {
+    if (!this.connection.connected) return null;
+    try {
+      const doc = await getArtifact(artifactId, version);
+      this.artifactDocs = { ...this.artifactDocs, [artifactId]: doc };
+      this.workbenchTabs = this.workbenchTabs.map((t) =>
+        t.kind === "artifact" && t.artifactId === artifactId
+          ? { ...t, title: doc.title }
+          : t,
+      );
+      return doc;
+    } catch (err) {
+      this.globalError = `Failed to load artifact: ${formatErr(err)}`;
+      return null;
+    }
+  }
+
+  async startOrchestrationRun(goal: string, autoApprovePlan: boolean): Promise<void> {
+    const cleanGoal = goal.trim();
+    if (!cleanGoal || !this.connection.connected || !this.activeWorkspace) return;
+    this.orchestrationBusy = true;
+    try {
+      let sid = this.activeSessionId;
+      if (!sid) {
+        const created = await createSession({
+          workspace: this.activeWorkspace,
+          mode: "orchestrate",
+          title: cleanGoal.slice(0, 48),
+          profile: this.draftProfile ?? undefined,
+        });
+        this.sessions = [created, ...this.sessions];
+        this.activeSessionId = created.id;
+        this.draftExplicit = false;
+        sid = created.id;
+      }
+      const res = await startOrchestration({
+        sessionId: sid,
+        workspace: this.activeWorkspace,
+        goal: cleanGoal,
+        autoApprovePlan,
+      });
+      this.slotUtilization = res.slots;
+      this.selectedRunId = res.run.id;
+      this.orchestrationRuns = [
+        res.run,
+        ...this.orchestrationRuns.filter((r) => r.id !== res.run.id),
+      ];
+      this.orchestrationDetails = {
+        ...this.orchestrationDetails,
+        [res.run.id]: {
+          run: res.run,
+          nodes: res.nodes,
+          artifacts: [],
+          slots: res.slots,
+        },
+      };
+    } catch (err) {
+      this.globalError = `Failed to start orchestration: ${formatErr(err)}`;
+    } finally {
+      this.orchestrationBusy = false;
+    }
+  }
+
+  async approvePlan(runId: string): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      const res = await approveOrchestrationPlan(runId);
+      this.applyOrchestratorRunResult(res);
+      await this.refreshOrchestrationDetail(runId);
+    } catch (err) {
+      this.globalError = `Approve plan failed: ${formatErr(err)}`;
+    }
+  }
+
+  async requestPlanChanges(runId: string, feedback: string): Promise<void> {
+    const clean = feedback.trim();
+    if (!clean || !this.connection.connected) return;
+    try {
+      const res = await requestOrchestrationPlanChanges(runId, clean);
+      this.applyOrchestratorRunResult(res);
+      await this.refreshOrchestrationDetail(runId);
+    } catch (err) {
+      this.globalError = `Request plan changes failed: ${formatErr(err)}`;
+    }
+  }
+
+  async retryNode(runId: string, nodeId: string): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      const res = await retryOrchestrationNode(runId, nodeId);
+      this.applyOrchestratorRunResult(res);
+    } catch (err) {
+      this.globalError = `Retry node failed: ${formatErr(err)}`;
+    }
+  }
+
+  async cancelRun(runId: string): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      const res = await cancelOrchestration(runId);
+      this.slotUtilization = res.slots;
+      this.orchestrationRuns = this.orchestrationRuns.map((r) =>
+        r.id === runId ? res.run : r,
+      );
+      await this.refreshOrchestrationDetail(runId);
+    } catch (err) {
+      this.globalError = `Cancel run failed: ${formatErr(err)}`;
+    }
+  }
+
+  async addArtifactComment(params: {
+    artifactId: string;
+    version?: number | null;
+    lineStart?: number | null;
+    lineEnd?: number | null;
+    section?: string | null;
+    body: string;
+  }): Promise<void> {
+    if (!this.connection.connected || !params.body.trim()) return;
+    try {
+      await commentArtifact(params);
+      await Promise.all([
+        this.loadArtifact(params.artifactId, params.version ?? null),
+        this.refreshArtifacts(),
+      ]);
+    } catch (err) {
+      this.globalError = `Add comment failed: ${formatErr(err)}`;
+    }
+  }
+
+  async toggleArtifactCommentResolved(
+    artifactId: string,
+    commentId: string,
+    resolved: boolean,
+    version?: number | null,
+  ): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      await resolveArtifactComment(commentId, resolved);
+      await Promise.all([
+        this.loadArtifact(artifactId, version ?? null),
+        this.refreshArtifacts(),
+      ]);
+    } catch (err) {
+      this.globalError = `Update comment failed: ${formatErr(err)}`;
+    }
+  }
+
+  async updateArtifactStatus(artifactId: string, status: ArtifactStatus): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      await setArtifactStatus(artifactId, status);
+      await Promise.all([this.loadArtifact(artifactId), this.refreshArtifacts()]);
+    } catch (err) {
+      this.globalError = `Update artifact status failed: ${formatErr(err)}`;
+    }
+  }
+
+  private applyOrchestratorRunResult(res: {
+    run: OrchestrationRunDto;
+    nodes: OrchestratorGetResult["nodes"];
+    slots: SlotUtilizationDto;
+  }): void {
+    this.slotUtilization = res.slots;
+    this.orchestrationRuns = this.orchestrationRuns.some((r) => r.id === res.run.id)
+      ? this.orchestrationRuns.map((r) => (r.id === res.run.id ? res.run : r))
+      : [res.run, ...this.orchestrationRuns];
+    const prev = this.orchestrationDetails[res.run.id];
+    this.orchestrationDetails = {
+      ...this.orchestrationDetails,
+      [res.run.id]: {
+        run: res.run,
+        nodes: res.nodes,
+        artifacts: prev?.artifacts ?? [],
+        slots: res.slots,
+      },
+    };
   }
 
   focusComposer(): void {
@@ -2509,6 +2849,126 @@ class AxvelStore {
           );
         } else {
           void this.loadSessions();
+        }
+        break;
+      }
+      case "orchestrator.run_updated": {
+        const data = ev.data as OrchestratorRunUpdatedData;
+        this.slotUtilization = data.slots;
+        const exists = this.orchestrationRuns.some((r) => r.id === data.run.id);
+        this.orchestrationRuns = exists
+          ? this.orchestrationRuns.map((r) => (r.id === data.run.id ? data.run : r))
+          : [data.run, ...this.orchestrationRuns];
+        const prev = this.orchestrationDetails[data.run.id];
+        if (prev) {
+          this.orchestrationDetails = {
+            ...this.orchestrationDetails,
+            [data.run.id]: {
+              ...prev,
+              run: data.run,
+              slots: data.slots,
+            },
+          };
+        } else {
+          void this.refreshOrchestrationDetail(data.run.id);
+        }
+        break;
+      }
+      case "orchestrator.node_updated": {
+        const data = ev.data as OrchestratorNodeUpdatedData;
+        this.slotUtilization = data.slots;
+        const prev = this.orchestrationDetails[data.run_id];
+        if (prev) {
+          const exists = prev.nodes.some((n) => n.id === data.node.id);
+          const nextNodes = exists
+            ? prev.nodes.map((n) => (n.id === data.node.id ? data.node : n))
+            : [...prev.nodes, data.node];
+          this.orchestrationDetails = {
+            ...this.orchestrationDetails,
+            [data.run_id]: {
+              ...prev,
+              nodes: nextNodes,
+              slots: data.slots,
+            },
+          };
+        } else {
+          void this.refreshOrchestrationDetail(data.run_id);
+        }
+        break;
+      }
+      case "artifact.created": {
+        const data = ev.data as ArtifactCreatedData;
+        const sum = data.artifact;
+        this.artifacts = [
+          sum,
+          ...this.artifacts.filter((a) => a.artifact_id !== sum.artifact_id),
+        ];
+        if (sum.run_id && this.orchestrationDetails[sum.run_id]) {
+          const prev = this.orchestrationDetails[sum.run_id];
+          this.orchestrationDetails = {
+            ...this.orchestrationDetails,
+            [sum.run_id]: {
+              ...prev,
+              artifacts: [
+                sum,
+                ...prev.artifacts.filter((a) => a.artifact_id !== sum.artifact_id),
+              ],
+            },
+          };
+        }
+        if (this.artifactDocs[sum.artifact_id]) {
+          void this.loadArtifact(sum.artifact_id);
+        }
+        const items = this.timelines[sessionId] ?? [];
+        if (!items.some((i) => i.kind === "artifact" && i.artifactId === sum.artifact_id)) {
+          this.appendTimelineItem(sessionId, {
+            kind: "artifact",
+            id: uid("art"),
+            artifactId: sum.artifact_id,
+            artifactKind: sum.kind,
+            title: sum.title,
+            version: sum.version,
+            status: sum.status,
+            ts: ev.ts,
+          });
+        }
+        break;
+      }
+      case "artifact.updated": {
+        const data = ev.data as ArtifactUpdatedData;
+        void this.refreshArtifacts();
+        if (this.artifactDocs[data.artifact_id]) {
+          void this.loadArtifact(data.artifact_id);
+        }
+        if (data.run_id) {
+          void this.refreshOrchestrationDetail(data.run_id);
+        }
+        const items = this.timelines[sessionId] ?? [];
+        const existing = items.find(
+          (i) => i.kind === "artifact" && i.artifactId === data.artifact_id,
+        );
+        if (existing) {
+          this.updateTimelineItem(sessionId, existing.id, (prev) =>
+            prev.kind === "artifact"
+              ? {
+                  ...prev,
+                  title: data.title || prev.title,
+                  version: data.version ?? prev.version,
+                  status: data.status ?? prev.status,
+                }
+              : prev,
+          );
+        } else if (data.artifact_id.startsWith("art_")) {
+          this.appendTimelineItem(sessionId, {
+            kind: "artifact",
+            id: uid("art"),
+            artifactId: data.artifact_id,
+            artifactKind: data.kind,
+            title: data.title,
+            version: data.version ?? 1,
+            status: data.status ?? undefined,
+            ts: ev.ts,
+          });
         }
         break;
       }

@@ -2,10 +2,12 @@
   import { getFileBadge, splitFilePath } from "../lib/fileIcons";
   import { store } from "../lib/store.svelte";
   import type { WorkbenchTab } from "../lib/types";
+  import ArtifactViewerTab from "./ArtifactViewerTab.svelte";
   import CheckpointsPanel from "./CheckpointsPanel.svelte";
   import DiffViewer from "./DiffViewer.svelte";
   import FileViewerTab from "./FileViewerTab.svelte";
   import HardwarePanel from "./HardwarePanel.svelte";
+  import MissionControlTab from "./MissionControlTab.svelte";
   import ProblemsList from "./ProblemsList.svelte";
   import SideQuestionTab from "./SideQuestionTab.svelte";
   import TerminalView from "./TerminalView.svelte";
@@ -27,6 +29,8 @@
   });
 
   let cpCount = $derived(store.activeCheckpoints.length);
+  let orchCount = $derived(store.orchestrationRuns.length);
+  let artCount = $derived(store.artifacts.length);
   let diagErrors = $derived(store.diagnosticsErrors);
   let diagWarnings = $derived(store.diagnosticsWarnings);
   let diagTotal = $derived(diagErrors + diagWarnings);
@@ -46,6 +50,23 @@
       subtitle: "Interactive shell session inside an isolated PTY",
       hint: "Ctrl+`",
       run: () => void store.openTerminalTab({ forceNew: true }),
+    },
+    {
+      id: "mission_control",
+      label: "Mission Control",
+      subtitle: "Launch multi-agent DAG runs, approve plans, and inspect slots",
+      hint:
+        orchCount > 0
+          ? `${orchCount} run${orchCount === 1 ? "" : "s"}`
+          : `${store.slotUtilization.local_in_use}/${store.slotUtilization.local_max} local`,
+      run: () => store.openMissionControl(),
+    },
+    {
+      id: "artifacts",
+      label: "Artifacts",
+      subtitle: "Review versioned plans, reports, and inline comments",
+      hint: artCount > 0 ? `${artCount}` : "Empty",
+      run: () => store.openArtifactTab(),
     },
     {
       id: "review",
@@ -125,6 +146,8 @@
   function tabBadgeCount(tab: WorkbenchTab): number | null {
     if (tab.kind === "review" && diffCount > 0) return diffCount;
     if (tab.kind === "checkpoints" && cpCount > 0) return cpCount;
+    if (tab.kind === "mission_control" && orchCount > 0) return orchCount;
+    if (tab.kind === "artifact" && !tab.artifactId && artCount > 0) return artCount;
     return null;
   }
 
@@ -178,6 +201,10 @@
             <span class="tab-kind mono">◈</span>
           {:else if tab.kind === "terminal"}
             <span class="tab-kind mono">&gt;_</span>
+          {:else if tab.kind === "mission_control"}
+            <span class="tab-kind mono">⌘</span>
+          {:else if tab.kind === "artifact"}
+            <span class="tab-kind mono">§</span>
           {/if}
 
           <span class="tab-title" title={tab.filePath ?? tab.title}>{tab.title}</span>
@@ -304,6 +331,10 @@
       {#key activeTab.terminalId}
         <TerminalView terminalId={activeTab.terminalId} />
       {/key}
+    {:else if activeTab.kind === "mission_control"}
+      <MissionControlTab runId={activeTab.runId} />
+    {:else if activeTab.kind === "artifact"}
+      <ArtifactViewerTab artifactId={activeTab.artifactId} />
     {:else}
       <div class="launcher-scroll">
         <div class="launcher-center">
@@ -413,12 +444,28 @@
                     ></span>
                     <div class="task-body">
                       <div class="task-top">
-                        <span class="task-name mono">{task.title}</span>
+                        {#if task.kind === "orchestrator" && task.runId}
+                          <button
+                            type="button"
+                            class="task-link mono"
+                            onclick={() => store.openMissionControl(task.runId)}
+                          >
+                            {task.title}
+                          </button>
+                        {:else}
+                          <span class="task-name mono">{task.title}</span>
+                        {/if}
                         {#if task.cancellableId}
                           <button
                             type="button"
                             class="task-cancel mono"
-                            onclick={() => void store.cancelDownload(task.cancellableId ?? "")}
+                            onclick={() => {
+                              if (task.kind === "orchestrator") {
+                                void store.cancelRun(task.cancellableId ?? "");
+                              } else {
+                                void store.cancelDownload(task.cancellableId ?? "");
+                              }
+                            }}
                           >
                             Cancel
                           </button>
@@ -886,12 +933,24 @@
     gap: 8px;
   }
 
-  .task-name {
+  .task-name,
+  .task-link {
     font-size: 12px;
     color: var(--text-primary);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .task-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    text-align: left;
+  }
+
+  .task-link:hover {
+    text-decoration: underline;
   }
 
   .task-kind {

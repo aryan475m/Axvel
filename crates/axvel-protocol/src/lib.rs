@@ -7,6 +7,7 @@ pub mod hw;
 pub mod ids;
 pub mod jsonrpc;
 pub mod methods;
+pub mod orchestrator;
 
 /// Current wire protocol version negotiated during `daemon.hello`.
 pub const PROTOCOL_VERSION: u32 = 1;

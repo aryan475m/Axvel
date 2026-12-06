@@ -51,6 +51,42 @@ struct SessionRuntime {
     disclosed_agents: HashSet<PathBuf>,
 }
 
+/// Request parameters for executing an isolated subagent task (used by `axvel-orchestrator`).
+#[derive(Debug, Clone)]
+pub struct SubagentTaskRequest {
+    /// Working directory or isolated Git worktree root.
+    pub workspace: PathBuf,
+    /// Optional parent session ID used for policy/approval scoping and diagnostics events.
+    pub parent_session_id: Option<SessionId>,
+    /// Specialized role label (e.g. `"coder"`, `"reviewer"`, `"debugger"`).
+    pub role: String,
+    /// Optional explicit model/profile override (`"endpoint::model"` or `"model"`).
+    pub profile_override: Option<String>,
+    /// System prompt for the subagent role.
+    pub system_prompt: String,
+    /// Concrete task prompt for this node.
+    pub user_prompt: String,
+    /// When `true`, tools with mutating effects are denied.
+    pub read_only: bool,
+    /// Maximum model/tool iterations for this subagent task.
+    pub max_steps: usize,
+}
+
+/// Result produced by [`AgentRunner::run_subagent_task`].
+#[derive(Debug, Clone)]
+pub struct SubagentTaskResult {
+    /// Final assistant text output.
+    pub text: String,
+    /// Workspace-relative paths modified by `edit_file` / `write_file`.
+    pub edited_files: Vec<String>,
+    /// Final post-edit LSP error count observed on modified files.
+    pub lsp_error_count: usize,
+    /// Formatted LSP error summary if errors remained on modified files.
+    pub lsp_error_summary: Option<String>,
+    /// Total number of tool calls executed.
+    pub tool_calls: usize,
+}
+
 /// Prepared turn handle returned by [`AgentRunner::prepare_turn`].
 pub struct PreparedTurn {
     /// Persisted turn row.
@@ -175,6 +211,12 @@ impl AgentRunner {
     #[must_use]
     pub fn tools(&self) -> &Arc<ToolRegistry> {
         &self.tools
+    }
+
+    /// Borrow the inference provider router.
+    #[must_use]
+    pub fn router(&self) -> &Arc<ProviderRouter> {
+        &self.router
     }
 
     /// Prepare a new turn on `session_id`: validates no turn is already running, takes a
@@ -347,6 +389,481 @@ impl AgentRunner {
             return true;
         }
         false
+    }
+
+    /// Execute an isolated in-memory subagent task against `req.workspace` without modifying
+    /// the parent session's chat history or blocking concurrent subagents on `SessionBusy`.
+    pub async fn run_subagent_task(
+        &self,
+        req: SubagentTaskRequest,
+        cancel: CancellationToken,
+    ) -> Result<SubagentTaskResult, AgentError> {
+        if let Ok(mut policy) = self.policy.write() {
+            let _ = policy.load_project_rules(&req.workspace);
+        }
+
+        let effective_session_id = req.parent_session_id.clone().unwrap_or_default();
+        let read_tracker = StdMutex::new(ReadTracker::new());
+        let tool_specs = self.tools.specs();
+        let mut messages = vec![
+            Message::text(Role::System, &req.system_prompt),
+            Message::text(Role::User, &req.user_prompt),
+        ];
+
+        let max_steps = req.max_steps.max(1);
+        let max_self_heal_retries = self.context_cfg.max_self_heal_retries;
+        let mut repair_attempts = 0_usize;
+        let mut consecutive_error_edits = 0_usize;
+        let mut edited_files = Vec::new();
+        let mut last_lsp_errors = 0_usize;
+        let mut last_lsp_summary: Option<String> = None;
+        let mut total_tool_calls = 0_usize;
+
+        for _step in 0..max_steps {
+            if cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            let (provider, model) = self
+                .router
+                .select_with_profile(req.profile_override.as_deref(), Some(&req.role))
+                .or_else(|_| self.router.select_with_model(Some(&req.role)))
+                .or_else(|_| self.router.select_with_model(None))?;
+
+            let chat_req = axvel_inference::providers::ChatRequest {
+                model,
+                messages: messages.clone(),
+                tools: tool_specs.clone(),
+                constraint: None,
+                slot: None,
+                cache_hints: Vec::new(),
+                max_tokens: 4096,
+                temperature: 0.2,
+            };
+
+            let stream_out = self
+                .stream_model_step_inner(provider.as_ref(), &chat_req, None, &cancel)
+                .await?;
+
+            let mut tool_calls = stream_out.tool_calls;
+            if tool_calls.is_empty() && !provider.caps().tools {
+                match parse_fallback_tool_calls(&stream_out.text) {
+                    Ok(parsed_calls) if !parsed_calls.is_empty() => {
+                        tool_calls = parsed_calls;
+                    }
+                    Err(parse_err) if repair_attempts < MAX_TOOL_REPAIR_RETRIES => {
+                        repair_attempts += 1;
+                        messages.push(Message::text(Role::Assistant, &stream_out.text));
+                        messages.push(Message::text(
+                            Role::User,
+                            format!(
+                                "Tool call syntax error: {parse_err}. Emit valid JSON inside <tool_call>{{...}}</tool_call>."
+                            ),
+                        ));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut assistant_parts = Vec::new();
+            if !stream_out.text.is_empty() {
+                assistant_parts.push(MessagePart::Text {
+                    text: stream_out.text.clone(),
+                });
+            }
+            for tc in &tool_calls {
+                assistant_parts.push(MessagePart::ToolCall {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments: tc.arguments.clone(),
+                });
+            }
+            if assistant_parts.is_empty() {
+                assistant_parts.push(MessagePart::Text {
+                    text: String::new(),
+                });
+            }
+            messages.push(Message {
+                role: Role::Assistant,
+                parts: assistant_parts,
+            });
+
+            if tool_calls.is_empty() {
+                let _ = self
+                    .hooks
+                    .run_event(
+                        &req.workspace,
+                        HookPayload {
+                            event: HookEvent::Stop,
+                            session_id: req.parent_session_id.as_ref().map(ToString::to_string),
+                            workspace: req.workspace.to_string_lossy().into_owned(),
+                            tool: None,
+                            args: None,
+                            paths: Vec::new(),
+                            diagnostics: Vec::new(),
+                            ok: Some(true),
+                            summary: Some(format!("subagent '{}' completed", req.role)),
+                        },
+                    )
+                    .await;
+
+                return Ok(SubagentTaskResult {
+                    text: stream_out.text,
+                    edited_files,
+                    lsp_error_count: last_lsp_errors,
+                    lsp_error_summary: last_lsp_summary,
+                    tool_calls: total_tool_calls,
+                });
+            }
+
+            for mut call in tool_calls {
+                total_tool_calls += 1;
+                let Some(tool) = self.tools.get(&call.name) else {
+                    messages.push(subagent_tool_result(
+                        call.id,
+                        call.name.clone(),
+                        format!("unknown tool '{}'", call.name),
+                        true,
+                    ));
+                    continue;
+                };
+
+                let mut effective_args = call.arguments.clone();
+                let mut effects = tool.effects(&req.workspace, &effective_args);
+                let initial_paths = extract_paths_from_effects(&effects, &req.workspace);
+
+                let pre_hook = self
+                    .hooks
+                    .run_event(
+                        &req.workspace,
+                        HookPayload {
+                            event: HookEvent::PreToolUse,
+                            session_id: req.parent_session_id.as_ref().map(ToString::to_string),
+                            workspace: req.workspace.to_string_lossy().into_owned(),
+                            tool: Some(call.name.clone()),
+                            args: Some(effective_args.clone()),
+                            paths: initial_paths,
+                            diagnostics: Vec::new(),
+                            ok: None,
+                            summary: None,
+                        },
+                    )
+                    .await;
+
+                if pre_hook.decision == HookDecision::Deny {
+                    let err_text = format!(
+                        "hook denied '{}': {}",
+                        call.name,
+                        pre_hook
+                            .reason
+                            .unwrap_or_else(|| "blocked by PreToolUse hook".to_owned())
+                    );
+                    messages.push(subagent_tool_result(call.id, call.name, err_text, true));
+                    continue;
+                }
+
+                if pre_hook.decision == HookDecision::Modify
+                    && let Some(modified) = pre_hook.modified_args
+                {
+                    effective_args = modified;
+                    call.arguments = effective_args.clone();
+                    effects = tool.effects(&req.workspace, &effective_args);
+                }
+
+                if req.read_only && is_mutating_effect(&effects) {
+                    messages.push(subagent_tool_result(
+                        call.id,
+                        call.name.clone(),
+                        format!(
+                            "role '{}' is read-only: tool '{}' with mutating effects cannot execute",
+                            req.role, call.name
+                        ),
+                        true,
+                    ));
+                    continue;
+                }
+
+                let eval = {
+                    let policy = self
+                        .policy
+                        .read()
+                        .map_err(|_| AgentError::PolicyDenied("policy lock poisoned".into()))?;
+                    policy.evaluate(req.parent_session_id.as_ref(), &call.name, &effects)
+                };
+
+                match eval.decision {
+                    PolicyDecision::Deny => {
+                        messages.push(subagent_tool_result(
+                            call.id,
+                            call.name.clone(),
+                            format!("policy denied '{}': {}", call.name, eval.reason),
+                            true,
+                        ));
+                        continue;
+                    }
+                    PolicyDecision::Allow => {}
+                    PolicyDecision::Ask => {
+                        if let Some(ref sid) = req.parent_session_id {
+                            let response = self
+                                .approvals
+                                .request_approval(
+                                    sid,
+                                    &call.name,
+                                    &effective_args,
+                                    &eval.reason,
+                                    eval.risk,
+                                    &self.event_bus,
+                                    &cancel,
+                                )
+                                .await?;
+                            self.persist_approval_decision(
+                                sid,
+                                &req.workspace,
+                                &call.name,
+                                &eval.matched_pattern,
+                                &response,
+                            )
+                            .await?;
+                            if response.decision == ApprovalDecision::Deny {
+                                messages.push(subagent_tool_result(
+                                    call.id,
+                                    call.name.clone(),
+                                    format!("user denied tool '{}'", call.name),
+                                    true,
+                                ));
+                                continue;
+                            }
+                            if let Some(edited) = response.edited_args {
+                                effective_args = edited;
+                                call.arguments = effective_args.clone();
+                                let edited_effects = tool.effects(&req.workspace, &effective_args);
+                                let re_eval = {
+                                    let policy = self.policy.read().map_err(|_| {
+                                        AgentError::PolicyDenied("policy lock poisoned".into())
+                                    })?;
+                                    policy.evaluate(Some(sid), &call.name, &edited_effects)
+                                };
+                                if re_eval.decision == PolicyDecision::Deny {
+                                    messages.push(subagent_tool_result(
+                                        call.id,
+                                        call.name.clone(),
+                                        format!(
+                                            "edited arguments violate policy: {}",
+                                            re_eval.reason
+                                        ),
+                                        true,
+                                    ));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            messages.push(subagent_tool_result(
+                                call.id,
+                                call.name.clone(),
+                                format!(
+                                    "policy requires approval for '{}' ({})",
+                                    call.name, eval.reason
+                                ),
+                                true,
+                            ));
+                            continue;
+                        }
+                    }
+                }
+
+                let ctx = ToolCtx {
+                    session_id: &effective_session_id,
+                    turn_idx: 1,
+                    workspace_root: &req.workspace,
+                    store: &self.store,
+                    blobs: &self.blobs,
+                    spill_threshold_bytes: self.context_cfg.spill_threshold_bytes,
+                    read_tracker: &read_tracker,
+                    skills: &self.skills,
+                    mcp: &self.mcp,
+                    cancel: &cancel,
+                };
+
+                match tool.call(&ctx, effective_args.clone()).await {
+                    Ok(mut out) => {
+                        for msg in pre_hook.messages {
+                            out.content.push('\n');
+                            out.content.push_str(&msg);
+                        }
+
+                        let is_edit_tool =
+                            (call.name == "edit_file" || call.name == "write_file") && out.ok;
+                        let mutated_rel_paths: Vec<String> = out
+                            .mutated_paths
+                            .iter()
+                            .map(|p| normalize_display_path(&req.workspace, p))
+                            .collect();
+                        for rel in &mutated_rel_paths {
+                            if !edited_files.contains(rel) {
+                                edited_files.push(rel.clone());
+                            }
+                        }
+
+                        if is_edit_tool && !out.mutated_paths.is_empty() {
+                            let mut collected_diags = Vec::new();
+                            let mut file_err_cnt = 0_usize;
+
+                            for mutated_path in &out.mutated_paths {
+                                let report = self
+                                    .lsp
+                                    .notify_file_changed_and_wait(
+                                        &req.workspace,
+                                        mutated_path,
+                                        None,
+                                    )
+                                    .await;
+                                for d in &report.diagnostics {
+                                    if d.severity == DiagnosticSeverity::Error {
+                                        file_err_cnt += 1;
+                                    }
+                                }
+                                if req.parent_session_id.is_some()
+                                    && (report.server_available || !report.diagnostics.is_empty())
+                                {
+                                    let diag_payload =
+                                        serde_json::to_value(DiagnosticsUpdatedData {
+                                            workspace: req.workspace.to_string_lossy().into_owned(),
+                                            path: Some(report.path.clone()),
+                                            call_id: None,
+                                            diagnostics: report.diagnostics.clone(),
+                                            total_errors: report.total_errors,
+                                            total_warnings: report.total_warnings,
+                                        })?;
+                                    self.event_bus
+                                        .publish(
+                                            req.parent_session_id.clone(),
+                                            EventTopic::DiagnosticsUpdated,
+                                            diag_payload,
+                                        )
+                                        .await?;
+                                }
+                                collected_diags.extend(report.diagnostics);
+                            }
+
+                            let error_items: Vec<&DiagnosticItem> = collected_diags
+                                .iter()
+                                .filter(|d| d.severity == DiagnosticSeverity::Error)
+                                .collect();
+                            if !error_items.is_empty() {
+                                let diag_block = format_lsp_error_block(&error_items);
+                                out.content.push_str("\n\n");
+                                out.content.push_str(&diag_block);
+                                last_lsp_errors = file_err_cnt;
+                                last_lsp_summary = Some(diag_block);
+                            } else {
+                                last_lsp_errors = 0;
+                                last_lsp_summary = None;
+                            }
+
+                            let post_edit = self
+                                .hooks
+                                .run_event(
+                                    &req.workspace,
+                                    HookPayload {
+                                        event: HookEvent::PostEdit,
+                                        session_id: req
+                                            .parent_session_id
+                                            .as_ref()
+                                            .map(ToString::to_string),
+                                        workspace: req.workspace.to_string_lossy().into_owned(),
+                                        tool: Some(call.name.clone()),
+                                        args: Some(effective_args.clone()),
+                                        paths: mutated_rel_paths.clone(),
+                                        diagnostics: collected_diags,
+                                        ok: Some(out.ok),
+                                        summary: Some(out.summary.clone()),
+                                    },
+                                )
+                                .await;
+                            for msg in post_edit.messages {
+                                out.content.push('\n');
+                                out.content.push_str(&msg);
+                            }
+
+                            if last_lsp_errors > 0 {
+                                consecutive_error_edits += 1;
+                                if max_self_heal_retries > 0
+                                    && consecutive_error_edits >= max_self_heal_retries
+                                {
+                                    messages.push(subagent_tool_result(
+                                        call.id,
+                                        call.name,
+                                        out.content,
+                                        !out.ok,
+                                    ));
+                                    let summary_block =
+                                        last_lsp_summary.clone().unwrap_or_default();
+                                    return Ok(SubagentTaskResult {
+                                        text: format!(
+                                            "Self-heal retry limit ({max_self_heal_retries}) reached with {last_lsp_errors} remaining LSP error(s).\n{summary_block}"
+                                        ),
+                                        edited_files,
+                                        lsp_error_count: last_lsp_errors,
+                                        lsp_error_summary: last_lsp_summary,
+                                        tool_calls: total_tool_calls,
+                                    });
+                                }
+                            } else {
+                                consecutive_error_edits = 0;
+                            }
+                        }
+
+                        let post_paths = if mutated_rel_paths.is_empty() {
+                            extract_paths_from_effects(&effects, &req.workspace)
+                        } else {
+                            mutated_rel_paths
+                        };
+                        let post_tool = self
+                            .hooks
+                            .run_event(
+                                &req.workspace,
+                                HookPayload {
+                                    event: HookEvent::PostToolUse,
+                                    session_id: req
+                                        .parent_session_id
+                                        .as_ref()
+                                        .map(ToString::to_string),
+                                    workspace: req.workspace.to_string_lossy().into_owned(),
+                                    tool: Some(call.name.clone()),
+                                    args: Some(effective_args.clone()),
+                                    paths: post_paths,
+                                    diagnostics: Vec::new(),
+                                    ok: Some(out.ok),
+                                    summary: Some(out.summary.clone()),
+                                },
+                            )
+                            .await;
+                        for msg in post_tool.messages {
+                            out.content.push('\n');
+                            out.content.push_str(&msg);
+                        }
+
+                        messages.push(subagent_tool_result(
+                            call.id,
+                            call.name,
+                            out.content,
+                            !out.ok,
+                        ));
+                    }
+                    Err(err) => {
+                        messages.push(subagent_tool_result(
+                            call.id,
+                            call.name,
+                            err.to_string(),
+                            true,
+                        ));
+                    }
+                }
+            }
+        }
+
+        Err(AgentError::StepLimitExceeded(max_steps))
     }
 
     /// Rewind chat history, workspace files, or both to `checkpoint_id`,
@@ -827,6 +1344,11 @@ impl AgentRunner {
                         kind: "plan".to_owned(),
                         title: "Execution Plan".to_owned(),
                         body: stream_out.text.clone(),
+                        run_id: None,
+                        node_id: None,
+                        version: None,
+                        status: None,
+                        body_hash: None,
                     }) {
                         let _ = self
                             .event_bus
@@ -1738,6 +2260,17 @@ impl AgentRunner {
         session_id: &SessionId,
         cancel: &CancellationToken,
     ) -> Result<StreamStepOutput, AgentError> {
+        self.stream_model_step_inner(provider, req, Some(session_id), cancel)
+            .await
+    }
+
+    async fn stream_model_step_inner(
+        &self,
+        provider: &dyn Provider,
+        req: &axvel_inference::providers::ChatRequest,
+        session_id: Option<&SessionId>,
+        cancel: &CancellationToken,
+    ) -> Result<StreamStepOutput, AgentError> {
         let mut stream = provider.stream(req.clone(), cancel.clone()).await?;
         let mut text = String::new();
         let mut partials: HashMap<String, (String, String)> = HashMap::new();
@@ -1749,20 +2282,20 @@ impl AgentRunner {
             match ev {
                 ChatEvent::TextDelta(delta) => {
                     text.push_str(&delta);
-                    let payload = serde_json::to_value(MessageDeltaData { text: delta })?;
-                    self.event_bus
-                        .publish(Some(session_id.clone()), EventTopic::MessageDelta, payload)
-                        .await?;
+                    if let Some(sid) = session_id {
+                        let payload = serde_json::to_value(MessageDeltaData { text: delta })?;
+                        self.event_bus
+                            .publish(Some(sid.clone()), EventTopic::MessageDelta, payload)
+                            .await?;
+                    }
                 }
                 ChatEvent::ReasoningDelta(delta) => {
-                    let payload = serde_json::to_value(MessageDeltaData { text: delta })?;
-                    self.event_bus
-                        .publish(
-                            Some(session_id.clone()),
-                            EventTopic::ReasoningDelta,
-                            payload,
-                        )
-                        .await?;
+                    if let Some(sid) = session_id {
+                        let payload = serde_json::to_value(MessageDeltaData { text: delta })?;
+                        self.event_bus
+                            .publish(Some(sid.clone()), EventTopic::ReasoningDelta, payload)
+                            .await?;
+                    }
                 }
                 ChatEvent::ToolCallStart { id, name } => {
                     partials.entry(id).or_insert_with(|| (name, String::new()));
@@ -1874,6 +2407,23 @@ struct PendingToolCall {
     id: String,
     name: String,
     arguments: Value,
+}
+
+fn subagent_tool_result(
+    tool_call_id: String,
+    name: String,
+    content: String,
+    is_error: bool,
+) -> Message {
+    Message {
+        role: Role::Tool,
+        parts: vec![MessagePart::ToolResult {
+            tool_call_id,
+            name: Some(name),
+            content,
+            is_error,
+        }],
+    }
 }
 
 fn content_parts_to_message(parts: &[ContentPart]) -> Message {

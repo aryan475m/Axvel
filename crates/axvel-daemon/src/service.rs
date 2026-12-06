@@ -8,6 +8,7 @@ use std::time::Duration;
 use axvel_agent::{
     AgentRunner, ApprovalBroker, McpHost, PolicyConfig, PolicyEngine, SkillRegistry, ToolRegistry,
 };
+use axvel_artifacts::ArtifactStore;
 use axvel_core::{AxvelConfig, AxvelPaths, BlobStore, EventBus, Store, StoredEndpointRecord};
 use axvel_exec::{PtyEvent, PtyManager};
 use axvel_hooks::HookRunner;
@@ -20,6 +21,7 @@ use axvel_inference::providers::{
 use axvel_inference::runtime::RuntimeSupervisor;
 use axvel_ipc::{AuthToken, ConnectionContext, IpcEndpoint, IpcServer, load_or_create_token};
 use axvel_lsp::LspPool;
+use axvel_orchestrator::{AgentNodeExecutor, OrchestratorEngine, OrchestratorStore};
 use axvel_protocol::events::{EventTopic, RuntimeLogData, TerminalExitData, TerminalOutputData};
 use axvel_protocol::ids::SessionId;
 use axvel_protocol::jsonrpc::JsonRpcNotification;
@@ -77,6 +79,8 @@ pub struct DaemonService {
     hook_runner: Arc<HookRunner>,
     downloads: Arc<Mutex<HashMap<String, TrackedDownload>>>,
     agent: AgentRunner,
+    artifacts: Arc<ArtifactStore>,
+    orchestrator: Arc<OrchestratorEngine>,
     subscriptions: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     log_forwarder: Mutex<Option<JoinHandle<()>>>,
     pty_forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -191,6 +195,30 @@ impl DaemonService {
         .with_lsp(Arc::clone(&lsp_pool))
         .with_hooks(Arc::clone(&hook_runner));
 
+        let artifacts = Arc::new(ArtifactStore::new(store.clone(), blobs.clone()).await?);
+        let orch_store = OrchestratorStore::new(store.clone()).await?;
+        let executor = Arc::new(AgentNodeExecutor::new(
+            agent.clone(),
+            Arc::clone(&router),
+            config.orchestrator.clone(),
+        ));
+        let orchestrator = Arc::new(OrchestratorEngine::new(
+            orch_store,
+            Arc::clone(&artifacts),
+            event_bus.clone(),
+            paths.clone(),
+            config.orchestrator.clone(),
+            executor,
+        ));
+        match orchestrator.recover_interrupted().await {
+            Ok(0) => {}
+            Ok(count) => debug!(
+                recovered = count,
+                "marked orphaned orchestrator nodes as interrupted on startup"
+            ),
+            Err(err) => warn!("failed to recover interrupted orchestrator nodes: {err}"),
+        }
+
         let socket_name = opts
             .socket_name
             .unwrap_or_else(|| config.daemon.socket_name.clone());
@@ -211,6 +239,8 @@ impl DaemonService {
             hook_runner,
             downloads: Arc::new(Mutex::new(HashMap::new())),
             agent,
+            artifacts,
+            orchestrator,
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
             log_forwarder: Mutex::new(Some(log_forwarder)),
             pty_forwarder: Mutex::new(Some(pty_forwarder)),
@@ -309,6 +339,18 @@ impl DaemonService {
         &self.agent
     }
 
+    /// Borrow versioned artifact & inline review comment store.
+    #[must_use]
+    pub fn artifacts(&self) -> &Arc<ArtifactStore> {
+        &self.artifacts
+    }
+
+    /// Borrow multi-agent DAG orchestrator engine.
+    #[must_use]
+    pub fn orchestrator(&self) -> &Arc<OrchestratorEngine> {
+        &self.orchestrator
+    }
+
     /// Cancellation token triggered when `daemon.shutdown` or [`Self::request_shutdown`] fires.
     #[must_use]
     pub fn shutdown_token(&self) -> &CancellationToken {
@@ -343,6 +385,8 @@ impl DaemonService {
             "terminal".to_owned(),
             "lsp".to_owned(),
             "hooks".to_owned(),
+            "artifacts".to_owned(),
+            "orchestrator".to_owned(),
         ];
         let handler = Arc::new(DaemonRpcHandler::new(Arc::clone(self)));
         let server = IpcServer::bind(
@@ -438,6 +482,7 @@ impl DaemonService {
             let mut sup = self.runtime_supervisor.lock().await;
             sup.stop().await;
         }
+        self.orchestrator.shutdown_all().await;
         self.lsp_pool.shutdown_all().await;
         self.agent.mcp().shutdown_all().await;
         self.store.shutdown().await;

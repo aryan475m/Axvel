@@ -1,12 +1,14 @@
 //! Error types for `axvel-daemon`.
 
 use axvel_agent::AgentError;
+use axvel_artifacts::ArtifactError;
 use axvel_code::CodeError;
 use axvel_core::CoreError;
 use axvel_exec::ExecError;
 use axvel_inference::providers::ProviderError;
 use axvel_inference::runtime::RuntimeError;
 use axvel_ipc::IpcError;
+use axvel_orchestrator::OrchestratorError;
 use thiserror::Error;
 
 /// Errors returned by [`crate::DaemonService`] startup, wiring, or RPC dispatch.
@@ -39,6 +41,14 @@ pub enum DaemonError {
     /// PTY / process isolation error.
     #[error("exec error: {0}")]
     Exec(#[from] ExecError),
+
+    /// Versioned artifact persistence error.
+    #[error("artifact error: {0}")]
+    Artifact(#[from] ArtifactError),
+
+    /// Multi-agent DAG orchestrator error.
+    #[error("orchestrator error: {0}")]
+    Orchestrator(#[from] OrchestratorError),
 
     /// Manifest or configuration parsing error.
     #[error("catalog error: {0}")]

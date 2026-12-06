@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axvel_agent::{AgentError, ApprovePolicy, McpServerStatus};
+use axvel_artifacts::{AddCommentRequest, ArtifactError};
 use axvel_code::{CodeError, RepoMapIndex, SearchOptions, search_workspace};
 use axvel_core::{InstalledModelRecord, StoredEndpointRecord};
 use axvel_exec::{ExecError, PtySpawnSpec};
@@ -24,16 +25,21 @@ use axvel_inference::providers::{
 };
 use axvel_inference::runtime::{KvCacheProfile, RuntimeKind, RuntimeLaunchSpec, RuntimeState};
 use axvel_ipc::{ConnectionContext, RpcHandler};
+use axvel_orchestrator::{OrchestratorError, StartRunRequest};
 use axvel_protocol::events::{
-    DiagnosticSeverity, DownloadProgressData, EventTopic, RuntimeStateData, SessionUpdatedData,
-    TurnFailedData,
+    ArtifactUpdatedData, DiagnosticSeverity, DownloadProgressData, EventTopic, RuntimeStateData,
+    SessionUpdatedData, TurnFailedData,
 };
 use axvel_protocol::hw::HardwareSnapshot;
 use axvel_protocol::ids::{ModelId, SessionId};
 use axvel_protocol::jsonrpc::RpcMethod;
 use axvel_protocol::jsonrpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, error_codes};
 use axvel_protocol::methods::{
-    AckResult, ApprovalRespond, ApprovalRespondParams, AutonomyLevel, CheckpointCreate,
+    AckResult, ApprovalRespond, ApprovalRespondParams, ArtifactsComment, ArtifactsCommentParams,
+    ArtifactsCommentResult, ArtifactsGet, ArtifactsGetParams, ArtifactsGetResult, ArtifactsList,
+    ArtifactsListParams, ArtifactsListResult, ArtifactsResolveComment,
+    ArtifactsResolveCommentParams, ArtifactsResolveCommentResult, ArtifactsSetStatus,
+    ArtifactsSetStatusParams, ArtifactsSetStatusResult, AutonomyLevel, CheckpointCreate,
     CheckpointCreateParams, CheckpointDiff, CheckpointDiffParams, CheckpointList,
     CheckpointListParams, CheckpointListResult, CheckpointSummary, CodeRepoMap, CodeRepoMapParams,
     CodeRepoMapResult, CodeSearch, CodeSearchMatch, CodeSearchParams, CodeSearchResult,
@@ -49,27 +55,32 @@ use axvel_protocol::methods::{
     McpRestartParams, McpServerDto, ModelCancelDownload, ModelCancelDownloadParams, ModelDownload,
     ModelDownloadParams, ModelDownloadResult, ModelDownloads, ModelDownloadsResult,
     ModelListInstalled, ModelListInstalledResult, ModelRecommend, ModelRecommendParams,
-    ModelRecommendResult, ModelScanLocal, ModelScanLocalParams, ModelScanLocalResult, PolicyGet,
-    PolicyGetParams, PolicySet, PolicySetParams, PolicyStatusResult, ProviderDiscoverLocal,
-    ProviderDiscoverLocalResult, ProviderEndpointDto, ProviderGetRouting, ProviderGetRoutingResult,
-    ProviderList, ProviderListResult, ProviderRemove, ProviderRemoveParams, ProviderSetRouting,
-    ProviderSetRoutingParams, ProviderSyncModels, ProviderSyncModelsParams,
-    ProviderSyncModelsResult, ProviderTest, ProviderTestParams, ProviderTestResult, ProviderUpsert,
-    ProviderUpsertParams, RuntimeList, RuntimeListResult, RuntimeLogs, RuntimeLogsResult,
-    RuntimeRestart, RuntimeStart, RuntimeStartParams, RuntimeStatus, RuntimeStatusResult,
-    RuntimeStop, SessionCreate, SessionCreateParams, SessionDelete, SessionDeleteParams,
-    SessionGet, SessionGetParams, SessionList, SessionListParams, SessionListResult,
-    SessionMessageDto, SessionMessages, SessionMessagesParams, SessionMessagesResult,
-    SessionPruneEmpty, SessionPruneEmptyParams, SessionPruneEmptyResult, SessionRename,
-    SessionRenameParams, SessionSummary, SessionUpdate, SessionUpdateParams, SideQuestionAsk,
-    SideQuestionAskParams, SideQuestionAskResult, SkillPointerDto, SkillsList, SkillsListResult,
-    SkillsReload, SkillsReloadResult, TerminalClose, TerminalCloseParams, TerminalCreate,
-    TerminalCreateParams, TerminalCreateResult, TerminalHistory, TerminalHistoryParams,
-    TerminalHistoryResult, TerminalList, TerminalListResult, TerminalResize, TerminalResizeParams,
-    TerminalSessionDto, TerminalWrite, TerminalWriteParams, TurnCancel, TurnCancelParams,
-    TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams, TurnSubmitResult, UsageSummary,
-    UsageSummaryParams, WorkspaceListFiles, WorkspaceListFilesParams, WorkspaceReadFile,
-    WorkspaceReadFileParams,
+    ModelRecommendResult, ModelScanLocal, ModelScanLocalParams, ModelScanLocalResult,
+    OrchestratorApprovePlan, OrchestratorApprovePlanParams, OrchestratorCancel,
+    OrchestratorCancelParams, OrchestratorCancelResult, OrchestratorGet, OrchestratorGetParams,
+    OrchestratorGetResult, OrchestratorList, OrchestratorListParams, OrchestratorListResult,
+    OrchestratorRequestPlanChanges, OrchestratorRequestPlanChangesParams, OrchestratorRetryNode,
+    OrchestratorRetryNodeParams, OrchestratorRunResult, OrchestratorStart, OrchestratorStartParams,
+    PolicyGet, PolicyGetParams, PolicySet, PolicySetParams, PolicyStatusResult,
+    ProviderDiscoverLocal, ProviderDiscoverLocalResult, ProviderEndpointDto, ProviderGetRouting,
+    ProviderGetRoutingResult, ProviderList, ProviderListResult, ProviderRemove,
+    ProviderRemoveParams, ProviderSetRouting, ProviderSetRoutingParams, ProviderSyncModels,
+    ProviderSyncModelsParams, ProviderSyncModelsResult, ProviderTest, ProviderTestParams,
+    ProviderTestResult, ProviderUpsert, ProviderUpsertParams, RuntimeList, RuntimeListResult,
+    RuntimeLogs, RuntimeLogsResult, RuntimeRestart, RuntimeStart, RuntimeStartParams,
+    RuntimeStatus, RuntimeStatusResult, RuntimeStop, SessionCreate, SessionCreateParams,
+    SessionDelete, SessionDeleteParams, SessionGet, SessionGetParams, SessionList,
+    SessionListParams, SessionListResult, SessionMessageDto, SessionMessages,
+    SessionMessagesParams, SessionMessagesResult, SessionPruneEmpty, SessionPruneEmptyParams,
+    SessionPruneEmptyResult, SessionRename, SessionRenameParams, SessionSummary, SessionUpdate,
+    SessionUpdateParams, SideQuestionAsk, SideQuestionAskParams, SideQuestionAskResult,
+    SkillPointerDto, SkillsList, SkillsListResult, SkillsReload, SkillsReloadResult, TerminalClose,
+    TerminalCloseParams, TerminalCreate, TerminalCreateParams, TerminalCreateResult,
+    TerminalHistory, TerminalHistoryParams, TerminalHistoryResult, TerminalList,
+    TerminalListResult, TerminalResize, TerminalResizeParams, TerminalSessionDto, TerminalWrite,
+    TerminalWriteParams, TurnCancel, TurnCancelParams, TurnRewind, TurnRewindParams, TurnSubmit,
+    TurnSubmitParams, TurnSubmitResult, UsageSummary, UsageSummaryParams, WorkspaceListFiles,
+    WorkspaceListFilesParams, WorkspaceReadFile, WorkspaceReadFileParams,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures_util::{FutureExt, StreamExt};
@@ -344,6 +355,64 @@ impl DaemonRpcHandler {
             },
             UsageSummary::METHOD => match parse_params_default::<UsageSummaryParams>(params) {
                 Ok(p) => self.handle_usage_summary(p).await,
+                Err(e) => Err(e),
+            },
+            OrchestratorStart::METHOD => match parse_params::<OrchestratorStartParams>(params) {
+                Ok(p) => self.handle_orchestrator_start(p).await,
+                Err(e) => Err(e),
+            },
+            OrchestratorList::METHOD => {
+                match parse_params_default::<OrchestratorListParams>(params) {
+                    Ok(p) => self.handle_orchestrator_list(p).await,
+                    Err(e) => Err(e),
+                }
+            }
+            OrchestratorGet::METHOD => match parse_params::<OrchestratorGetParams>(params) {
+                Ok(p) => self.handle_orchestrator_get(p).await,
+                Err(e) => Err(e),
+            },
+            OrchestratorApprovePlan::METHOD => {
+                match parse_params::<OrchestratorApprovePlanParams>(params) {
+                    Ok(p) => self.handle_orchestrator_approve_plan(p).await,
+                    Err(e) => Err(e),
+                }
+            }
+            OrchestratorRequestPlanChanges::METHOD => {
+                match parse_params::<OrchestratorRequestPlanChangesParams>(params) {
+                    Ok(p) => self.handle_orchestrator_request_plan_changes(p).await,
+                    Err(e) => Err(e),
+                }
+            }
+            OrchestratorRetryNode::METHOD => {
+                match parse_params::<OrchestratorRetryNodeParams>(params) {
+                    Ok(p) => self.handle_orchestrator_retry_node(p).await,
+                    Err(e) => Err(e),
+                }
+            }
+            OrchestratorCancel::METHOD => match parse_params::<OrchestratorCancelParams>(params) {
+                Ok(p) => self.handle_orchestrator_cancel(p).await,
+                Err(e) => Err(e),
+            },
+            ArtifactsList::METHOD => match parse_params_default::<ArtifactsListParams>(params) {
+                Ok(p) => self.handle_artifacts_list(p).await,
+                Err(e) => Err(e),
+            },
+            ArtifactsGet::METHOD => match parse_params::<ArtifactsGetParams>(params) {
+                Ok(p) => self.handle_artifacts_get(p).await,
+                Err(e) => Err(e),
+            },
+            ArtifactsComment::METHOD => match parse_params::<ArtifactsCommentParams>(params) {
+                Ok(p) => self.handle_artifacts_comment(p).await,
+                Err(e) => Err(e),
+            },
+            ArtifactsResolveComment::METHOD => {
+                match parse_params::<ArtifactsResolveCommentParams>(params) {
+                    Ok(p) => self.handle_artifacts_resolve_comment(p).await,
+                    Err(e) => Err(e),
+                }
+            }
+            ArtifactsSetStatus::METHOD => match parse_params::<ArtifactsSetStatusParams>(params) {
+                Ok(p) => self.handle_artifacts_set_status(p).await,
                 Err(e) => Err(e),
             },
             other => Err(JsonRpcError::new(
@@ -2351,6 +2420,253 @@ impl DaemonRpcHandler {
             .map_err(core_to_rpc)?;
         ok_json(summary)
     }
+
+    async fn handle_orchestrator_start(
+        &self,
+        params: OrchestratorStartParams,
+    ) -> Result<Value, JsonRpcError> {
+        let snap = self
+            .service
+            .orchestrator()
+            .start_run(StartRunRequest {
+                session_id: params.session_id.to_string(),
+                workspace: params.workspace,
+                goal: params.goal,
+                auto_approve_plan: params.auto_approve_plan.unwrap_or(false),
+                max_local_slots: params.max_local_slots,
+                max_cloud_slots: params.max_cloud_slots,
+            })
+            .await
+            .map_err(orchestrator_to_rpc)?;
+        ok_json(OrchestratorRunResult {
+            run: snap.run.into(),
+            nodes: snap.nodes.into_iter().map(Into::into).collect(),
+            slots: snap.slots.into(),
+        })
+    }
+
+    async fn handle_orchestrator_list(
+        &self,
+        params: OrchestratorListParams,
+    ) -> Result<Value, JsonRpcError> {
+        let (runs, slots) = self
+            .service
+            .orchestrator()
+            .list_runs(params.session_id.as_ref().map(SessionId::as_str))
+            .await
+            .map_err(orchestrator_to_rpc)?;
+        ok_json(OrchestratorListResult {
+            runs: runs.into_iter().map(Into::into).collect(),
+            slots: slots.into(),
+        })
+    }
+
+    async fn handle_orchestrator_get(
+        &self,
+        params: OrchestratorGetParams,
+    ) -> Result<Value, JsonRpcError> {
+        let snap = self
+            .service
+            .orchestrator()
+            .get_run(&params.run_id)
+            .await
+            .map_err(orchestrator_to_rpc)?;
+        ok_json(OrchestratorGetResult {
+            run: snap.run.into(),
+            nodes: snap.nodes.into_iter().map(Into::into).collect(),
+            artifacts: snap.artifacts,
+            slots: snap.slots.into(),
+        })
+    }
+
+    async fn handle_orchestrator_approve_plan(
+        &self,
+        params: OrchestratorApprovePlanParams,
+    ) -> Result<Value, JsonRpcError> {
+        let snap = self
+            .service
+            .orchestrator()
+            .approve_plan(&params.run_id)
+            .await
+            .map_err(orchestrator_to_rpc)?;
+        ok_json(OrchestratorRunResult {
+            run: snap.run.into(),
+            nodes: snap.nodes.into_iter().map(Into::into).collect(),
+            slots: snap.slots.into(),
+        })
+    }
+
+    async fn handle_orchestrator_request_plan_changes(
+        &self,
+        params: OrchestratorRequestPlanChangesParams,
+    ) -> Result<Value, JsonRpcError> {
+        let snap = self
+            .service
+            .orchestrator()
+            .request_plan_changes(&params.run_id, &params.feedback)
+            .await
+            .map_err(orchestrator_to_rpc)?;
+        ok_json(OrchestratorRunResult {
+            run: snap.run.into(),
+            nodes: snap.nodes.into_iter().map(Into::into).collect(),
+            slots: snap.slots.into(),
+        })
+    }
+
+    async fn handle_orchestrator_retry_node(
+        &self,
+        params: OrchestratorRetryNodeParams,
+    ) -> Result<Value, JsonRpcError> {
+        let snap = self
+            .service
+            .orchestrator()
+            .retry_node(&params.run_id, &params.node_id)
+            .await
+            .map_err(orchestrator_to_rpc)?;
+        ok_json(OrchestratorRunResult {
+            run: snap.run.into(),
+            nodes: snap.nodes.into_iter().map(Into::into).collect(),
+            slots: snap.slots.into(),
+        })
+    }
+
+    async fn handle_orchestrator_cancel(
+        &self,
+        params: OrchestratorCancelParams,
+    ) -> Result<Value, JsonRpcError> {
+        let (ok, run, slots) = self
+            .service
+            .orchestrator()
+            .cancel_run(&params.run_id)
+            .await
+            .map_err(orchestrator_to_rpc)?;
+        ok_json(OrchestratorCancelResult {
+            ok,
+            run: run.into(),
+            slots: slots.into(),
+        })
+    }
+
+    async fn handle_artifacts_list(
+        &self,
+        params: ArtifactsListParams,
+    ) -> Result<Value, JsonRpcError> {
+        let list = self
+            .service
+            .artifacts()
+            .list_artifacts(
+                params.session_id.as_ref().map(SessionId::as_str),
+                params.run_id.as_deref(),
+            )
+            .await
+            .map_err(artifact_to_rpc)?;
+        ok_json(ArtifactsListResult {
+            artifacts: list.into_iter().map(Into::into).collect(),
+        })
+    }
+
+    async fn handle_artifacts_get(
+        &self,
+        params: ArtifactsGetParams,
+    ) -> Result<Value, JsonRpcError> {
+        let doc = self
+            .service
+            .artifacts()
+            .get_artifact(&params.artifact_id, params.version)
+            .await
+            .map_err(artifact_to_rpc)?;
+        ok_json(ArtifactsGetResult {
+            artifact: doc.into(),
+        })
+    }
+
+    async fn handle_artifacts_comment(
+        &self,
+        params: ArtifactsCommentParams,
+    ) -> Result<Value, JsonRpcError> {
+        let comment = self
+            .service
+            .artifacts()
+            .add_comment(AddCommentRequest {
+                artifact_id: params.artifact_id,
+                version: params.version,
+                line_start: params.line_start,
+                line_end: params.line_end,
+                section: params.section,
+                author: params.author.unwrap_or_else(|| "user".to_owned()),
+                body: params.body,
+            })
+            .await
+            .map_err(artifact_to_rpc)?;
+        self.publish_artifact_refresh(&comment.artifact_id, Some(comment.version))
+            .await;
+        ok_json(ArtifactsCommentResult {
+            comment: comment.into(),
+        })
+    }
+
+    async fn handle_artifacts_resolve_comment(
+        &self,
+        params: ArtifactsResolveCommentParams,
+    ) -> Result<Value, JsonRpcError> {
+        let comment = self
+            .service
+            .artifacts()
+            .resolve_comment(&params.comment_id, params.resolved)
+            .await
+            .map_err(artifact_to_rpc)?;
+        self.publish_artifact_refresh(&comment.artifact_id, Some(comment.version))
+            .await;
+        ok_json(ArtifactsResolveCommentResult {
+            comment: comment.into(),
+        })
+    }
+
+    async fn handle_artifacts_set_status(
+        &self,
+        params: ArtifactsSetStatusParams,
+    ) -> Result<Value, JsonRpcError> {
+        let summary = self
+            .service
+            .artifacts()
+            .set_status(&params.artifact_id, params.status.into())
+            .await
+            .map_err(artifact_to_rpc)?;
+        self.publish_artifact_refresh(&summary.artifact_id, Some(summary.version))
+            .await;
+        ok_json(ArtifactsSetStatusResult {
+            artifact: summary.into(),
+        })
+    }
+
+    async fn publish_artifact_refresh(&self, artifact_id: &str, version: Option<u32>) {
+        let Ok(doc) = self
+            .service
+            .artifacts()
+            .get_artifact(artifact_id, version)
+            .await
+        else {
+            return;
+        };
+        let sid: Option<SessionId> = doc.session_id.parse().ok();
+        if let Ok(payload) = serde_json::to_value(ArtifactUpdatedData {
+            artifact_id: doc.artifact_id,
+            kind: doc.kind.as_str().to_owned(),
+            title: doc.title,
+            body: doc.content,
+            run_id: doc.run_id,
+            node_id: doc.node_id,
+            version: Some(doc.latest_version),
+            status: Some(doc.status.into()),
+            body_hash: Some(doc.body_hash),
+        }) {
+            let _ = self
+                .service
+                .event_bus()
+                .publish(sid, EventTopic::ArtifactUpdated, payload)
+                .await;
+        }
+    }
 }
 
 fn exec_to_rpc(err: ExecError) -> JsonRpcError {
@@ -2664,6 +2980,28 @@ fn installed_record_to_dto(
         budget_bytes,
         utilization,
     }
+}
+
+fn artifact_to_rpc(err: ArtifactError) -> JsonRpcError {
+    let code = match &err {
+        ArtifactError::NotFound(_) | ArtifactError::InvalidVersion { .. } => error_codes::NOT_FOUND,
+        ArtifactError::InvalidInput(_) => error_codes::INVALID_PARAMS,
+        _ => error_codes::INTERNAL_ERROR,
+    };
+    JsonRpcError::new(code, err.to_string(), None)
+}
+
+fn orchestrator_to_rpc(err: OrchestratorError) -> JsonRpcError {
+    let code = match &err {
+        OrchestratorError::NotFound(_) => error_codes::NOT_FOUND,
+        OrchestratorError::InvalidGraph(_) | OrchestratorError::InvalidState(_) => {
+            error_codes::INVALID_PARAMS
+        }
+        OrchestratorError::Cancelled => error_codes::CANCELLED,
+        OrchestratorError::Provider(_) => error_codes::PROVIDER_ERROR,
+        _ => error_codes::INTERNAL_ERROR,
+    };
+    JsonRpcError::new(code, err.to_string(), None)
 }
 
 fn agent_to_rpc(err: AgentError) -> JsonRpcError {

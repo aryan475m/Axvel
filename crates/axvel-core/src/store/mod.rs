@@ -401,6 +401,7 @@ enum DbCmd {
     LoadRoutingPolicy {
         reply: oneshot::Sender<Result<Option<Value>, CoreError>>,
     },
+    WithConn(Box<dyn FnOnce(&mut Connection) + Send>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -708,6 +709,9 @@ impl Store {
                         DbCmd::LoadRoutingPolicy { reply } => {
                             let _ = reply.send(load_routing_policy(&conn));
                         }
+                        DbCmd::WithConn(task) => {
+                            task(&mut conn);
+                        }
                         DbCmd::Shutdown(reply) => {
                             let _ = reply.send(());
                             break;
@@ -736,6 +740,26 @@ impl Store {
     /// Return the current SQLite `PRAGMA user_version` schema level.
     pub async fn schema_version(&self) -> Result<usize, CoreError> {
         self.call(DbCmd::SchemaVersion).await
+    }
+
+    /// Execute a synchronous closure with exclusive access to the SQLite actor's connection.
+    ///
+    /// Callers must never invoke async [`Store`] methods from inside `f`, as that would deadlock
+    /// the single-writer SQLite actor.
+    pub async fn with_connection<T, F>(&self, f: F) -> Result<T, CoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, CoreError> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel::<Result<T, CoreError>>();
+        let task: Box<dyn FnOnce(&mut Connection) + Send> = Box::new(move |conn| {
+            let _ = reply_tx.send(f(conn));
+        });
+        self.tx
+            .send(DbCmd::WithConn(task))
+            .await
+            .map_err(|_| CoreError::StoreClosed)?;
+        reply_rx.await.map_err(|_| CoreError::StoreClosed)?
     }
 
     /// Insert or fetch the workspace row for `root`.

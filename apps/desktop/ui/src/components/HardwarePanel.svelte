@@ -104,6 +104,13 @@
           <span class="hw-v mono">{store.activeModelLabel}</span>
         </div>
         <div class="hw-row">
+          <span class="hw-k">Inference Slots</span>
+          <span class="hw-v mono">
+            {store.slotUtilization.local_in_use}/{store.slotUtilization.local_max} local ·
+            {store.slotUtilization.cloud_in_use}/{store.slotUtilization.cloud_max} cloud
+          </span>
+        </div>
+        <div class="hw-row">
           <span class="hw-k">Process Isolation</span>
           <span class="hw-v mono">{formatIsolation(store.defaultIsolation)}</span>
         </div>

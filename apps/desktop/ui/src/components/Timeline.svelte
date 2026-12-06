@@ -132,6 +132,22 @@
                   store.resolveApproval(sid, item.requestId, decision, scope)}
               />
             {/if}
+          {:else if item.kind === "artifact"}
+            <button
+              type="button"
+              class="artifact-card"
+              onclick={() => store.openArtifactTab(item.artifactId, item.title)}
+            >
+              <span class="artifact-badge mono">{item.artifactKind}</span>
+              <span class="artifact-title">{item.title}</span>
+              {#if item.version}
+                <span class="artifact-meta mono">v{item.version}</span>
+              {/if}
+              {#if item.status}
+                <span class="artifact-meta mono">{item.status.replace(/_/g, " ")}</span>
+              {/if}
+              <span class="artifact-open mono">Open →</span>
+            </button>
           {:else if item.kind === "notice"}
             <div class="notice mono" class:is-error={item.level === "error"}>
               {item.message}
@@ -313,6 +329,57 @@
     border-color: rgba(248, 113, 113, 0.35);
     background: var(--status-err-bg);
     color: var(--status-err);
+  }
+
+  .artifact-card {
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+    transition: background-color 110ms ease, border-color 110ms ease;
+  }
+
+  .artifact-card:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+
+  .artifact-badge {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-chrome);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .artifact-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .artifact-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .artifact-open {
+    font-size: 11px;
+    color: var(--text-secondary);
+    flex-shrink: 0;
   }
 
   @keyframes blink {

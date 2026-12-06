@@ -5,6 +5,10 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type {
   ApprovalDecision,
   ApprovalScope,
+  ArtifactCommentDto,
+  ArtifactDocumentDto,
+  ArtifactStatus,
+  ArtifactSummaryDto,
   AutonomyLevel,
   CheckpointSummary,
   ConnectionStatus,
@@ -25,6 +29,9 @@ import type {
   McpServerDto,
   ModelRecommendationDto,
   ModelScanLocalResult,
+  OrchestrationRunDto,
+  OrchestratorGetResult,
+  OrchestratorRunResult,
   PolicyStatusResult,
   ProviderEndpointDto,
   ProviderSyncModelsResult,
@@ -41,6 +48,7 @@ import type {
   SideQuestionMessage,
   SkillPointerDto,
   SkillsReloadResult,
+  SlotUtilizationDto,
   TerminalCreateResult,
   TerminalListResult,
   UsageSummaryResult,
@@ -804,4 +812,138 @@ export async function fetchUsageSummary(params?: {
     session_id: params?.sessionId ?? null,
     days: params?.days ?? null,
   });
+}
+
+export async function startOrchestration(params: {
+  sessionId: string;
+  workspace: string;
+  goal: string;
+  autoApprovePlan?: boolean;
+  maxLocalSlots?: number;
+  maxCloudSlots?: number;
+}): Promise<OrchestratorRunResult> {
+  return rpcCall<OrchestratorRunResult>("orchestrator.start", {
+    session_id: params.sessionId,
+    workspace: params.workspace,
+    goal: params.goal,
+    auto_approve_plan: params.autoApprovePlan ?? false,
+    max_local_slots: params.maxLocalSlots ?? null,
+    max_cloud_slots: params.maxCloudSlots ?? null,
+  });
+}
+
+export async function listOrchestrations(
+  sessionId?: string | null,
+): Promise<{ runs: OrchestrationRunDto[]; slots: SlotUtilizationDto }> {
+  return rpcCall<{ runs: OrchestrationRunDto[]; slots: SlotUtilizationDto }>(
+    "orchestrator.list",
+    {
+      session_id: sessionId ?? null,
+    },
+  );
+}
+
+export async function getOrchestration(runId: string): Promise<OrchestratorGetResult> {
+  return rpcCall<OrchestratorGetResult>("orchestrator.get", { run_id: runId });
+}
+
+export async function approveOrchestrationPlan(runId: string): Promise<OrchestratorRunResult> {
+  return rpcCall<OrchestratorRunResult>("orchestrator.approve_plan", { run_id: runId });
+}
+
+export async function requestOrchestrationPlanChanges(
+  runId: string,
+  feedback: string,
+): Promise<OrchestratorRunResult> {
+  return rpcCall<OrchestratorRunResult>("orchestrator.request_plan_changes", {
+    run_id: runId,
+    feedback,
+  });
+}
+
+export async function retryOrchestrationNode(
+  runId: string,
+  nodeId: string,
+): Promise<OrchestratorRunResult> {
+  return rpcCall<OrchestratorRunResult>("orchestrator.retry_node", {
+    run_id: runId,
+    node_id: nodeId,
+  });
+}
+
+export async function cancelOrchestration(runId: string): Promise<{
+  ok: boolean;
+  run: OrchestrationRunDto;
+  slots: SlotUtilizationDto;
+}> {
+  return rpcCall<{
+    ok: boolean;
+    run: OrchestrationRunDto;
+    slots: SlotUtilizationDto;
+  }>("orchestrator.cancel", { run_id: runId });
+}
+
+export async function listArtifacts(params?: {
+  sessionId?: string | null;
+  runId?: string | null;
+}): Promise<ArtifactSummaryDto[]> {
+  const res = await rpcCall<{ artifacts: ArtifactSummaryDto[] }>("artifacts.list", {
+    session_id: params?.sessionId ?? null,
+    run_id: params?.runId ?? null,
+  });
+  return res.artifacts;
+}
+
+export async function getArtifact(
+  artifactId: string,
+  version?: number | null,
+): Promise<ArtifactDocumentDto> {
+  const res = await rpcCall<{ artifact: ArtifactDocumentDto }>("artifacts.get", {
+    artifact_id: artifactId,
+    version: version ?? null,
+  });
+  return res.artifact;
+}
+
+export async function commentArtifact(params: {
+  artifactId: string;
+  version?: number | null;
+  lineStart?: number | null;
+  lineEnd?: number | null;
+  section?: string | null;
+  author?: string | null;
+  body: string;
+}): Promise<ArtifactCommentDto> {
+  const res = await rpcCall<{ comment: ArtifactCommentDto }>("artifacts.comment", {
+    artifact_id: params.artifactId,
+    version: params.version ?? null,
+    line_start: params.lineStart ?? null,
+    line_end: params.lineEnd ?? null,
+    section: params.section ?? null,
+    author: params.author ?? "user",
+    body: params.body,
+  });
+  return res.comment;
+}
+
+export async function resolveArtifactComment(
+  commentId: string,
+  resolved = true,
+): Promise<ArtifactCommentDto> {
+  const res = await rpcCall<{ comment: ArtifactCommentDto }>("artifacts.resolve_comment", {
+    comment_id: commentId,
+    resolved,
+  });
+  return res.comment;
+}
+
+export async function setArtifactStatus(
+  artifactId: string,
+  status: ArtifactStatus,
+): Promise<ArtifactSummaryDto> {
+  const res = await rpcCall<{ artifact: ArtifactSummaryDto }>("artifacts.set_status", {
+    artifact_id: artifactId,
+    status,
+  });
+  return res.artifact;
 }

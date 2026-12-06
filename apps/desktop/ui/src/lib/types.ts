@@ -35,8 +35,11 @@ export type EventTopic =
   | "context.usage"
   | "compaction.completed"
   | "checkpoint.created"
+  | "artifact.created"
   | "artifact.updated"
   | "task.updated"
+  | "orchestrator.run_updated"
+  | "orchestrator.node_updated"
   | "hw.telemetry"
   | "download.progress"
   | "runtime.state"
@@ -709,7 +712,9 @@ export type WorkbenchTabKind =
   | "side_question"
   | "checkpoints"
   | "hardware"
-  | "terminal";
+  | "terminal"
+  | "mission_control"
+  | "artifact";
 
 export interface WorkbenchTab {
   id: string;
@@ -719,6 +724,8 @@ export interface WorkbenchTab {
   terminalId?: string;
   targetLine?: number;
   targetLineSeq?: number;
+  runId?: string;
+  artifactId?: string;
 }
 
 export interface SideQuestionTabState {
@@ -729,13 +736,181 @@ export interface SideQuestionTabState {
 
 export interface BackgroundTaskEntry {
   id: string;
-  kind: "tool" | "download" | "runtime" | "agent";
+  kind: "tool" | "download" | "runtime" | "agent" | "orchestrator";
   title: string;
   status: "running" | "ok" | "error";
   detail?: string;
   progressPct?: number | null;
   cancellableId?: string;
+  runId?: string;
   ts: string;
+}
+
+export type ArtifactKind =
+  | "plan"
+  | "diff_summary"
+  | "review_report"
+  | "walkthrough"
+  | "spec";
+
+export type ArtifactStatus =
+  | "draft"
+  | "pending_review"
+  | "approved"
+  | "changes_requested";
+
+export interface ArtifactVersionDto {
+  version: number;
+  body_hash: string;
+  bytes: number;
+  created_at: string;
+}
+
+export interface ArtifactCommentDto {
+  comment_id: string;
+  artifact_id: string;
+  version: number;
+  line_start?: number | null;
+  line_end?: number | null;
+  section?: string | null;
+  author: string;
+  body: string;
+  resolved: boolean;
+  created_at: string;
+}
+
+export interface ArtifactSummaryDto {
+  artifact_id: string;
+  session_id: string;
+  run_id?: string | null;
+  node_id?: string | null;
+  kind: ArtifactKind;
+  title: string;
+  version: number;
+  status: ArtifactStatus;
+  body_hash: string;
+  unresolved_comments: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArtifactDocumentDto {
+  artifact_id: string;
+  session_id: string;
+  run_id?: string | null;
+  node_id?: string | null;
+  kind: ArtifactKind;
+  title: string;
+  version: number;
+  latest_version: number;
+  status: ArtifactStatus;
+  body_hash: string;
+  content: string;
+  versions: ArtifactVersionDto[];
+  comments: ArtifactCommentDto[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type OrchestratorRole = "planner" | "coder" | "reviewer" | "debugger";
+
+export type TaskNodeStatus =
+  | "pending"
+  | "ready"
+  | "running"
+  | "waiting_approval"
+  | "completed"
+  | "failed"
+  | "canceled"
+  | "interrupted";
+
+export type OrchestrationRunStatus =
+  | "planning"
+  | "waiting_approval"
+  | "running"
+  | "completed"
+  | "failed"
+  | "canceled"
+  | "interrupted";
+
+export interface SlotUtilizationDto {
+  local_in_use: number;
+  local_max: number;
+  cloud_in_use: number;
+  cloud_max: number;
+}
+
+export interface TaskNodeDto {
+  id: string;
+  title: string;
+  description: string;
+  role: OrchestratorRole;
+  deps: string[];
+  status: TaskNodeStatus;
+  worktree_branch?: string | null;
+  artifact_ids: string[];
+  retry_count: number;
+  max_retries: number;
+  output_summary?: string | null;
+  error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrchestrationRunDto {
+  id: string;
+  session_id: string;
+  workspace: string;
+  goal: string;
+  status: OrchestrationRunStatus;
+  auto_approve_plan: boolean;
+  max_local_slots: number;
+  max_cloud_slots: number;
+  plan_artifact_id?: string | null;
+  error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrchestratorRunResult {
+  run: OrchestrationRunDto;
+  nodes: TaskNodeDto[];
+  slots: SlotUtilizationDto;
+}
+
+export interface OrchestratorGetResult {
+  run: OrchestrationRunDto;
+  nodes: TaskNodeDto[];
+  artifacts: ArtifactSummaryDto[];
+  slots: SlotUtilizationDto;
+}
+
+export interface OrchestratorRunUpdatedData {
+  run: OrchestrationRunDto;
+  slots: SlotUtilizationDto;
+}
+
+export interface OrchestratorNodeUpdatedData {
+  run_id: string;
+  session_id: string;
+  node: TaskNodeDto;
+  slots: SlotUtilizationDto;
+}
+
+export interface ArtifactCreatedData {
+  artifact: ArtifactSummaryDto;
+}
+
+export interface ArtifactUpdatedData {
+  artifact_id: string;
+  kind: string;
+  title: string;
+  body: string;
+  run_id?: string | null;
+  node_id?: string | null;
+  version?: number | null;
+  status?: ArtifactStatus | null;
+  body_hash?: string | null;
 }
 
 export type SettingsTab =
@@ -801,6 +976,16 @@ export type TimelineItem =
         scope: ApprovalScope;
       };
       submitting?: boolean;
+      ts: string;
+    }
+  | {
+      kind: "artifact";
+      id: string;
+      artifactId: string;
+      artifactKind: string;
+      title: string;
+      version?: number;
+      status?: string;
       ts: string;
     }
   | {

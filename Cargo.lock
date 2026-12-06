@@ -360,6 +360,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "axvel-artifacts"
+version = "0.1.0"
+dependencies = [
+ "axvel-core",
+ "axvel-protocol",
+ "blake3",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "ulid",
+]
+
+[[package]]
 name = "axvel-code"
 version = "0.1.0"
 dependencies = [
@@ -408,6 +425,7 @@ name = "axvel-daemon"
 version = "0.1.0"
 dependencies = [
  "axvel-agent",
+ "axvel-artifacts",
  "axvel-code",
  "axvel-core",
  "axvel-exec",
@@ -415,6 +433,7 @@ dependencies = [
  "axvel-inference",
  "axvel-ipc",
  "axvel-lsp",
+ "axvel-orchestrator",
  "axvel-protocol",
  "base64 0.22.1",
  "blake3",
@@ -552,6 +571,30 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "axvel-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axvel-agent",
+ "axvel-artifacts",
+ "axvel-code",
+ "axvel-core",
+ "axvel-inference",
+ "axvel-protocol",
+ "blake3",
+ "chrono",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "ulid",
 ]
 
 [[package]]

@@ -13,11 +13,16 @@ use axvel_inference::providers::{
     RoutingPolicy, ScriptedResponse, SecretStore, StopReason, TokenUsage,
 };
 use axvel_ipc::{AuthToken, IpcClient, IpcEndpoint};
-use axvel_protocol::events::{ApprovalRequestedData, EventTopic, SessionUpdatedData};
+use axvel_protocol::events::{
+    ApprovalRequestedData, EventTopic, OrchestratorRunUpdatedData, SessionUpdatedData,
+};
 use axvel_protocol::hw::HardwareSnapshot;
 use axvel_protocol::methods::{
-    ApprovalDecision, ApprovalRespond, ApprovalRespondParams, ApprovalScope, AutonomyLevel,
-    CheckpointCreate, CheckpointCreateParams, CheckpointDiff, CheckpointDiffParams, CheckpointList,
+    ApprovalDecision, ApprovalRespond, ApprovalRespondParams, ApprovalScope, ArtifactKindDto,
+    ArtifactStatusDto, ArtifactsComment, ArtifactsCommentParams, ArtifactsGet, ArtifactsGetParams,
+    ArtifactsList, ArtifactsListParams, ArtifactsResolveComment, ArtifactsResolveCommentParams,
+    ArtifactsSetStatus, ArtifactsSetStatusParams, AutonomyLevel, CheckpointCreate,
+    CheckpointCreateParams, CheckpointDiff, CheckpointDiffParams, CheckpointList,
     CheckpointListParams, CheckpointSummary, ClientKind, CodeRepoMap, CodeRepoMapParams,
     ContentPart, DaemonDoctor, EmptyParams, EventsSubscribe, EventsSubscribeParams, GitCommit,
     GitCommitParams, GitDiff, GitDiffParams, GitStage, GitStageParams, GitStatus, GitStatusParams,
@@ -26,19 +31,22 @@ use axvel_protocol::methods::{
     HwSnapshot, LspDiagnostics, LspDiagnosticsParams, LspStatus, LspStatusParams, ModelDownload,
     ModelDownloadParams, ModelDownloads, ModelListInstalled, ModelListInstalledResult,
     ModelRecommend, ModelRecommendParams, ModelScanLocal, ModelScanLocalParams,
-    ModelScanLocalResult, PolicyGet, PolicyGetParams, PolicySet, PolicySetParams,
-    ProviderDiscoverLocal, ProviderEndpointDto, ProviderGetRouting, ProviderList, ProviderRemove,
-    ProviderRemoveParams, ProviderSetRouting, ProviderSetRoutingParams, ProviderSyncModels,
-    ProviderSyncModelsParams, ProviderSyncModelsResult, ProviderTest, ProviderTestParams,
-    ProviderTestResult, ProviderUpsert, ProviderUpsertParams, RewindScope, SessionCreate,
-    SessionCreateParams, SessionDiffResult, SessionGet, SessionGetParams, SessionList,
-    SessionListParams, SessionMessages, SessionMessagesParams, SessionMode, SessionPruneEmpty,
-    SessionPruneEmptyParams, SessionSummary, SessionUpdate, SessionUpdateParams, SideQuestionAsk,
-    SideQuestionAskParams, TerminalClose, TerminalCloseParams, TerminalCreate,
-    TerminalCreateParams, TerminalHistory, TerminalHistoryParams, TerminalList, TerminalResize,
-    TerminalResizeParams, TerminalWrite, TerminalWriteParams, TurnRewind, TurnRewindParams,
-    TurnSubmit, TurnSubmitParams, UsageSummary, UsageSummaryParams, WorkspaceListFiles,
-    WorkspaceListFilesParams, WorkspaceReadFile, WorkspaceReadFileParams,
+    ModelScanLocalResult, OrchestrationRunStatusDto, OrchestratorApprovePlan,
+    OrchestratorApprovePlanParams, OrchestratorGet, OrchestratorGetParams, OrchestratorList,
+    OrchestratorListParams, OrchestratorStart, OrchestratorStartParams, PolicyGet, PolicyGetParams,
+    PolicySet, PolicySetParams, ProviderDiscoverLocal, ProviderEndpointDto, ProviderGetRouting,
+    ProviderList, ProviderRemove, ProviderRemoveParams, ProviderSetRouting,
+    ProviderSetRoutingParams, ProviderSyncModels, ProviderSyncModelsParams,
+    ProviderSyncModelsResult, ProviderTest, ProviderTestParams, ProviderTestResult, ProviderUpsert,
+    ProviderUpsertParams, RewindScope, SessionCreate, SessionCreateParams, SessionDiffResult,
+    SessionGet, SessionGetParams, SessionList, SessionListParams, SessionMessages,
+    SessionMessagesParams, SessionMode, SessionPruneEmpty, SessionPruneEmptyParams, SessionSummary,
+    SessionUpdate, SessionUpdateParams, SideQuestionAsk, SideQuestionAskParams, TaskNodeStatusDto,
+    TerminalClose, TerminalCloseParams, TerminalCreate, TerminalCreateParams, TerminalHistory,
+    TerminalHistoryParams, TerminalList, TerminalResize, TerminalResizeParams, TerminalWrite,
+    TerminalWriteParams, TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams, UsageSummary,
+    UsageSummaryParams, WorkspaceListFiles, WorkspaceListFilesParams, WorkspaceReadFile,
+    WorkspaceReadFileParams,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde_json::json;
@@ -2150,6 +2158,320 @@ async fn dirty_worktree_force_delete_and_usage_summary_rpc_roundtrip() {
     assert_eq!(summary.by_model.len(), 1);
     assert_eq!(summary.by_model[0].model, "mock-usage-model");
     assert_eq!(summary.by_model[0].provider_id, "mock-usage");
+
+    drop(client);
+    service.shutdown().await;
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn e2e_orchestrator_plan_approval_execution_review_and_artifact_comments() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("axvel-home");
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(ws.join("src")).expect("mkdir ws");
+    fs::write(ws.join("src/lib.rs"), "pub fn val() -> i32 {\n    1\n}\n").expect("write lib.rs");
+
+    let plan_json = json!({
+        "title": "Multiply Value Plan",
+        "markdown": "# Multiply Value Plan\n\n1. Update `src/lib.rs` to return `42`.\n2. Run read-only review.\n",
+        "tasks": [
+            {
+                "id": "impl_val",
+                "title": "Update val() to return 42",
+                "description": "Edit src/lib.rs so val() returns 42.",
+                "role": "coder",
+                "deps": []
+            },
+            {
+                "id": "review_val",
+                "title": "Review updated val()",
+                "description": "Verify src/lib.rs returns 42 cleanly.",
+                "role": "reviewer",
+                "deps": ["impl_val"]
+            }
+        ]
+    });
+
+    let mock = Arc::new(MockProvider::new(
+        "mock-orch",
+        vec![
+            // 1. Planner emits structured DAG JSON.
+            ScriptedResponse::Events(vec![
+                ChatEvent::TextDelta(plan_json.to_string()),
+                ChatEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+            // 2. Coder calls edit_file.
+            ScriptedResponse::Events(vec![
+                ChatEvent::ToolCallDone {
+                    id: "tc_orch_edit".to_owned(),
+                    name: "edit_file".to_owned(),
+                    arguments: json!({
+                        "path": "src/lib.rs",
+                        "blocks": [{
+                            "search": "    1",
+                            "replace": "    42"
+                        }]
+                    }),
+                },
+                ChatEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]),
+            // 3. Coder finishes.
+            ScriptedResponse::Events(vec![
+                ChatEvent::TextDelta("Updated val() to return 42.".to_owned()),
+                ChatEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+            // 4. Reviewer emits review report.
+            ScriptedResponse::Events(vec![
+                ChatEvent::TextDelta(
+                    "STATUS: PASS\n\n# Review Report\n\n`src/lib.rs` now returns `42` cleanly."
+                        .to_owned(),
+                ),
+                ChatEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+        ],
+    ));
+
+    let router = Arc::new(ProviderRouter::new(RoutingPolicy::PreferLocal));
+    router.upsert(
+        EndpointConfig {
+            id: "mock-orch".to_owned(),
+            kind: EndpointKind::Mock,
+            base_url: None,
+            key_ref: None,
+            is_local: false,
+            default_model: Some("mock-orch-cloud".to_owned()),
+            models: vec!["mock-orch-cloud".to_owned()],
+        },
+        mock,
+    );
+
+    let paths = AxvelPaths::from_root(home);
+    let service = Arc::new(
+        DaemonService::new(
+            paths.clone(),
+            AxvelConfig::default(),
+            DaemonOptions {
+                router: Some(router),
+                secrets: Some(Arc::new(MemorySecretStore::new())),
+                policy: PolicyConfig {
+                    approve_policy: ApprovePolicy::Auto,
+                    rules: Vec::new(),
+                },
+                workspace: Some(ws.clone()),
+                socket_name: Some(format!("e2e-orch-{}", Ulid::generate())),
+                in_memory_store: false,
+            },
+        )
+        .await
+        .expect("daemon service"),
+    );
+
+    let token = AuthToken::generate();
+    let endpoint =
+        IpcEndpoint::from_runtime_dir(&paths.run_dir(), &format!("e2e-orch-{}", Ulid::generate()));
+    let (server, bound_ep, bound_tok) = service
+        .bind_ipc(Some(endpoint), Some(token))
+        .expect("bind ipc");
+    let shutdown = service.shutdown_token().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve(shutdown).await;
+    });
+
+    let (client, mut events) = IpcClient::connect(&bound_ep, &bound_tok, ClientKind::Desktop)
+        .await
+        .expect("connect ipc");
+
+    let session = client
+        .call::<SessionCreate>(SessionCreateParams {
+            workspace: ws.clone(),
+            mode: SessionMode::Orchestrate,
+            title: Some("Orchestrator E2E".to_owned()),
+            profile: None,
+        })
+        .await
+        .expect("create session");
+
+    client
+        .call::<EventsSubscribe>(EventsSubscribeParams {
+            since_seq: None,
+            session_id: Some(session.id.clone()),
+            topics: Vec::new(),
+        })
+        .await
+        .expect("subscribe");
+
+    let start_res = client
+        .call::<OrchestratorStart>(OrchestratorStartParams {
+            session_id: session.id.clone(),
+            workspace: ws.clone(),
+            goal: "Change val() to return 42 and review it".to_owned(),
+            auto_approve_plan: Some(false),
+            max_local_slots: Some(1),
+            max_cloud_slots: Some(3),
+        })
+        .await
+        .expect("orchestrator.start");
+    let run_id = start_res.run.id.clone();
+
+    // Wait until Planner completes and pauses at WaitingApproval.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_artifact_created = false;
+    loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for waiting_approval")
+            .expect("event stream closed");
+        if ev.topic == EventTopic::ArtifactCreated {
+            saw_artifact_created = true;
+        }
+        if ev.topic == EventTopic::OrchestratorRunUpdated {
+            let payload: OrchestratorRunUpdatedData =
+                serde_json::from_value(ev.data).expect("parse run_updated");
+            if payload.run.id == run_id
+                && payload.run.status == OrchestrationRunStatusDto::WaitingApproval
+            {
+                break;
+            }
+        }
+    }
+    assert!(saw_artifact_created, "expected artifact.created for plan");
+
+    let runs_list = client
+        .call::<OrchestratorList>(OrchestratorListParams {
+            session_id: Some(session.id.clone()),
+        })
+        .await
+        .expect("orchestrator.list");
+    assert_eq!(runs_list.runs.len(), 1);
+    let plan_art_id = runs_list.runs[0]
+        .plan_artifact_id
+        .clone()
+        .expect("plan_artifact_id");
+
+    let plan_doc = client
+        .call::<ArtifactsGet>(ArtifactsGetParams {
+            artifact_id: plan_art_id.clone(),
+            version: None,
+        })
+        .await
+        .expect("artifacts.get plan")
+        .artifact;
+    assert_eq!(plan_doc.kind, ArtifactKindDto::Plan);
+    assert_eq!(plan_doc.status, ArtifactStatusDto::PendingReview);
+    assert_eq!(plan_doc.version, 1);
+
+    // Approve plan and wait for Coder + Reviewer completion.
+    let approve_res = client
+        .call::<OrchestratorApprovePlan>(OrchestratorApprovePlanParams {
+            run_id: run_id.clone(),
+        })
+        .await
+        .expect("orchestrator.approve_plan");
+    assert_eq!(approve_res.run.status, OrchestrationRunStatusDto::Running);
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ev = tokio::time::timeout_at(deadline2, events.recv())
+            .await
+            .expect("timed out waiting for completed run")
+            .expect("event stream closed");
+        if ev.topic == EventTopic::OrchestratorRunUpdated {
+            let payload: OrchestratorRunUpdatedData =
+                serde_json::from_value(ev.data).expect("parse run_updated");
+            if payload.run.id == run_id
+                && payload.run.status == OrchestrationRunStatusDto::Completed
+            {
+                break;
+            }
+        }
+    }
+
+    let final_get = client
+        .call::<OrchestratorGet>(OrchestratorGetParams {
+            run_id: run_id.clone(),
+        })
+        .await
+        .expect("orchestrator.get");
+    assert_eq!(final_get.run.status, OrchestrationRunStatusDto::Completed);
+    assert!(
+        final_get
+            .nodes
+            .iter()
+            .all(|n| n.status == TaskNodeStatusDto::Completed)
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("src/lib.rs")).expect("read edited file"),
+        "pub fn val() -> i32 {\n    42\n}\n"
+    );
+
+    let listed_arts = client
+        .call::<ArtifactsList>(ArtifactsListParams {
+            session_id: None,
+            run_id: Some(run_id.clone()),
+        })
+        .await
+        .expect("artifacts.list")
+        .artifacts;
+    let review_art = listed_arts
+        .iter()
+        .find(|a| a.kind == ArtifactKindDto::ReviewReport)
+        .expect("review_report artifact must exist");
+
+    // Add inline comment, inspect, resolve, and update status.
+    let cmt = client
+        .call::<ArtifactsComment>(ArtifactsCommentParams {
+            artifact_id: review_art.artifact_id.clone(),
+            version: Some(1),
+            line_start: Some(1),
+            line_end: Some(2),
+            section: Some("Review Report".to_owned()),
+            author: Some("reviewer_ui".to_owned()),
+            body: "Looks solid and clean.".to_owned(),
+        })
+        .await
+        .expect("artifacts.comment")
+        .comment;
+    assert!(!cmt.resolved);
+
+    let got_before = client
+        .call::<ArtifactsGet>(ArtifactsGetParams {
+            artifact_id: review_art.artifact_id.clone(),
+            version: None,
+        })
+        .await
+        .expect("artifacts.get review")
+        .artifact;
+    assert_eq!(got_before.comments.len(), 1);
+    assert!(!got_before.comments[0].resolved);
+
+    let resolved = client
+        .call::<ArtifactsResolveComment>(ArtifactsResolveCommentParams {
+            comment_id: cmt.comment_id.clone(),
+            resolved: Some(true),
+        })
+        .await
+        .expect("artifacts.resolve_comment")
+        .comment;
+    assert!(resolved.resolved);
+
+    let status_res = client
+        .call::<ArtifactsSetStatus>(ArtifactsSetStatusParams {
+            artifact_id: review_art.artifact_id.clone(),
+            status: ArtifactStatusDto::Approved,
+        })
+        .await
+        .expect("artifacts.set_status")
+        .artifact;
+    assert_eq!(status_res.status, ArtifactStatusDto::Approved);
 
     drop(client);
     service.shutdown().await;

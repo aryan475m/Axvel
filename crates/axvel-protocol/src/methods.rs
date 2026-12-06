@@ -11,6 +11,7 @@ use crate::events::{DiagnosticItem, EventTopic};
 use crate::hw::HardwareSnapshot;
 use crate::ids::{ApprovalId, CheckpointId, ModelId, SessionId, TurnId, WorkspaceId};
 use crate::jsonrpc::RpcMethod;
+pub use crate::orchestrator::*;
 
 const fn default_true() -> bool {
     true
@@ -2528,6 +2529,9 @@ mod tests {
         let turn_usage_schema = schemars::schema_for!(TurnUsageDto);
         let usage_params_schema = schemars::schema_for!(UsageSummaryParams);
         let usage_result_schema = schemars::schema_for!(UsageSummaryResult);
+        let orch_start_schema = schemars::schema_for!(OrchestratorStartParams);
+        let orch_get_schema = schemars::schema_for!(OrchestratorGetResult);
+        let art_doc_schema = schemars::schema_for!(ArtifactDocumentDto);
 
         assert!(serde_json::to_value(&hello_schema).is_ok());
         assert!(serde_json::to_value(&hw_schema).is_ok());
@@ -2541,6 +2545,9 @@ mod tests {
         assert!(serde_json::to_value(&turn_usage_schema).is_ok());
         assert!(serde_json::to_value(&usage_params_schema).is_ok());
         assert!(serde_json::to_value(&usage_result_schema).is_ok());
+        assert!(serde_json::to_value(&orch_start_schema).is_ok());
+        assert!(serde_json::to_value(&orch_get_schema).is_ok());
+        assert!(serde_json::to_value(&art_doc_schema).is_ok());
     }
 
     #[test]
@@ -2564,6 +2571,24 @@ mod tests {
                 .parse::<EventTopic>()
                 .expect("parse session.updated"),
             EventTopic::SessionUpdated
+        );
+        assert_eq!(
+            "orchestrator.run_updated"
+                .parse::<EventTopic>()
+                .expect("parse orchestrator.run_updated"),
+            EventTopic::OrchestratorRunUpdated
+        );
+        assert_eq!(
+            "orchestrator.node_updated"
+                .parse::<EventTopic>()
+                .expect("parse orchestrator.node_updated"),
+            EventTopic::OrchestratorNodeUpdated
+        );
+        assert_eq!(
+            "artifact.created"
+                .parse::<EventTopic>()
+                .expect("parse artifact.created"),
+            EventTopic::ArtifactCreated
         );
         assert!("nonexistent.topic".parse::<EventTopic>().is_err());
     }

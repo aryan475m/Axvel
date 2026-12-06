@@ -16,7 +16,7 @@ pub use context::{
     TokenCalibrator, parse_and_validate_compaction,
 };
 pub use error::{AgentError, ToolError};
-pub use loop_runner::{AgentRunner, PreparedTurn};
+pub use loop_runner::{AgentRunner, PreparedTurn, SubagentTaskRequest, SubagentTaskResult};
 pub use mcp::{
     McpHost, McpServerConfig, McpServerStatus, McpToolPointer, McpToolSchema, McpTransport,
 };

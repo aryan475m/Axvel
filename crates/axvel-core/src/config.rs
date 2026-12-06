@@ -27,6 +27,8 @@ pub struct AxvelConfig {
     pub storage: StorageConfig,
     /// Language server pool & post-edit diagnostics settings.
     pub lsp: LspConfig,
+    /// Multi-agent orchestrator concurrency and role-to-model routing settings.
+    pub orchestrator: OrchestratorConfig,
 }
 
 /// Daemon process configuration.
@@ -194,6 +196,31 @@ impl Default for LspConfig {
             enabled: true,
             diagnostics_timeout_ms: 2_000,
             servers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Multi-agent orchestrator concurrency and role-to-model routing settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrchestratorConfig {
+    /// Maximum concurrent local inference slots (default 1 to avoid local RAM/VRAM thrashing).
+    pub max_local_slots: usize,
+    /// Maximum concurrent cloud inference slots (default 3).
+    pub max_cloud_slots: usize,
+    /// Default maximum debugger retry attempts per failed node (default 2).
+    pub default_max_retries: u32,
+    /// Optional role-to-model overrides (`"planner"`, `"coder"`, `"reviewer"`, `"debugger"` -> `"endpoint::model"` or `"model"`).
+    pub role_models: BTreeMap<String, String>,
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            max_local_slots: 1,
+            max_cloud_slots: 3,
+            default_max_retries: 2,
+            role_models: BTreeMap::new(),
         }
     }
 }

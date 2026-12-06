@@ -10,6 +10,9 @@ use serde_json::Value;
 
 use crate::error::ProtocolError;
 use crate::ids::{ApprovalId, CheckpointId, SessionId, ToolCallId, TurnId};
+use crate::orchestrator::{
+    ArtifactStatusDto, ArtifactSummaryDto, OrchestrationRunDto, SlotUtilizationDto, TaskNodeDto,
+};
 
 /// All daemon event topics emitted on the lossless event bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -47,12 +50,21 @@ pub enum EventTopic {
     /// A workspace/chat checkpoint was created.
     #[serde(rename = "checkpoint.created")]
     CheckpointCreated,
+    /// A versioned artifact was created.
+    #[serde(rename = "artifact.created")]
+    ArtifactCreated,
     /// An artifact was created or updated.
     #[serde(rename = "artifact.updated")]
     ArtifactUpdated,
     /// An orchestrator task changed state.
     #[serde(rename = "task.updated")]
     TaskUpdated,
+    /// An orchestration run changed state.
+    #[serde(rename = "orchestrator.run_updated")]
+    OrchestratorRunUpdated,
+    /// An orchestration task node changed state.
+    #[serde(rename = "orchestrator.node_updated")]
+    OrchestratorNodeUpdated,
     /// Live hardware utilization sample.
     #[serde(rename = "hw.telemetry")]
     HwTelemetry,
@@ -95,8 +107,11 @@ impl EventTopic {
             Self::ContextUsage => "context.usage",
             Self::CompactionCompleted => "compaction.completed",
             Self::CheckpointCreated => "checkpoint.created",
+            Self::ArtifactCreated => "artifact.created",
             Self::ArtifactUpdated => "artifact.updated",
             Self::TaskUpdated => "task.updated",
+            Self::OrchestratorRunUpdated => "orchestrator.run_updated",
+            Self::OrchestratorNodeUpdated => "orchestrator.node_updated",
             Self::HwTelemetry => "hw.telemetry",
             Self::DownloadProgress => "download.progress",
             Self::RuntimeState => "runtime.state",
@@ -131,8 +146,11 @@ impl FromStr for EventTopic {
             "context.usage" => Ok(Self::ContextUsage),
             "compaction.completed" => Ok(Self::CompactionCompleted),
             "checkpoint.created" => Ok(Self::CheckpointCreated),
+            "artifact.created" => Ok(Self::ArtifactCreated),
             "artifact.updated" => Ok(Self::ArtifactUpdated),
             "task.updated" => Ok(Self::TaskUpdated),
+            "orchestrator.run_updated" => Ok(Self::OrchestratorRunUpdated),
+            "orchestrator.node_updated" => Ok(Self::OrchestratorNodeUpdated),
             "hw.telemetry" => Ok(Self::HwTelemetry),
             "download.progress" => Ok(Self::DownloadProgress),
             "runtime.state" => Ok(Self::RuntimeState),
@@ -307,6 +325,13 @@ pub struct TaskUpdatedData {
     pub title: String,
 }
 
+/// Payload for `artifact.created`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ArtifactCreatedData {
+    /// Summary of the newly created artifact.
+    pub artifact: ArtifactSummaryDto,
+}
+
 /// Payload for `artifact.updated`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ArtifactUpdatedData {
@@ -318,6 +343,43 @@ pub struct ArtifactUpdatedData {
     pub title: String,
     /// Artifact content body.
     pub body: String,
+    /// Optional owning orchestration run identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Optional owning task node identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    /// Latest version number when backed by `axvel-artifacts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// Current artifact review status when backed by `axvel-artifacts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ArtifactStatusDto>,
+    /// BLAKE3 digest of the latest version when backed by `axvel-artifacts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_hash: Option<String>,
+}
+
+/// Payload for `orchestrator.run_updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OrchestratorRunUpdatedData {
+    /// Updated orchestration run.
+    pub run: OrchestrationRunDto,
+    /// Live global inference slot utilization.
+    pub slots: SlotUtilizationDto,
+}
+
+/// Payload for `orchestrator.node_updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OrchestratorNodeUpdatedData {
+    /// Owning run identifier.
+    pub run_id: String,
+    /// Owning session identifier.
+    pub session_id: String,
+    /// Updated task node.
+    pub node: TaskNodeDto,
+    /// Live global inference slot utilization.
+    pub slots: SlotUtilizationDto,
 }
 
 /// Payload for `turn.started`.

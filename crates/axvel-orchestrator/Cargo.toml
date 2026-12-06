@@ -1,0 +1,32 @@
+[package]
+name = "axvel-orchestrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axvel-agent.workspace = true
+axvel-artifacts.workspace = true
+axvel-code.workspace = true
+axvel-core.workspace = true
+axvel-inference.workspace = true
+axvel-protocol.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

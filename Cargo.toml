@@ -12,6 +12,7 @@ rust-version = "1.100"
 anyhow = "1.0"
 async-trait = "0.1"
 axvel-agent = { path = "crates/axvel-agent" }
+axvel-artifacts = { path = "crates/axvel-artifacts" }
 axvel-code = { path = "crates/axvel-code" }
 axvel-core = { path = "crates/axvel-core" }
 axvel-daemon = { path = "crates/axvel-daemon" }
@@ -20,6 +21,7 @@ axvel-hooks = { path = "crates/axvel-hooks" }
 axvel-inference = { path = "crates/axvel-inference" }
 axvel-ipc = { path = "crates/axvel-ipc" }
 axvel-lsp = { path = "crates/axvel-lsp" }
+axvel-orchestrator = { path = "crates/axvel-orchestrator" }
 axvel-protocol = { path = "crates/axvel-protocol" }
 base64 = "0.22"
 blake3 = "1.8"
