@@ -67,8 +67,9 @@ use axvel_protocol::methods::{
     TerminalCreateParams, TerminalCreateResult, TerminalHistory, TerminalHistoryParams,
     TerminalHistoryResult, TerminalList, TerminalListResult, TerminalResize, TerminalResizeParams,
     TerminalSessionDto, TerminalWrite, TerminalWriteParams, TurnCancel, TurnCancelParams,
-    TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams, TurnSubmitResult,
-    WorkspaceListFiles, WorkspaceListFilesParams, WorkspaceReadFile, WorkspaceReadFileParams,
+    TurnRewind, TurnRewindParams, TurnSubmit, TurnSubmitParams, TurnSubmitResult, UsageSummary,
+    UsageSummaryParams, WorkspaceListFiles, WorkspaceListFilesParams, WorkspaceReadFile,
+    WorkspaceReadFileParams,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures_util::{FutureExt, StreamExt};
@@ -339,6 +340,10 @@ impl DaemonRpcHandler {
             },
             HooksList::METHOD => match parse_params_default::<HooksListParams>(params) {
                 Ok(p) => self.handle_hooks_list(p),
+                Err(e) => Err(e),
+            },
+            UsageSummary::METHOD => match parse_params_default::<UsageSummaryParams>(params) {
+                Ok(p) => self.handle_usage_summary(p).await,
                 Err(e) => Err(e),
             },
             other => Err(JsonRpcError::new(
@@ -1800,9 +1805,14 @@ impl DaemonRpcHandler {
         &self,
         params: GitWorktreeRemoveParams,
     ) -> Result<Value, JsonRpcError> {
-        git_worktree_remove(&params.workspace, &params.worktree_path, params.force)
-            .await
-            .map_err(internal_err)?;
+        git_worktree_remove(
+            &params.workspace,
+            &params.worktree_path,
+            params.force,
+            params.delete_branch,
+        )
+        .await
+        .map_err(daemon_to_rpc)?;
         ok_json(AckResult { ok: true })
     }
 
@@ -2327,6 +2337,19 @@ impl DaemonRpcHandler {
             .list_hooks(params.workspace.as_deref())
             .map_err(internal_err)?;
         ok_json(HooksListResult { hooks })
+    }
+
+    async fn handle_usage_summary(
+        &self,
+        params: UsageSummaryParams,
+    ) -> Result<Value, JsonRpcError> {
+        let summary = self
+            .service
+            .store()
+            .usage_summary(params.session_id.as_ref(), params.days)
+            .await
+            .map_err(core_to_rpc)?;
+        ok_json(summary)
     }
 }
 

@@ -24,7 +24,7 @@ use axvel_protocol::events::{
 use axvel_protocol::ids::{CheckpointId, SessionId, ToolCallId};
 use axvel_protocol::methods::{
     ApprovalDecision, ApprovalRespondParams, ApprovalScope, ContentPart, RewindScope,
-    SessionDiffResult, SessionMode, SessionSummary,
+    SessionDiffResult, SessionMode, SessionSummary, TurnUsageDto,
 };
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -654,7 +654,11 @@ impl AgentRunner {
 
         let max_steps = self.context_cfg.max_steps_per_turn.max(1);
         let max_self_heal_retries = self.context_cfg.max_self_heal_retries;
-        let mut last_usage: Option<TokenUsage> = None;
+        let mut acc_prompt = 0_u64;
+        let mut acc_completion = 0_u64;
+        let mut acc_cached = 0_u64;
+        let mut last_model: Option<String>;
+        let mut last_provider_id: Option<String>;
         let mut repair_attempts = 0_usize;
         let mut consecutive_error_edits = 0_usize;
 
@@ -678,6 +682,9 @@ impl AgentRunner {
                 .or_else(|_| self.router.select_with_model(role_hint))
                 .or_else(|_| self.router.select_with_model(None))?;
 
+            last_model = Some(model.clone());
+            last_provider_id = Some(provider.id().to_owned());
+
             let req = rt.context.build_request(&model, None, 4096, 0.2);
             let stream_out = self
                 .stream_model_step(provider.as_ref(), &req, &session.id, &prepared.cancel)
@@ -685,7 +692,9 @@ impl AgentRunner {
 
             if let Some(ref usage) = stream_out.usage {
                 rt.context.observe_prompt_usage(&req, usage.prompt_tokens);
-                last_usage = Some(usage.clone());
+                acc_prompt = acc_prompt.saturating_add(u64::from(usage.prompt_tokens));
+                acc_completion = acc_completion.saturating_add(u64::from(usage.completion_tokens));
+                acc_cached = acc_cached.saturating_add(u64::from(usage.cached_prompt_tokens));
             }
 
             let budget = rt.context.usage();
@@ -883,7 +892,17 @@ impl AgentRunner {
                         .await;
                 }
 
-                let usage_val = last_usage.as_ref().map(serde_json::to_value).transpose()?;
+                let usage_dto = TurnUsageDto {
+                    prompt_tokens: acc_prompt,
+                    input_tokens: acc_prompt,
+                    completion_tokens: acc_completion,
+                    output_tokens: acc_completion,
+                    cached_tokens: acc_cached,
+                    total_tokens: acc_prompt.saturating_add(acc_completion),
+                    model: last_model.clone(),
+                    provider_id: last_provider_id.clone(),
+                };
+                let usage_val = Some(serde_json::to_value(&usage_dto)?);
                 let completed = self
                     .store
                     .complete_turn(&prepared.turn.id, "completed", usage_val.clone())
@@ -982,8 +1001,17 @@ impl AgentRunner {
                                     .await;
                             }
 
-                            let usage_val =
-                                last_usage.as_ref().map(serde_json::to_value).transpose()?;
+                            let usage_dto = TurnUsageDto {
+                                prompt_tokens: acc_prompt,
+                                input_tokens: acc_prompt,
+                                completion_tokens: acc_completion,
+                                output_tokens: acc_completion,
+                                cached_tokens: acc_cached,
+                                total_tokens: acc_prompt.saturating_add(acc_completion),
+                                model: last_model.clone(),
+                                provider_id: last_provider_id.clone(),
+                            };
+                            let usage_val = Some(serde_json::to_value(&usage_dto)?);
                             let completed = self
                                 .store
                                 .complete_turn(&prepared.turn.id, "completed", usage_val.clone())

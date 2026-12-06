@@ -2,6 +2,7 @@
 
 pub mod migrations;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -9,8 +10,11 @@ use axvel_protocol::events::{EventEnvelope, EventTopic};
 use axvel_protocol::ids::{
     ApprovalId, CheckpointId, MessageId, ModelId, SessionId, ToolCallId, TurnId, WorkspaceId,
 };
-use axvel_protocol::methods::{SessionMode, SessionSummary};
-use chrono::{DateTime, Utc};
+use axvel_protocol::methods::{
+    ModelUsageBreakdownDto, SessionMode, SessionSummary, SessionUsageSummaryDto, TurnUsageItemDto,
+    UsageSummaryResult, UsageTotalsDto,
+};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -293,6 +297,11 @@ enum DbCmd {
         session_id: SessionId,
         reply: oneshot::Sender<Result<Vec<TurnRecord>, CoreError>>,
     },
+    UsageSummary {
+        session_id: Option<SessionId>,
+        days: u32,
+        reply: oneshot::Sender<Result<UsageSummaryResult, CoreError>>,
+    },
     AppendMessage {
         session_id: SessionId,
         turn_id: Option<TurnId>,
@@ -563,6 +572,14 @@ impl Store {
                         }
                         DbCmd::ListTurns { session_id, reply } => {
                             let _ = reply.send(list_turns(&conn, &session_id));
+                        }
+                        DbCmd::UsageSummary {
+                            session_id,
+                            days,
+                            reply,
+                        } => {
+                            let _ =
+                                reply.send(query_usage_summary(&conn, session_id.as_ref(), days));
                         }
                         DbCmd::AppendMessage {
                             session_id,
@@ -938,6 +955,22 @@ impl Store {
         let session_id = session_id.clone();
         self.call(|reply| DbCmd::ListTurns { session_id, reply })
             .await
+    }
+
+    /// Aggregate token usage across the optional active `session_id` and global/workspace turns.
+    pub async fn usage_summary(
+        &self,
+        session_id: Option<&SessionId>,
+        days: Option<u32>,
+    ) -> Result<UsageSummaryResult, CoreError> {
+        let session_id = session_id.cloned();
+        let days = days.unwrap_or(7).max(1);
+        self.call(|reply| DbCmd::UsageSummary {
+            session_id,
+            days,
+            reply,
+        })
+        .await
     }
 
     /// Append a message row to `session_id`, assigning the next monotonic `seq`.
@@ -1695,6 +1728,257 @@ fn list_turns(conn: &Connection, session_id: &SessionId) -> Result<Vec<TurnRecor
         out.push(item??);
     }
     Ok(out)
+}
+
+#[derive(Default)]
+struct UsageAccumulator {
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    total_tokens: u64,
+    turn_count: u64,
+}
+
+impl UsageAccumulator {
+    fn add(&mut self, input: u64, output: u64, cached: u64, total: u64) {
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.output_tokens = self.output_tokens.saturating_add(output);
+        self.cached_tokens = self.cached_tokens.saturating_add(cached);
+        self.total_tokens = self.total_tokens.saturating_add(total);
+        self.turn_count = self.turn_count.saturating_add(1);
+    }
+
+    fn into_totals(self) -> UsageTotalsDto {
+        UsageTotalsDto {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_tokens: self.cached_tokens,
+            total_tokens: self.total_tokens,
+            cache_hit_pct: compute_cache_hit_pct(self.input_tokens, self.cached_tokens),
+            turn_count: self.turn_count,
+        }
+    }
+}
+
+fn compute_cache_hit_pct(input_tokens: u64, cached_tokens: u64) -> f64 {
+    if input_tokens == 0 {
+        0.0
+    } else {
+        ((cached_tokens as f64 / input_tokens as f64) * 100.0).clamp(0.0, 100.0)
+    }
+}
+
+struct ParsedTurnUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    total_tokens: u64,
+    model: Option<String>,
+    provider_id: Option<String>,
+}
+
+fn parse_turn_usage(usage_json: Option<&Value>) -> ParsedTurnUsage {
+    let Some(val) = usage_json else {
+        return ParsedTurnUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            total_tokens: 0,
+            model: None,
+            provider_id: None,
+        };
+    };
+
+    let read_u64 = |keys: &[&str]| -> u64 {
+        for key in keys {
+            if let Some(n) = val.get(*key).and_then(Value::as_u64) {
+                return n;
+            }
+        }
+        0
+    };
+    let read_str = |key: &str| -> Option<String> {
+        val.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+
+    let input_tokens = read_u64(&["input_tokens", "prompt_tokens"]);
+    let output_tokens = read_u64(&["output_tokens", "completion_tokens"]);
+    let cached_tokens = read_u64(&["cached_tokens", "cached_prompt_tokens"]);
+    let raw_total = read_u64(&["total_tokens"]);
+    let computed_total = input_tokens.saturating_add(output_tokens);
+    let total_tokens = if raw_total > 0 {
+        raw_total
+    } else {
+        computed_total
+    };
+
+    ParsedTurnUsage {
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        total_tokens,
+        model: read_str("model"),
+        provider_id: read_str("provider_id"),
+    }
+}
+
+fn query_usage_summary(
+    conn: &Connection,
+    session_id: Option<&SessionId>,
+    days: u32,
+) -> Result<UsageSummaryResult, CoreError> {
+    let now = Utc::now();
+    let today_start = now.date_naive().and_hms_opt(0, 0, 0).map_or(now, |dt| {
+        DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc)
+    });
+    let window_days = days.max(1);
+    let window_start = now - Duration::days(i64::from(window_days));
+
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, idx, status, usage_json, started_at, ended_at
+         FROM turns
+         WHERE status = 'completed' OR usage_json IS NOT NULL
+         ORDER BY started_at ASC, idx ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let id_raw: String = r.get(0)?;
+        let sid_raw: String = r.get(1)?;
+        let idx: i64 = r.get(2)?;
+        let status: String = r.get(3)?;
+        let usage_raw: Option<String> = r.get(4)?;
+        let started_raw: String = r.get(5)?;
+        let ended_raw: Option<String> = r.get(6)?;
+        Ok((
+            id_raw,
+            sid_raw,
+            idx,
+            status,
+            usage_raw,
+            started_raw,
+            ended_raw,
+        ))
+    })?;
+
+    let mut today_acc = UsageAccumulator::default();
+    let mut window_acc = UsageAccumulator::default();
+    let mut all_acc = UsageAccumulator::default();
+    let mut session_acc = UsageAccumulator::default();
+    let mut session_turns: Vec<TurnUsageItemDto> = Vec::new();
+    let mut model_map: BTreeMap<(String, String), UsageAccumulator> = BTreeMap::new();
+
+    for item in rows {
+        let (id_raw, sid_raw, idx_i64, status, usage_raw, started_raw, ended_raw) = item?;
+        let turn_id: TurnId = id_raw.parse()?;
+        let row_session_id: SessionId = sid_raw.parse()?;
+        let idx = u32::try_from(idx_i64.max(0)).unwrap_or(0);
+        let usage_val: Option<Value> =
+            usage_raw.as_deref().map(serde_json::from_str).transpose()?;
+        let started_at = parse_ts(&started_raw)?;
+        let ended_at = ended_raw.as_deref().map(parse_ts).transpose()?;
+        let effective_ts = ended_at.unwrap_or(started_at);
+
+        let parsed = parse_turn_usage(usage_val.as_ref());
+
+        all_acc.add(
+            parsed.input_tokens,
+            parsed.output_tokens,
+            parsed.cached_tokens,
+            parsed.total_tokens,
+        );
+        if effective_ts >= window_start {
+            window_acc.add(
+                parsed.input_tokens,
+                parsed.output_tokens,
+                parsed.cached_tokens,
+                parsed.total_tokens,
+            );
+        }
+        if effective_ts >= today_start {
+            today_acc.add(
+                parsed.input_tokens,
+                parsed.output_tokens,
+                parsed.cached_tokens,
+                parsed.total_tokens,
+            );
+        }
+
+        let model_key = (
+            parsed
+                .provider_id
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned()),
+            parsed.model.clone().unwrap_or_else(|| "unknown".to_owned()),
+        );
+        model_map.entry(model_key).or_default().add(
+            parsed.input_tokens,
+            parsed.output_tokens,
+            parsed.cached_tokens,
+            parsed.total_tokens,
+        );
+
+        if session_id.is_some_and(|target| target == &row_session_id) {
+            session_acc.add(
+                parsed.input_tokens,
+                parsed.output_tokens,
+                parsed.cached_tokens,
+                parsed.total_tokens,
+            );
+            session_turns.push(TurnUsageItemDto {
+                turn_id,
+                idx,
+                status,
+                input_tokens: parsed.input_tokens,
+                output_tokens: parsed.output_tokens,
+                cached_tokens: parsed.cached_tokens,
+                total_tokens: parsed.total_tokens,
+                model: parsed.model,
+                provider_id: parsed.provider_id,
+                started_at,
+                ended_at,
+            });
+        }
+    }
+
+    session_turns.sort_by_key(|t| t.idx);
+
+    let mut by_model: Vec<ModelUsageBreakdownDto> = model_map
+        .into_iter()
+        .map(|((provider_id, model), acc)| ModelUsageBreakdownDto {
+            model,
+            provider_id,
+            input_tokens: acc.input_tokens,
+            output_tokens: acc.output_tokens,
+            cached_tokens: acc.cached_tokens,
+            total_tokens: acc.total_tokens,
+            cache_hit_pct: compute_cache_hit_pct(acc.input_tokens, acc.cached_tokens),
+            turns: acc.turn_count,
+        })
+        .collect();
+    by_model.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| b.turns.cmp(&a.turns))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+
+    let session = session_id.map(|sid| SessionUsageSummaryDto {
+        session_id: sid.clone(),
+        totals: session_acc.into_totals(),
+        turns: session_turns,
+    });
+
+    Ok(UsageSummaryResult {
+        session,
+        today: today_acc.into_totals(),
+        last_7_days: window_acc.into_totals(),
+        all_time: all_acc.into_totals(),
+        days: window_days,
+        by_model,
+    })
 }
 
 fn row_to_turn_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TurnRecord, CoreError>> {

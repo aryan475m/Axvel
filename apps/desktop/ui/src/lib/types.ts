@@ -101,6 +101,74 @@ export interface TurnCompletedData {
   usage?: unknown;
 }
 
+export interface TurnUsageDto {
+  prompt_tokens: number;
+  input_tokens: number;
+  completion_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  model?: string | null;
+  provider_id?: string | null;
+}
+
+export interface UsageTotalsDto {
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  cache_hit_pct: number;
+  turn_count: number;
+}
+
+export interface TurnUsageItemDto {
+  turn_id: string;
+  idx: number;
+  status: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  model?: string | null;
+  provider_id?: string | null;
+  started_at: string;
+  ended_at?: string | null;
+}
+
+export interface SessionUsageSummaryDto {
+  session_id: string;
+  totals: UsageTotalsDto;
+  turns: TurnUsageItemDto[];
+}
+
+export interface ModelUsageBreakdownDto {
+  model: string;
+  provider_id: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  cache_hit_pct: number;
+  turns: number;
+}
+
+export interface UsageSummaryResult {
+  session?: SessionUsageSummaryDto | null;
+  today: UsageTotalsDto;
+  last_7_days: UsageTotalsDto;
+  all_time: UsageTotalsDto;
+  days: number;
+  by_model: ModelUsageBreakdownDto[];
+}
+
+export interface ModelOption {
+  spec: string;
+  label: string;
+  providerId: string;
+  isLocal: boolean;
+  providerKind: string;
+}
+
 export interface TurnFailedData {
   turn_id: string;
   error: string;
@@ -674,6 +742,7 @@ export type SettingsTab =
   | "general"
   | "models"
   | "providers"
+  | "usage"
   | "permissions"
   | "hooks_lsp"
   | "appearance"

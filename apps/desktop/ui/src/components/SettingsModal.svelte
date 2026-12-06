@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatCompactTokens, formatExactTokens } from "../lib/format";
   import { store } from "../lib/store.svelte";
   import type { SettingsTab } from "../lib/types";
   import ModelsRuntimePanel from "./ModelsRuntimePanel.svelte";
@@ -8,6 +9,7 @@
     { id: "general", label: "General" },
     { id: "models", label: "Models & Runtime" },
     { id: "providers", label: "Providers & Keys" },
+    { id: "usage", label: "Usage" },
     { id: "permissions", label: "Permissions" },
     { id: "hooks_lsp", label: "Hooks & LSP" },
     { id: "appearance", label: "Appearance" },
@@ -18,6 +20,8 @@
     store.settingsTab = id;
     if (id === "hooks_lsp") {
       void store.refreshLspAndHooks();
+    } else if (id === "usage") {
+      void store.refreshUsageSummary();
     }
   }
 
@@ -166,6 +170,112 @@
           <ModelsRuntimePanel />
         {:else if store.settingsTab === "providers"}
           <ProvidersPanel />
+        {:else if store.settingsTab === "usage"}
+          {@const summary = store.usageSummary}
+          <div class="usage-cards">
+            <div class="usage-card">
+              <div class="usage-card-label">Today</div>
+              <div
+                class="usage-card-val mono"
+                title={summary ? `${formatExactTokens(summary.today.total_tokens)} tokens` : "0 tokens"}
+              >
+                {formatCompactTokens(summary?.today.total_tokens ?? 0)}
+              </div>
+              <div class="usage-card-sub mono">
+                {formatCompactTokens(summary?.today.input_tokens ?? 0)} in · {formatCompactTokens(summary?.today.output_tokens ?? 0)} out
+              </div>
+              <div class="usage-card-meta mono">
+                {summary?.today.turn_count ?? 0} {(summary?.today.turn_count ?? 0) === 1 ? "turn" : "turns"} · {Math.round(summary?.today.cache_hit_pct ?? 0)}% cache
+              </div>
+            </div>
+
+            <div class="usage-card">
+              <div class="usage-card-label">Last {summary?.days ?? 7} Days</div>
+              <div
+                class="usage-card-val mono"
+                title={summary ? `${formatExactTokens(summary.last_7_days.total_tokens)} tokens` : "0 tokens"}
+              >
+                {formatCompactTokens(summary?.last_7_days.total_tokens ?? 0)}
+              </div>
+              <div class="usage-card-sub mono">
+                {formatCompactTokens(summary?.last_7_days.input_tokens ?? 0)} in · {formatCompactTokens(summary?.last_7_days.output_tokens ?? 0)} out
+              </div>
+              <div class="usage-card-meta mono">
+                {summary?.last_7_days.turn_count ?? 0} {(summary?.last_7_days.turn_count ?? 0) === 1 ? "turn" : "turns"} · {Math.round(summary?.last_7_days.cache_hit_pct ?? 0)}% cache
+              </div>
+            </div>
+
+            <div class="usage-card">
+              <div class="usage-card-label">All Time</div>
+              <div
+                class="usage-card-val mono"
+                title={summary ? `${formatExactTokens(summary.all_time.total_tokens)} tokens` : "0 tokens"}
+              >
+                {formatCompactTokens(summary?.all_time.total_tokens ?? 0)}
+              </div>
+              <div class="usage-card-sub mono">
+                {formatCompactTokens(summary?.all_time.input_tokens ?? 0)} in · {formatCompactTokens(summary?.all_time.output_tokens ?? 0)} out
+              </div>
+              <div class="usage-card-meta mono">
+                {summary?.all_time.turn_count ?? 0} {(summary?.all_time.turn_count ?? 0) === 1 ? "turn" : "turns"} · {Math.round(summary?.all_time.cache_hit_pct ?? 0)}% cache
+              </div>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="group-head">
+              <div class="group-title">Usage by Model / Provider</div>
+              <button
+                type="button"
+                class="link-btn"
+                disabled={!store.connection.connected || store.usageLoading}
+                onclick={() => void store.refreshUsageSummary()}
+              >
+                {store.usageLoading ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
+            {#if !summary || summary.by_model.length === 0}
+              <div class="placeholder-row">No completed turns with token usage recorded yet.</div>
+            {:else}
+              <div class="usage-table-wrap">
+                <table class="usage-table">
+                  <thead>
+                    <tr>
+                      <th>Model / Provider</th>
+                      <th class="num">Input</th>
+                      <th class="num">Output</th>
+                      <th class="num">Cached</th>
+                      <th class="num">Total</th>
+                      <th class="num">Turns</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each summary.by_model as row (`${row.provider_id}::${row.model}`)}
+                      <tr>
+                        <td>
+                          <div class="usage-model mono">{row.model}</div>
+                          <div class="usage-prov mono">{row.provider_id}</div>
+                        </td>
+                        <td class="num mono" title={formatExactTokens(row.input_tokens)}>
+                          {formatCompactTokens(row.input_tokens)}
+                        </td>
+                        <td class="num mono" title={formatExactTokens(row.output_tokens)}>
+                          {formatCompactTokens(row.output_tokens)}
+                        </td>
+                        <td class="num mono" title={`${formatExactTokens(row.cached_tokens)} cached (${Math.round(row.cache_hit_pct)}%)`}>
+                          {formatCompactTokens(row.cached_tokens)}
+                        </td>
+                        <td class="num mono total-col" title={formatExactTokens(row.total_tokens)}>
+                          {formatCompactTokens(row.total_tokens)}
+                        </td>
+                        <td class="num mono">{row.turns}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
+          </div>
         {:else if store.settingsTab === "permissions"}
           <div class="group">
             <div class="group-title">Autonomy &amp; Tool Approvals</div>
@@ -703,6 +813,98 @@
   .status-tag.muted {
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+  }
+
+  .usage-cards {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .usage-card {
+    padding: 12px 14px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-context-bar);
+    border-radius: var(--radius-md);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .usage-card-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    letter-spacing: 0.03em;
+  }
+
+  .usage-card-val {
+    font-size: 20px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.2;
+  }
+
+  .usage-card-sub {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .usage-card-meta {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .usage-table-wrap {
+    overflow-x: auto;
+  }
+
+  .usage-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+
+  .usage-table th {
+    padding: 8px 14px;
+    text-align: left;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-chrome);
+  }
+
+  .usage-table td {
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    vertical-align: middle;
+  }
+
+  .usage-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+
+  .usage-table th.num,
+  .usage-table td.num {
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .usage-table td.total-col {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .usage-model {
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .usage-prov {
+    font-size: 10.5px;
     color: var(--text-muted);
   }
 </style>

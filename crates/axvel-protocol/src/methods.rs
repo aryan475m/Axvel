@@ -1630,6 +1630,9 @@ pub struct GitWorktreeRemoveParams {
     /// Force removal even with uncommitted modifications.
     #[serde(default)]
     pub force: bool,
+    /// Also delete the associated non-default scratch branch (`git branch -D`) after removal.
+    #[serde(default)]
+    pub delete_branch: bool,
 }
 
 impl RpcMethod for GitWorktreeRemove {
@@ -2356,6 +2359,156 @@ impl RpcMethod for HooksList {
     type Result = HooksListResult;
 }
 
+// ---------------------------------------------------------------------------
+// usage.*
+// ---------------------------------------------------------------------------
+
+/// Normalized token usage summary persisted in `turns.usage_json` and emitted on `turn.completed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnUsageDto {
+    /// Prompt / input tokens processed across the turn.
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    /// Normalized input tokens processed across the turn.
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// Completion / output tokens generated across the turn.
+    #[serde(default)]
+    pub completion_tokens: u64,
+    /// Normalized output tokens generated across the turn.
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Prompt tokens served from KV or provider prompt cache.
+    #[serde(default)]
+    pub cached_tokens: u64,
+    /// Combined input + output tokens across the turn.
+    #[serde(default)]
+    pub total_tokens: u64,
+    /// Model identifier that served the turn, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Provider endpoint identifier that served the turn, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+}
+
+/// `usage.summary` RPC method.
+pub struct UsageSummary;
+
+/// Parameters for `usage.summary`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageSummaryParams {
+    /// Optional session identifier for session-scoped totals and per-turn breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// Lookback window in days for recent totals (defaults to `7`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+}
+
+/// Aggregated token counters for a time window or session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageTotalsDto {
+    /// Total input / prompt tokens.
+    pub input_tokens: u64,
+    /// Total output / completion tokens.
+    pub output_tokens: u64,
+    /// Total cached prompt tokens.
+    pub cached_tokens: u64,
+    /// Combined input + output tokens.
+    pub total_tokens: u64,
+    /// Cache hit percentage (`0.0..=100.0`).
+    pub cache_hit_pct: f64,
+    /// Number of completed or usage-bearing turns included.
+    pub turn_count: u64,
+}
+
+/// Per-turn token usage entry inside a session usage summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnUsageItemDto {
+    /// Turn identifier.
+    pub turn_id: TurnId,
+    /// 1-based monotonic turn index within the session.
+    pub idx: u32,
+    /// Turn lifecycle status.
+    pub status: String,
+    /// Input / prompt tokens for this turn.
+    pub input_tokens: u64,
+    /// Output / completion tokens for this turn.
+    pub output_tokens: u64,
+    /// Cached prompt tokens for this turn.
+    pub cached_tokens: u64,
+    /// Total tokens (`input_tokens + output_tokens`) for this turn.
+    pub total_tokens: u64,
+    /// Model identifier used for this turn, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Provider endpoint identifier used for this turn, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    /// Turn start timestamp.
+    pub started_at: DateTime<Utc>,
+    /// Turn completion timestamp, if ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// Session-scoped token usage totals and per-turn breakdown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionUsageSummaryDto {
+    /// Target session identifier.
+    pub session_id: SessionId,
+    /// Aggregated totals across turns in this session.
+    pub totals: UsageTotalsDto,
+    /// Ordered per-turn usage breakdown.
+    pub turns: Vec<TurnUsageItemDto>,
+}
+
+/// Cumulative token usage breakdown grouped by model and provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelUsageBreakdownDto {
+    /// Model identifier (or `"unknown"` if unrecorded).
+    pub model: String,
+    /// Provider endpoint identifier (or `"unknown"` if unrecorded).
+    pub provider_id: String,
+    /// Total input tokens attributed to this model/provider.
+    pub input_tokens: u64,
+    /// Total output tokens attributed to this model/provider.
+    pub output_tokens: u64,
+    /// Total cached prompt tokens attributed to this model/provider.
+    pub cached_tokens: u64,
+    /// Total combined tokens attributed to this model/provider.
+    pub total_tokens: u64,
+    /// Cache hit percentage (`0.0..=100.0`).
+    pub cache_hit_pct: f64,
+    /// Number of turns attributed to this model/provider.
+    pub turns: u64,
+}
+
+/// Result of `usage.summary`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageSummaryResult {
+    /// Active/requested session usage summary, when `session_id` was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionUsageSummaryDto>,
+    /// Totals for the current UTC day.
+    pub today: UsageTotalsDto,
+    /// Totals across the configured lookback window (`days`, default 7).
+    pub last_7_days: UsageTotalsDto,
+    /// All-time workspace/global totals.
+    pub all_time: UsageTotalsDto,
+    /// Effective lookback window in days.
+    pub days: u32,
+    /// All-time breakdown grouped by model and provider.
+    pub by_model: Vec<ModelUsageBreakdownDto>,
+}
+
+impl RpcMethod for UsageSummary {
+    const METHOD: &'static str = "usage.summary";
+    type Params = UsageSummaryParams;
+    type Result = UsageSummaryResult;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2371,6 +2524,10 @@ mod tests {
         let lsp_status_schema = schemars::schema_for!(LspStatusResult);
         let lsp_diag_schema = schemars::schema_for!(LspDiagnosticsResult);
         let hooks_list_schema = schemars::schema_for!(HooksListResult);
+        let wt_remove_schema = schemars::schema_for!(GitWorktreeRemoveParams);
+        let turn_usage_schema = schemars::schema_for!(TurnUsageDto);
+        let usage_params_schema = schemars::schema_for!(UsageSummaryParams);
+        let usage_result_schema = schemars::schema_for!(UsageSummaryResult);
 
         assert!(serde_json::to_value(&hello_schema).is_ok());
         assert!(serde_json::to_value(&hw_schema).is_ok());
@@ -2380,6 +2537,10 @@ mod tests {
         assert!(serde_json::to_value(&lsp_status_schema).is_ok());
         assert!(serde_json::to_value(&lsp_diag_schema).is_ok());
         assert!(serde_json::to_value(&hooks_list_schema).is_ok());
+        assert!(serde_json::to_value(&wt_remove_schema).is_ok());
+        assert!(serde_json::to_value(&turn_usage_schema).is_ok());
+        assert!(serde_json::to_value(&usage_params_schema).is_ok());
+        assert!(serde_json::to_value(&usage_result_schema).is_ok());
     }
 
     #[test]

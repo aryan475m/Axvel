@@ -8,6 +8,7 @@ use axvel_agent::build_hunks;
 use axvel_core::AxvelPaths;
 use axvel_protocol::methods::{FileDiffDto, GitStatusResult, GitWorktreeDto, SessionDiffResult};
 use tokio::process::Command;
+use tracing::warn;
 
 use crate::error::DaemonError;
 
@@ -319,12 +320,23 @@ pub async fn git_worktree_create(
         .ok_or_else(|| DaemonError::Git("created worktree not found in git worktree list".into()))
 }
 
-/// Remove a linked Git worktree and prune stale worktree administrative files.
+/// Remove a linked Git worktree, prune administrative files, and optionally delete its scratch branch.
 pub async fn git_worktree_remove(
     workspace: &Path,
     worktree_path: &Path,
     force: bool,
+    delete_branch: bool,
 ) -> Result<(), DaemonError> {
+    let worktrees = git_worktree_list(workspace).await.unwrap_or_default();
+    let main_branch = worktrees
+        .iter()
+        .find(|w| w.is_main)
+        .and_then(|w| w.branch.clone());
+    let target_branch = worktrees
+        .iter()
+        .find(|w| !w.is_main && paths_match(&w.path, worktree_path))
+        .and_then(|w| w.branch.clone());
+
     let wt_str = worktree_path.to_string_lossy().into_owned();
     if force {
         run_git_ok(workspace, &["worktree", "remove", "--force", &wt_str]).await?;
@@ -332,7 +344,46 @@ pub async fn git_worktree_remove(
         run_git_ok(workspace, &["worktree", "remove", &wt_str]).await?;
     }
     let _ = run_git_ok(workspace, &["worktree", "prune"]).await;
+
+    if delete_branch
+        && let Some(branch) = target_branch
+        && !is_protected_branch(&branch, main_branch.as_deref())
+        && let Err(err) = run_git_ok(workspace, &["branch", "-D", &branch]).await
+    {
+        warn!(
+            branch = %branch,
+            worktree = %worktree_path.display(),
+            error = %err,
+            "removed worktree but failed to delete scratch branch"
+        );
+    }
+
     Ok(())
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    normalize_path_cmp(&canonical_or_raw(a)) == normalize_path_cmp(&canonical_or_raw(b))
+}
+
+fn normalize_path_cmp(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_protected_branch(branch: &str, main_branch: Option<&str>) -> bool {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return true;
+    }
+    if matches!(trimmed, "main" | "master" | "HEAD") {
+        return true;
+    }
+    main_branch.is_some_and(|m| m.trim() == trimmed)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -743,5 +794,41 @@ mod tests {
             fs::read_to_string(ws.join("tracked.txt")).expect("read after revert"),
             "line1\nline2-edited\n"
         );
+    }
+
+    #[tokio::test]
+    async fn dirty_worktree_rejects_non_force_and_allows_force_with_branch_cleanup() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("axvel-home");
+        let ws = tmp.path().join("repo");
+        fs::create_dir_all(&ws).expect("mkdir repo");
+        init_git_repo(&ws);
+
+        let paths = AxvelPaths::from_root(home);
+        let wt = git_worktree_create(&paths, &ws, "feat/dirty-scratch", None)
+            .await
+            .expect("create worktree");
+        assert_eq!(wt.branch.as_deref(), Some("feat/dirty-scratch"));
+        assert!(wt.path.exists());
+
+        // Dirty the linked worktree with both a modified tracked file and an untracked file.
+        fs::write(wt.path.join("tracked.txt"), "dirty-mod\n").expect("modify in wt");
+        fs::write(wt.path.join("untracked.tmp"), "scratch\n").expect("untracked in wt");
+
+        // Non-force removal must fail and preserve the worktree & branch.
+        let err = git_worktree_remove(&ws, &wt.path, false, false)
+            .await
+            .expect_err("dirty worktree should fail without force");
+        assert!(!err.to_string().is_empty());
+        assert!(wt.path.exists());
+
+        // Force removal with delete_branch=true removes the worktree and deletes the scratch branch.
+        git_worktree_remove(&ws, &wt.path, true, true)
+            .await
+            .expect("force remove dirty worktree");
+        assert!(!wt.path.exists());
+
+        let status = git_status(&ws).await;
+        assert!(!status.branches.iter().any(|b| b == "feat/dirty-scratch"));
     }
 }

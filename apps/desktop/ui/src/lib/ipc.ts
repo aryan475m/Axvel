@@ -43,6 +43,7 @@ import type {
   SkillsReloadResult,
   TerminalCreateResult,
   TerminalListResult,
+  UsageSummaryResult,
   WorkspaceListFilesResult,
   WorkspaceReadFileResult,
 } from "./types";
@@ -609,11 +610,13 @@ export async function removeGitWorktree(
   workspace: string,
   worktreePath: string,
   force = false,
+  deleteBranch = false,
 ): Promise<boolean> {
   const res = await rpcCall<{ ok: boolean }>("git.worktree.remove", {
     workspace,
     worktree_path: worktreePath,
     force,
+    delete_branch: deleteBranch,
   });
   return res.ok;
 }
@@ -790,5 +793,15 @@ export async function fetchLspDiagnostics(
 export async function fetchHooksList(workspace?: string): Promise<HooksListResult> {
   return rpcCall<HooksListResult>("hooks.list", {
     workspace: workspace ?? null,
+  });
+}
+
+export async function fetchUsageSummary(params?: {
+  sessionId?: string | null;
+  days?: number;
+}): Promise<UsageSummaryResult> {
+  return rpcCall<UsageSummaryResult>("usage.summary", {
+    session_id: params?.sessionId ?? null,
+    days: params?.days ?? null,
   });
 }

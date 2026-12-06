@@ -1,11 +1,22 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { formatCompactTokens, formatExactTokens } from "../lib/format";
   import { store } from "../lib/store.svelte";
   import ApprovalBanner from "./ApprovalBanner.svelte";
   import MarkdownView from "./MarkdownView.svelte";
   import ToolCallCard from "./ToolCallCard.svelte";
 
   let scrollEl: HTMLDivElement | undefined = $state();
+
+  let lastAssistantByTurn = $derived.by(() => {
+    const map = new Map<string, string>();
+    for (const item of store.activeTimeline) {
+      if (item.kind === "assistant" && item.turnId) {
+        map.set(item.turnId, item.id);
+      }
+    }
+    return map;
+  });
 
   function basename(path: string): string {
     const clean = path.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -75,6 +86,23 @@
                   <span class="thinking-dot"></span>
                   <span>Thinking…</span>
                 </div>
+              {/if}
+              {#if !item.streaming && item.turnId && lastAssistantByTurn.get(item.turnId) === item.id}
+                {@const u = store.turnUsage[item.turnId]}
+                {#if u && (u.input_tokens > 0 || u.output_tokens > 0)}
+                  <div
+                    class="turn-usage-badge mono"
+                    title={`${u.model ? `${u.model} · ` : ""}${formatExactTokens(u.input_tokens)} in · ${formatExactTokens(u.output_tokens)} out${u.cached_tokens > 0 ? ` · ${formatExactTokens(u.cached_tokens)} cached` : ""}`}
+                  >
+                    <span>{formatCompactTokens(u.input_tokens)} in</span>
+                    <span>·</span>
+                    <span>{formatCompactTokens(u.output_tokens)} out</span>
+                    {#if u.cached_tokens > 0}
+                      <span>·</span>
+                      <span>{formatCompactTokens(u.cached_tokens)} cached</span>
+                    {/if}
+                  </div>
+                {/if}
               {/if}
             </article>
           {:else if item.kind === "tool"}
@@ -209,6 +237,16 @@
   .msg-assistant {
     padding: 2px 0;
     user-select: text;
+  }
+
+  .turn-usage-badge {
+    margin-top: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    user-select: none;
   }
 
   .stream-cursor {

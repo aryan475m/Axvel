@@ -1,15 +1,18 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { formatCompactTokens, formatExactTokens } from "../lib/format";
   import { store } from "../lib/store.svelte";
   import type { AutonomyLevel } from "../lib/types";
+  import ModelSearchSelect from "./ModelSearchSelect.svelte";
 
   let draft = $state("");
   let textareaEl: HTMLTextAreaElement | undefined = $state();
 
-  let openMenu = $state<"workspace" | "branch" | "model" | null>(null);
+  let openMenu = $state<"workspace" | "branch" | "model" | "usage" | null>(null);
   let newWtBranch = $state("");
   let wtBusy = $state(false);
   let wtError = $state<string | null>(null);
+  let confirmForceWtPath = $state<string | null>(null);
 
   function shortWorkspaceName(path: string): string {
     const clean = path.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -65,9 +68,25 @@
     }
   }
 
-  function toggleMenu(name: "workspace" | "branch" | "model"): void {
+  function toggleMenu(name: "workspace" | "branch" | "model" | "usage"): void {
     openMenu = openMenu === name ? null : name;
     wtError = null;
+    confirmForceWtPath = null;
+    if (openMenu === "usage") {
+      void store.refreshUsageSummary();
+    }
+  }
+
+  function isDirtyWorktreeError(message: string): boolean {
+    const lower = message.toLowerCase();
+    return (
+      lower.includes("modified") ||
+      lower.includes("untracked") ||
+      lower.includes("--force") ||
+      lower.includes("dirty") ||
+      lower.includes("contains") ||
+      lower.includes("not empty")
+    );
   }
 
   async function handleCreateWorktree(): Promise<void> {
@@ -75,6 +94,7 @@
     if (!branch || wtBusy) return;
     wtBusy = true;
     wtError = null;
+    confirmForceWtPath = null;
     try {
       await store.createAndAttachWorktree(branch);
       newWtBranch = "";
@@ -90,6 +110,7 @@
     if (wtBusy) return;
     wtBusy = true;
     wtError = null;
+    confirmForceWtPath = null;
     try {
       await store.attachExistingWorktree(path);
       openMenu = null;
@@ -104,8 +125,28 @@
     if (wtBusy) return;
     wtBusy = true;
     wtError = null;
+    confirmForceWtPath = null;
     try {
-      await store.cleanWorktree(path, false);
+      await store.cleanWorktree(path, false, false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isDirtyWorktreeError(msg)) {
+        confirmForceWtPath = path;
+      } else {
+        wtError = msg;
+      }
+    } finally {
+      wtBusy = false;
+    }
+  }
+
+  async function handleForceCleanWorktree(path: string): Promise<void> {
+    if (wtBusy) return;
+    wtBusy = true;
+    wtError = null;
+    try {
+      await store.cleanWorktree(path, true, true);
+      confirmForceWtPath = null;
     } catch (err) {
       wtError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -118,6 +159,7 @@
     const target = e.target as HTMLElement | null;
     if (target && target.closest(".composer-wrapper")) return;
     openMenu = null;
+    confirmForceWtPath = null;
   }
 
   let daemonHostLabel = $derived.by(() => {
@@ -128,10 +170,16 @@
 
   let contextLabel = $derived.by(() => {
     const u = store.activeContextUsage;
-    if (!u) return null;
-    const used = u.prefix + u.compaction + u.tail;
-    const pct = Math.round(u.cache_hit_ratio * 100);
-    return `${used.toLocaleString()} / ${u.limit.toLocaleString()} · ${pct}% KV`;
+    if (u) {
+      const used = u.prefix + u.compaction + u.tail;
+      const pct = Math.round(u.cache_hit_ratio * 100);
+      return `${used.toLocaleString()} / ${u.limit.toLocaleString()} · ${pct}% KV`;
+    }
+    const totals = store.activeSessionUsage?.totals;
+    if (totals && totals.total_tokens > 0) {
+      return `${formatCompactTokens(totals.total_tokens)} tok`;
+    }
+    return null;
   });
 
   let diffSummary = $derived(store.activeSessionDiff);
@@ -289,29 +337,60 @@
 
                 <div class="wt-list">
                   {#each store.worktrees as wt (wt.path)}
-                    <div class="wt-row">
-                      <button
-                        type="button"
-                        class="wt-attach mono"
-                        disabled={wtBusy}
-                        onclick={() => handleAttachWorktree(wt.path)}
-                        title={wt.path}
-                      >
-                        <span class="wt-branch">{wt.branch ?? "detached"}</span>
-                        <span class="wt-tag">
-                          {wt.path === store.activeWorkspace ? "active" : wt.is_main ? "main" : "worktree"}
-                        </span>
-                      </button>
-                      {#if !wt.is_main}
+                    <div class="wt-entry">
+                      <div class="wt-row">
                         <button
                           type="button"
-                          class="wt-del"
-                          title="Clean worktree"
+                          class="wt-attach mono"
                           disabled={wtBusy}
-                          onclick={() => handleCleanWorktree(wt.path)}
+                          onclick={() => handleAttachWorktree(wt.path)}
+                          title={wt.path}
                         >
-                          ×
+                          <span class="wt-branch">{wt.branch ?? "detached"}</span>
+                          <span class="wt-tag">
+                            {wt.path === store.activeWorkspace ? "active" : wt.is_main ? "main" : "worktree"}
+                          </span>
                         </button>
+                        {#if !wt.is_main}
+                          <button
+                            type="button"
+                            class="wt-del"
+                            title="Clean worktree"
+                            disabled={wtBusy}
+                            onclick={() => handleCleanWorktree(wt.path)}
+                          >
+                            ×
+                          </button>
+                        {/if}
+                      </div>
+
+                      {#if confirmForceWtPath === wt.path}
+                        <div class="wt-force-box">
+                          <span class="wt-force-msg">
+                            Contains modified or untracked files. Force delete worktree &amp; scratch branch?
+                          </span>
+                          <div class="wt-force-actions">
+                            <button
+                              type="button"
+                              class="wt-cancel-btn"
+                              disabled={wtBusy}
+                              onclick={() => {
+                                confirmForceWtPath = null;
+                                wtError = null;
+                              }}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              class="wt-force-btn"
+                              disabled={wtBusy}
+                              onclick={() => handleForceCleanWorktree(wt.path)}
+                            >
+                              {wtBusy ? "Deleting…" : "Force Delete"}
+                            </button>
+                          </div>
+                        </div>
                       {/if}
                     </div>
                   {/each}
@@ -347,7 +426,90 @@
       </div>
 
       {#if contextLabel}
-        <span class="kv-pill mono">{contextLabel}</span>
+        <div class="popover-anchor">
+          <button
+            type="button"
+            class="kv-pill-btn mono"
+            title="Inspect context window & session token usage"
+            onclick={() => toggleMenu("usage")}
+          >
+            <span>{contextLabel}</span>
+            <span class="chevron">▾</span>
+          </button>
+
+          {#if openMenu === "usage"}
+            {@const ctx = store.activeContextUsage}
+            {@const sessTotals = store.activeSessionUsage?.totals}
+            {@const limit = ctx && ctx.limit > 0 ? ctx.limit : 1}
+            {@const used = ctx ? ctx.prefix + ctx.compaction + ctx.tail : 0}
+            {@const prefixPct = ctx ? Math.min(100, (ctx.prefix / limit) * 100) : 0}
+            {@const compPct = ctx ? Math.min(100 - prefixPct, (ctx.compaction / limit) * 100) : 0}
+            {@const tailPct = ctx ? Math.min(100 - prefixPct - compPct, (ctx.tail / limit) * 100) : 0}
+            <div class="popover-menu top align-right usage-popover">
+              <div class="pop-head">
+                <span>Token Usage</span>
+                <span class="dirty-summary mono">
+                  {sessTotals ? `${sessTotals.turn_count} ${sessTotals.turn_count === 1 ? "turn" : "turns"}` : "active session"}
+                </span>
+              </div>
+
+              {#if ctx}
+                <div class="usage-ctx-block">
+                  <div class="usage-ctx-row mono">
+                    <span>Context window</span>
+                    <span>{used.toLocaleString()} / {ctx.limit.toLocaleString()} · {Math.round(ctx.cache_hit_ratio * 100)}% KV</span>
+                  </div>
+                  <div class="usage-bar-track" aria-label="Context window fill">
+                    <div class="usage-seg prefix" style={`width: ${prefixPct}%`} title={`Prefix: ${ctx.prefix.toLocaleString()} tokens`}></div>
+                    <div class="usage-seg compaction" style={`width: ${compPct}%`} title={`Compaction: ${ctx.compaction.toLocaleString()} tokens`}></div>
+                    <div class="usage-seg tail" style={`width: ${tailPct}%`} title={`Tail: ${ctx.tail.toLocaleString()} tokens`}></div>
+                  </div>
+                  <div class="usage-ctx-legend mono">
+                    <span>Prefix {formatCompactTokens(ctx.prefix)}</span>
+                    <span>Compaction {formatCompactTokens(ctx.compaction)}</span>
+                    <span>Tail {formatCompactTokens(ctx.tail)}</span>
+                  </div>
+                </div>
+              {/if}
+
+              <div class="usage-stat-grid">
+                <div class="usage-stat" title={`${formatExactTokens(sessTotals?.input_tokens ?? 0)} input tokens`}>
+                  <span class="usage-stat-k">Input</span>
+                  <span class="usage-stat-v mono">{formatCompactTokens(sessTotals?.input_tokens ?? 0)}</span>
+                </div>
+                <div class="usage-stat" title={`${formatExactTokens(sessTotals?.output_tokens ?? 0)} output tokens`}>
+                  <span class="usage-stat-k">Output</span>
+                  <span class="usage-stat-v mono">{formatCompactTokens(sessTotals?.output_tokens ?? 0)}</span>
+                </div>
+                <div class="usage-stat" title={`${formatExactTokens(sessTotals?.cached_tokens ?? 0)} cached tokens`}>
+                  <span class="usage-stat-k">Cached</span>
+                  <span class="usage-stat-v mono">
+                    {formatCompactTokens(sessTotals?.cached_tokens ?? 0)}
+                    {#if sessTotals && sessTotals.input_tokens > 0}
+                      <span class="usage-stat-sub">({Math.round(sessTotals.cache_hit_pct)}%)</span>
+                    {/if}
+                  </span>
+                </div>
+                <div class="usage-stat" title={`${formatExactTokens(sessTotals?.total_tokens ?? 0)} total tokens`}>
+                  <span class="usage-stat-k">Total</span>
+                  <span class="usage-stat-v mono">{formatCompactTokens(sessTotals?.total_tokens ?? 0)}</span>
+                </div>
+              </div>
+
+              <div class="pop-divider"></div>
+              <button
+                type="button"
+                class="pop-item usage-all-btn"
+                onclick={() => {
+                  openMenu = null;
+                  store.openSettings("usage");
+                }}
+              >
+                <span class="pop-label">View All Usage →</span>
+              </button>
+            </div>
+          {/if}
+        </div>
       {/if}
     </div>
 
@@ -394,67 +556,40 @@
             </svg>
           </button>
 
-          <div class="popover-anchor">
-            <button
-              type="button"
-              class="model-pill"
-              title="Select Orchestrator or specific model"
-              onclick={() => toggleMenu("model")}
-            >
-              <span class="model-name">{store.activeModelLabel}</span>
-              <span class="chevron">▾</span>
-            </button>
-
-            {#if openMenu === "model"}
-              <div class="popover-menu top wide">
-                <div class="pop-head">Model &amp; Orchestrator</div>
-                <button
-                  type="button"
-                  class="pop-item"
-                  class:active={store.selectedProfile === "orchestrator" || !store.selectedProfile}
-                  onclick={() => {
-                    void store.setSessionProfile("orchestrator");
-                    openMenu = null;
-                  }}
-                >
-                  <span class="pop-label">Orchestrator (Role Map)</span>
-                  <span class="pop-sub mono">
-                    {store.roleMapping.planner || "auto"} → {store.roleMapping.executor || "auto"}
-                  </span>
-                </button>
-
-                {#if store.modelOptions.length > 0}
-                  <div class="pop-divider"></div>
-                  {#each store.modelOptions as opt (opt.spec)}
-                    <button
-                      type="button"
-                      class="pop-item mono"
-                      class:active={store.selectedProfile === opt.spec}
-                      onclick={() => {
-                        void store.setSessionProfile(opt.spec);
-                        openMenu = null;
-                      }}
-                    >
-                      <span class="pop-label">{opt.label}</span>
-                      <span class="pop-sub">{opt.providerId}</span>
-                    </button>
-                  {/each}
-                {/if}
-
-                <div class="pop-divider"></div>
-                <button
-                  type="button"
-                  class="pop-item"
-                  onclick={() => {
-                    openMenu = null;
-                    store.openSettings("models");
-                  }}
-                >
-                  Configure Models &amp; Role Map…
-                </button>
-              </div>
-            {/if}
-          </div>
+          <ModelSearchSelect
+            options={store.modelOptions}
+            value={store.selectedProfile || "orchestrator"}
+            displayValue={store.activeModelLabel}
+            recentSpecs={store.recentModels}
+            placement="top"
+            align="left"
+            variant="pill"
+            ariaLabel="Select model or orchestrator"
+            title="Select Orchestrator or specific model"
+            open={openMenu === "model"}
+            onOpenChange={(next) => {
+              if (next) {
+                openMenu = "model";
+                wtError = null;
+                confirmForceWtPath = null;
+              } else if (openMenu === "model") {
+                openMenu = null;
+              }
+            }}
+            pinnedOption={{
+              value: "orchestrator",
+              label: "Orchestrator (Role Map)",
+              sublabel: `${store.roleMapping.planner || "auto"} → ${store.roleMapping.executor || "auto"}`,
+              searchTerms: "orchestrator role map auto planner executor",
+            }}
+            footerAction={{
+              label: "Configure Models & Role Map…",
+              onclick: () => store.openSettings("models"),
+            }}
+            onSelect={(val) => {
+              void store.setSessionProfile(val);
+            }}
+          />
 
           <div class="mode-switch" role="group" aria-label="Execution mode">
             <button
@@ -707,6 +842,15 @@
     min-width: 280px;
   }
 
+  .popover-menu.align-right {
+    left: auto;
+    right: 0;
+  }
+
+  .usage-popover {
+    width: 300px;
+  }
+
   .pop-head {
     padding: 4px 8px 6px;
     font-size: 10.5px;
@@ -775,10 +919,75 @@
     gap: 2px;
   }
 
+  .wt-entry {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
   .wt-row {
     display: flex;
     align-items: center;
     gap: 4px;
+  }
+
+  .wt-force-box {
+    margin: 2px 4px 4px;
+    padding: 7px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    background: var(--status-warn-bg);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .wt-force-msg {
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--status-warn);
+  }
+
+  .wt-force-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .wt-cancel-btn,
+  .wt-force-btn {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .wt-cancel-btn {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+  }
+
+  .wt-cancel-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .wt-force-btn {
+    border: 1px solid rgba(248, 113, 113, 0.45);
+    background: var(--status-err-bg);
+    color: var(--status-err);
+  }
+
+  .wt-force-btn:hover:not(:disabled) {
+    border-color: var(--status-err);
+  }
+
+  .wt-cancel-btn:disabled,
+  .wt-force-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .wt-attach {
@@ -860,10 +1069,115 @@
     cursor: not-allowed;
   }
 
-  .kv-pill {
+  .kv-pill-btn {
+    border: none;
+    background: transparent;
+    padding: 2px 6px;
+    border-radius: 5px;
     font-size: 11px;
     color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     flex-shrink: 0;
+    transition: background-color 110ms ease, color 110ms ease;
+  }
+
+  .kv-pill-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .usage-ctx-block {
+    padding: 4px 8px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .usage-ctx-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+
+  .usage-bar-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bg-chrome);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+    display: flex;
+  }
+
+  .usage-seg {
+    height: 100%;
+    transition: width 150ms ease;
+  }
+
+  .usage-seg.prefix {
+    background: rgba(255, 255, 255, 0.85);
+  }
+
+  .usage-seg.compaction {
+    background: rgba(255, 255, 255, 0.45);
+  }
+
+  .usage-seg.tail {
+    background: rgba(255, 255, 255, 0.22);
+  }
+
+  .usage-ctx-legend {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .usage-stat-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding: 4px 6px 6px;
+  }
+
+  .usage-stat {
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--bg-chrome);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .usage-stat-k {
+    font-size: 10px;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .usage-stat-v {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .usage-stat-sub {
+    font-size: 10.5px;
+    font-weight: 400;
+    color: var(--text-muted);
+  }
+
+  .usage-all-btn {
+    color: var(--text-primary);
+    font-weight: 500;
   }
 
   .input-card {
@@ -968,33 +1282,6 @@
   .plus-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
-  }
-
-  .model-pill {
-    height: 28px;
-    padding: 0 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-context-bar);
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
-  }
-
-  .model-pill:hover {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
-    color: var(--text-primary);
-  }
-
-  .model-name {
-    max-width: 190px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .chevron {

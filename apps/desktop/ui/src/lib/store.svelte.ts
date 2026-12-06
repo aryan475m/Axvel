@@ -35,6 +35,7 @@ import {
   fetchRuntimeStatus,
   fetchSessionMessages,
   fetchSkillsList,
+  fetchUsageSummary,
   getDaemonStatus,
   getDefaultWorkspaceDir,
   getWorkspaceGitBranch,
@@ -101,6 +102,7 @@ import type {
   MainView,
   McpServerDto,
   MessageDeltaData,
+  ModelOption,
   ModelRecommendationDto,
   ModelScanLocalResult,
   ProviderEndpointDto,
@@ -128,8 +130,12 @@ import type {
   ToolFinishedData,
   ToolRunEntry,
   ToolStartedData,
+  TurnCompletedData,
   TurnFailedData,
   TurnStartedData,
+  TurnUsageItemDto,
+  UsageSummaryResult,
+  SessionUsageSummaryDto,
   WorkbenchTab,
   WorkbenchTabKind,
   WorkspaceFileEntry,
@@ -139,6 +145,7 @@ const PINNED_STORAGE_KEY = "axvel.pinned_sessions.v1";
 const DENSITY_STORAGE_KEY = "axvel.ui_density.v1";
 const WORKBENCH_WIDTH_STORAGE_KEY = "axvel.workbench_width_pct.v1";
 const RECENT_FILES_STORAGE_KEY = "axvel.recent_files.v1";
+const RECENT_MODELS_STORAGE_KEY = "axvel.recent_models.v1";
 
 let nextLocalId = 1;
 function uid(prefix: string): string {
@@ -177,6 +184,19 @@ function loadRecentFiles(): string[] {
     const parsed = raw ? (JSON.parse(raw) as unknown) : [];
     return Array.isArray(parsed)
       ? parsed.filter((x): x is string => typeof x === "string").slice(0, 30)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadRecentModels(): string[] {
+  if (typeof localStorage === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(RECENT_MODELS_STORAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === "string" && x !== "orchestrator").slice(0, 5)
       : [];
   } catch {
     return [];
@@ -223,6 +243,7 @@ class AxvelStore {
   workspaceFilesTruncated = $state(false);
   workspaceFilesLoading = $state(false);
   recentFiles = $state<string[]>(loadRecentFiles());
+  recentModels = $state<string[]>(loadRecentModels());
   sideQuestions = $state<Record<string, SideQuestionTabState>>({});
   terminals = $state<TerminalSessionDto[]>([]);
   defaultIsolation = $state<IsolationLevel | null>(null);
@@ -243,6 +264,10 @@ class AxvelStore {
   activeTurns = $state<Record<string, string | null>>({});
   agentTasks = $state<Record<string, TaskUpdatedData>>({});
   contextUsage = $state<Record<string, ContextUsageData>>({});
+  usageSummary = $state<UsageSummaryResult | null>(null);
+  sessionUsage = $state<Record<string, SessionUsageSummaryDto>>({});
+  turnUsage = $state<Record<string, TurnUsageItemDto>>({});
+  usageLoading = $state(false);
   sessionDiffs = $state<Record<string, SessionDiffResult>>({});
   sessionCheckpoints = $state<Record<string, CheckpointSummary[]>>({});
 
@@ -338,6 +363,11 @@ class AxvelStore {
   activeContextUsage = $derived.by(() => {
     if (!this.activeSessionId) return null;
     return this.contextUsage[this.activeSessionId] ?? null;
+  });
+
+  activeSessionUsage = $derived.by(() => {
+    if (!this.activeSessionId) return null;
+    return this.sessionUsage[this.activeSessionId] ?? null;
   });
 
   activeSessionDiff = $derived.by<SessionDiffResult | null>(() => {
@@ -446,8 +476,8 @@ class AxvelStore {
     return tasks.slice(0, 40);
   });
 
-  modelOptions = $derived.by(() => {
-    const out: { spec: string; label: string; providerId: string; isLocal: boolean }[] = [];
+  modelOptions = $derived.by<ModelOption[]>(() => {
+    const out: ModelOption[] = [];
     for (const p of this.providers) {
       const names =
         p.models.length > 0 ? p.models : p.default_model ? [p.default_model] : ["default"];
@@ -457,6 +487,7 @@ class AxvelStore {
           label: `${m}`,
           providerId: p.id,
           isLocal: p.is_local,
+          providerKind: p.kind,
         });
       }
     }
@@ -1082,6 +1113,7 @@ class AxvelStore {
       void this.refreshRuntimeLogs();
       void this.refreshPolicy();
       void this.refreshLspAndHooks();
+      void this.refreshUsageSummary();
       void this.runDoctor();
       if (tab === "models") {
         void this.scanLocalModels([], true);
@@ -1164,7 +1196,10 @@ class AxvelStore {
         this.loadSessionMessages(this.activeSessionId),
         this.refreshSessionDiff(this.activeSessionId),
         this.refreshCheckpoints(this.activeSessionId),
+        this.refreshUsageSummary(this.activeSessionId),
       ]);
+    } else {
+      void this.refreshUsageSummary(null);
     }
   }
 
@@ -1495,8 +1530,52 @@ class AxvelStore {
     await this.updateRoutingPolicy(policy);
   }
 
+  recordRecentModel(spec: string): void {
+    const trimmed = spec.trim();
+    if (!trimmed || trimmed === "orchestrator") return;
+    const next = [trimmed, ...this.recentModels.filter((m) => m !== trimmed)].slice(0, 5);
+    this.recentModels = next;
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(RECENT_MODELS_STORAGE_KEY, JSON.stringify(next));
+    }
+  }
+
+  async refreshUsageSummary(sessionIdOverride?: string | null, days = 7): Promise<void> {
+    if (!this.connection.connected) return;
+    const targetSessionId =
+      sessionIdOverride === undefined ? this.activeSessionId : sessionIdOverride;
+    this.usageLoading = true;
+    try {
+      const res = await fetchUsageSummary({
+        sessionId: targetSessionId,
+        days,
+      });
+      this.usageSummary = res;
+      if (res.session) {
+        this.sessionUsage = {
+          ...this.sessionUsage,
+          [res.session.session_id]: res.session,
+        };
+        if (res.session.turns.length > 0) {
+          const nextTurns = { ...this.turnUsage };
+          for (const t of res.session.turns) {
+            nextTurns[t.turn_id] = t;
+          }
+          this.turnUsage = nextTurns;
+        }
+      }
+    } catch {
+      // Ignore transient usage fetch errors
+    } finally {
+      this.usageLoading = false;
+    }
+  }
+
   async setSessionProfile(profile: string | null): Promise<void> {
     this.draftProfile = profile;
+    if (profile && profile !== "orchestrator") {
+      this.recordRecentModel(profile);
+    }
     const current = this.activeSession;
     if (!current || !this.connection.connected) return;
     const updated = await updateSession({
@@ -1751,10 +1830,14 @@ class AxvelStore {
     await this.refreshGitState(worktreePath);
   }
 
-  async cleanWorktree(worktreePath: string, force = false): Promise<void> {
+  async cleanWorktree(
+    worktreePath: string,
+    force = false,
+    deleteBranch = false,
+  ): Promise<void> {
     if (!this.connection.connected || !this.activeWorkspace) return;
     const base = this.gitStatus?.repo_root ?? this.activeWorkspace;
-    await removeGitWorktree(base, worktreePath, force);
+    await removeGitWorktree(base, worktreePath, force, deleteBranch);
     if (
       this.draftWorktreePath &&
       normalizePath(this.draftWorktreePath) === normalizePath(worktreePath)
@@ -1949,6 +2032,7 @@ class AxvelStore {
       void this.loadSessionMessages(sessionId);
       void this.refreshSessionDiff(sessionId);
       void this.refreshCheckpoints(sessionId);
+      void this.refreshUsageSummary(sessionId);
     }
   }
 
@@ -2359,11 +2443,36 @@ class AxvelStore {
         break;
       }
       case "turn.completed": {
+        const data = ev.data as TurnCompletedData;
         this.finishStreamingAssistant(sessionId);
         this.activeTurns = { ...this.activeTurns, [sessionId]: null };
         const nextTasks = { ...this.agentTasks };
         delete nextTasks[sessionId];
         this.agentTasks = nextTasks;
+        if (data?.turn_id && data.usage && typeof data.usage === "object") {
+          const raw = data.usage as Record<string, unknown>;
+          const input = Number(raw.input_tokens ?? raw.prompt_tokens ?? 0) || 0;
+          const output = Number(raw.output_tokens ?? raw.completion_tokens ?? 0) || 0;
+          const cached = Number(raw.cached_tokens ?? raw.cached_prompt_tokens ?? 0) || 0;
+          const total = Number(raw.total_tokens ?? input + output) || input + output;
+          this.turnUsage = {
+            ...this.turnUsage,
+            [data.turn_id]: {
+              turn_id: data.turn_id,
+              idx: 0,
+              status: data.status || "completed",
+              input_tokens: input,
+              output_tokens: output,
+              cached_tokens: cached,
+              total_tokens: total,
+              model: typeof raw.model === "string" ? raw.model : null,
+              provider_id: typeof raw.provider_id === "string" ? raw.provider_id : null,
+              started_at: ev.ts,
+              ended_at: ev.ts,
+            },
+          };
+        }
+        void this.refreshUsageSummary(sessionId);
         void this.refreshSessionDiff(sessionId);
         void this.refreshCheckpoints(sessionId);
         if (this.activeWorkspace) {

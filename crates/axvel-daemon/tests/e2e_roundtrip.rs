@@ -37,8 +37,8 @@ use axvel_protocol::methods::{
     SideQuestionAskParams, TerminalClose, TerminalCloseParams, TerminalCreate,
     TerminalCreateParams, TerminalHistory, TerminalHistoryParams, TerminalList, TerminalResize,
     TerminalResizeParams, TerminalWrite, TerminalWriteParams, TurnRewind, TurnRewindParams,
-    TurnSubmit, TurnSubmitParams, WorkspaceListFiles, WorkspaceListFilesParams, WorkspaceReadFile,
-    WorkspaceReadFileParams,
+    TurnSubmit, TurnSubmitParams, UsageSummary, UsageSummaryParams, WorkspaceListFiles,
+    WorkspaceListFilesParams, WorkspaceReadFile, WorkspaceReadFileParams,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde_json::json;
@@ -707,6 +707,7 @@ async fn e2e_batch_b_policy_providers_downloads_diff_rewind_and_worktrees() {
                 workspace: ws.clone(),
                 worktree_path: wt_created.worktree.path,
                 force: true,
+                delete_branch: false,
             })
             .await
             .expect("git.worktree.remove");
@@ -1920,6 +1921,235 @@ fail_mode = "open"
     assert_eq!(hooks.hooks[0].name, "ws-format-check");
     assert_eq!(hooks.hooks[0].event, "PostEdit");
     assert_eq!(hooks.hooks[0].source, "workspace");
+
+    drop(client);
+    service.shutdown().await;
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn dirty_worktree_force_delete_and_usage_summary_rpc_roundtrip() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("axvel-home");
+    let ws = tmp.path().join("repo");
+    fs::create_dir_all(&ws).expect("mkdir repo");
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&ws)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+    run_git(&["config", "user.email", "test@axvel.local"]);
+    run_git(&["config", "user.name", "Axvel Test"]);
+    fs::write(ws.join("README.md"), "hello\n").expect("write README");
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "initial"]);
+
+    let mock = Arc::new(MockProvider::new(
+        "mock-usage",
+        vec![
+            ScriptedResponse::Events(vec![
+                ChatEvent::ToolCallDone {
+                    id: "call_r".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: json!({ "path": "README.md" }),
+                },
+                ChatEvent::Usage(TokenUsage {
+                    prompt_tokens: 300,
+                    completion_tokens: 20,
+                    cached_prompt_tokens: 100,
+                    ..TokenUsage::default()
+                }),
+                ChatEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]),
+            ScriptedResponse::Events(vec![
+                ChatEvent::TextDelta("Read README.".to_owned()),
+                ChatEvent::Usage(TokenUsage {
+                    prompt_tokens: 420,
+                    completion_tokens: 35,
+                    cached_prompt_tokens: 300,
+                    ..TokenUsage::default()
+                }),
+                ChatEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+        ],
+    ));
+
+    let router = Arc::new(ProviderRouter::new(RoutingPolicy::PreferLocal));
+    router.upsert(
+        EndpointConfig {
+            id: "mock-usage".to_owned(),
+            kind: EndpointKind::Mock,
+            base_url: None,
+            key_ref: None,
+            is_local: true,
+            default_model: Some("mock-usage-model".to_owned()),
+            models: vec!["mock-usage-model".to_owned()],
+        },
+        mock,
+    );
+
+    let paths = AxvelPaths::from_root(home);
+    let service = Arc::new(
+        DaemonService::new(
+            paths,
+            AxvelConfig::default(),
+            DaemonOptions {
+                router: Some(router),
+                secrets: Some(Arc::new(MemorySecretStore::new())),
+                policy: PolicyConfig {
+                    approve_policy: ApprovePolicy::Auto,
+                    rules: Vec::new(),
+                },
+                workspace: Some(ws.clone()),
+                socket_name: Some(format!("usage-wt-{}", Ulid::generate())),
+                in_memory_store: false,
+            },
+        )
+        .await
+        .expect("daemon service"),
+    );
+
+    let (server, bound_ep, bound_tok) = service.bind_ipc(None, None).expect("bind_ipc");
+    let shutdown = service.shutdown_token().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve(shutdown).await;
+    });
+
+    let (client, mut events) = IpcClient::connect(&bound_ep, &bound_tok, ClientKind::Cli)
+        .await
+        .expect("connect");
+
+    // 1. Dirty worktree remove RPC: fail when force=false, succeed when force=true & delete_branch=true.
+    let wt_created = client
+        .call::<GitWorktreeCreate>(GitWorktreeCreateParams {
+            workspace: ws.clone(),
+            branch: "feat/dirty-rpc".to_owned(),
+            base_ref: None,
+            session_id: None,
+        })
+        .await
+        .expect("git.worktree.create");
+    fs::write(wt_created.worktree.path.join("untracked.txt"), "dirty\n")
+        .expect("write untracked in worktree");
+
+    let non_force = client
+        .call::<GitWorktreeRemove>(GitWorktreeRemoveParams {
+            workspace: ws.clone(),
+            worktree_path: wt_created.worktree.path.clone(),
+            force: false,
+            delete_branch: false,
+        })
+        .await;
+    assert!(non_force.is_err());
+    assert!(wt_created.worktree.path.exists());
+
+    let forced = client
+        .call::<GitWorktreeRemove>(GitWorktreeRemoveParams {
+            workspace: ws.clone(),
+            worktree_path: wt_created.worktree.path.clone(),
+            force: true,
+            delete_branch: true,
+        })
+        .await
+        .expect("force remove worktree");
+    assert!(forced.ok);
+    assert!(!wt_created.worktree.path.exists());
+
+    let gs: GitStatusResult = client
+        .call::<GitStatus>(GitStatusParams {
+            workspace: ws.clone(),
+        })
+        .await
+        .expect("git.status");
+    assert!(!gs.branches.iter().any(|b| b == "feat/dirty-rpc"));
+
+    // 2. Run a multi-step agent turn and verify normalized usage persistence + usage.summary RPC.
+    let session = client
+        .call::<SessionCreate>(SessionCreateParams {
+            workspace: ws.clone(),
+            mode: SessionMode::Direct,
+            title: Some("Usage RPC Session".to_owned()),
+            profile: None,
+        })
+        .await
+        .expect("session create");
+
+    client
+        .call::<EventsSubscribe>(EventsSubscribeParams {
+            topics: vec![],
+            session_id: Some(session.id.clone()),
+            since_seq: Some(0),
+        })
+        .await
+        .expect("subscribe");
+
+    let turn_res = client
+        .call::<TurnSubmit>(TurnSubmitParams {
+            session_id: session.id.clone(),
+            input: vec![ContentPart::Text {
+                text: "Read README.md".to_owned(),
+            }],
+        })
+        .await
+        .expect("turn submit");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let completed_usage = loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for turn.completed")
+            .expect("event stream closed");
+        if ev.session_id.as_ref() == Some(&session.id) && ev.topic == EventTopic::TurnCompleted {
+            break ev.data.get("usage").cloned();
+        }
+    };
+
+    let emitted = completed_usage.expect("turn.completed must emit normalized usage");
+    assert_eq!(emitted["input_tokens"].as_u64(), Some(720));
+    assert_eq!(emitted["output_tokens"].as_u64(), Some(55));
+    assert_eq!(emitted["cached_tokens"].as_u64(), Some(400));
+    assert_eq!(emitted["total_tokens"].as_u64(), Some(775));
+    assert_eq!(emitted["model"].as_str(), Some("mock-usage-model"));
+    assert_eq!(emitted["provider_id"].as_str(), Some("mock-usage"));
+
+    let summary = client
+        .call::<UsageSummary>(UsageSummaryParams {
+            session_id: Some(session.id.clone()),
+            days: Some(7),
+        })
+        .await
+        .expect("usage.summary");
+
+    let sess = summary.session.expect("session summary");
+    assert_eq!(sess.session_id, session.id);
+    assert_eq!(sess.totals.turn_count, 1);
+    assert_eq!(sess.totals.input_tokens, 720);
+    assert_eq!(sess.totals.output_tokens, 55);
+    assert_eq!(sess.totals.cached_tokens, 400);
+    assert_eq!(sess.totals.total_tokens, 775);
+    assert_eq!(sess.turns.len(), 1);
+    assert_eq!(sess.turns[0].turn_id, turn_res.turn_id);
+    assert_eq!(summary.today.total_tokens, 775);
+    assert_eq!(summary.all_time.total_tokens, 775);
+    assert_eq!(summary.by_model.len(), 1);
+    assert_eq!(summary.by_model[0].model, "mock-usage-model");
+    assert_eq!(summary.by_model[0].provider_id, "mock-usage");
 
     drop(client);
     service.shutdown().await;

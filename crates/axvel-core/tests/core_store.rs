@@ -310,3 +310,171 @@ async fn prune_empty_sessions_removes_only_zero_message_zero_turn_rows() {
 
     store.shutdown().await;
 }
+
+#[tokio::test]
+async fn usage_summary_aggregates_turns_sessions_models_and_windows() {
+    use chrono::{Duration, Utc};
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("usage.db");
+    let store = Store::open(&db_path).await.expect("open store");
+
+    let ws = dir.path().join("repo");
+    let s1 = store
+        .create_session(&ws, "Session One", SessionMode::Auto, None)
+        .await
+        .expect("s1");
+    let s2 = store
+        .create_session(&ws, "Session Two", SessionMode::Direct, None)
+        .await
+        .expect("s2");
+
+    // s1 turn 1: normalized usage today (model A)
+    let t1 = store.create_turn(&s1.id, None).await.expect("t1");
+    store
+        .complete_turn(
+            &t1.id,
+            "completed",
+            Some(json!({
+                "prompt_tokens": 1000,
+                "input_tokens": 1000,
+                "completion_tokens": 250,
+                "output_tokens": 250,
+                "cached_tokens": 600,
+                "total_tokens": 1250,
+                "model": "claude-sonnet-4",
+                "provider_id": "anthropic"
+            })),
+        )
+        .await
+        .expect("complete t1");
+
+    // s1 turn 2: zero-usage completed turn (NULL usage_json)
+    let t2 = store.create_turn(&s1.id, None).await.expect("t2");
+    store
+        .complete_turn(&t2.id, "completed", None)
+        .await
+        .expect("complete t2");
+
+    // s1 turn 3: failed turn with no usage_json (excluded from completed turns)
+    let t3 = store.create_turn(&s1.id, None).await.expect("t3");
+    store
+        .complete_turn(&t3.id, "failed", None)
+        .await
+        .expect("complete t3");
+
+    // s2 turn 1: legacy TokenUsage format 3 days ago (model B)
+    let t4 = store.create_turn(&s2.id, None).await.expect("t4");
+    store
+        .complete_turn(
+            &t4.id,
+            "completed",
+            Some(json!({
+                "prompt_tokens": 2000,
+                "completion_tokens": 500,
+                "cached_prompt_tokens": 1000,
+                "model": "gpt-4.1",
+                "provider_id": "openai"
+            })),
+        )
+        .await
+        .expect("complete t4");
+
+    // s2 turn 2: 20 days ago (all-time only, outside 7-day window, model A)
+    let t5 = store.create_turn(&s2.id, None).await.expect("t5");
+    store
+        .complete_turn(
+            &t5.id,
+            "completed",
+            Some(json!({
+                "input_tokens": 4000,
+                "output_tokens": 1000,
+                "cached_tokens": 0,
+                "total_tokens": 5000,
+                "model": "claude-sonnet-4",
+                "provider_id": "anthropic"
+            })),
+        )
+        .await
+        .expect("complete t5");
+
+    // Backdate t4 (3 days ago) and t5 (20 days ago) directly in SQLite.
+    let now = Utc::now();
+    let three_days_ago = (now - Duration::days(3)).to_rfc3339();
+    let twenty_days_ago = (now - Duration::days(20)).to_rfc3339();
+    {
+        let conn = Connection::open(&db_path).expect("reopen sqlite");
+        conn.execute(
+            "UPDATE turns SET started_at = ?1, ended_at = ?1 WHERE id = ?2",
+            axvel_core::rusqlite::params![three_days_ago, t4.id.as_str()],
+        )
+        .expect("backdate t4");
+        conn.execute(
+            "UPDATE turns SET started_at = ?1, ended_at = ?1 WHERE id = ?2",
+            axvel_core::rusqlite::params![twenty_days_ago, t5.id.as_str()],
+        )
+        .expect("backdate t5");
+    }
+
+    let summary = store
+        .usage_summary(Some(&s1.id), Some(7))
+        .await
+        .expect("usage_summary");
+
+    let sess = summary.session.expect("session usage present");
+    assert_eq!(sess.session_id, s1.id);
+    assert_eq!(sess.totals.turn_count, 2);
+    assert_eq!(sess.totals.input_tokens, 1000);
+    assert_eq!(sess.totals.output_tokens, 250);
+    assert_eq!(sess.totals.cached_tokens, 600);
+    assert_eq!(sess.totals.total_tokens, 1250);
+    assert!((sess.totals.cache_hit_pct - 60.0).abs() < 0.01);
+    assert_eq!(sess.turns.len(), 2);
+    assert_eq!(sess.turns[0].turn_id, t1.id);
+    assert_eq!(sess.turns[1].turn_id, t2.id);
+    assert_eq!(sess.turns[1].total_tokens, 0);
+
+    // Today: t1 + t2
+    assert_eq!(summary.today.turn_count, 2);
+    assert_eq!(summary.today.input_tokens, 1000);
+    assert_eq!(summary.today.output_tokens, 250);
+    assert_eq!(summary.today.cached_tokens, 600);
+    assert_eq!(summary.today.total_tokens, 1250);
+
+    // Last 7 days: t1 + t2 + t4
+    assert_eq!(summary.last_7_days.turn_count, 3);
+    assert_eq!(summary.last_7_days.input_tokens, 3000);
+    assert_eq!(summary.last_7_days.output_tokens, 750);
+    assert_eq!(summary.last_7_days.cached_tokens, 1600);
+    assert_eq!(summary.last_7_days.total_tokens, 3750);
+
+    // All-time: t1 + t2 + t4 + t5
+    assert_eq!(summary.all_time.turn_count, 4);
+    assert_eq!(summary.all_time.input_tokens, 7000);
+    assert_eq!(summary.all_time.output_tokens, 1750);
+    assert_eq!(summary.all_time.cached_tokens, 1600);
+    assert_eq!(summary.all_time.total_tokens, 8750);
+
+    // Model breakdown sorted by total_tokens descending
+    let claude = summary
+        .by_model
+        .iter()
+        .find(|m| m.model == "claude-sonnet-4" && m.provider_id == "anthropic")
+        .expect("claude breakdown");
+    assert_eq!(claude.turns, 2);
+    assert_eq!(claude.input_tokens, 5000);
+    assert_eq!(claude.output_tokens, 1250);
+    assert_eq!(claude.cached_tokens, 600);
+    assert_eq!(claude.total_tokens, 6250);
+
+    let openai = summary
+        .by_model
+        .iter()
+        .find(|m| m.model == "gpt-4.1" && m.provider_id == "openai")
+        .expect("openai breakdown");
+    assert_eq!(openai.turns, 1);
+    assert_eq!(openai.total_tokens, 2500);
+    assert_eq!(openai.cached_tokens, 1000);
+
+    store.shutdown().await;
+}

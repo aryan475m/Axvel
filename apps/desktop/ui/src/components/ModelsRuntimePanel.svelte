@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { store } from "../lib/store.svelte";
   import type { InstalledModelDto } from "../lib/types";
+  import ModelSearchSelect from "./ModelSearchSelect.svelte";
 
   let selectedRuntimeId = $state("llama-server");
   let binaryPathOverride = $state("");
@@ -665,12 +666,25 @@
           <div class="setting-name">Planner Model</div>
           <div class="setting-desc">Used during Plan mode and the planning phase of Auto mode.</div>
         </div>
-        <select class="select-ctrl mono" bind:value={plannerTarget}>
-          <option value="">Default healthy endpoint</option>
-          {#each store.modelOptions as opt (opt.spec)}
-            <option value={opt.spec}>{opt.label} ({opt.providerId})</option>
-          {/each}
-        </select>
+        <ModelSearchSelect
+          options={store.modelOptions}
+          value={plannerTarget}
+          recentSpecs={store.recentModels}
+          placement="top"
+          align="right"
+          variant="field"
+          ariaLabel="Planner model"
+          title="Select Planner model"
+          pinnedOption={{
+            value: "",
+            label: "Default healthy endpoint",
+            searchTerms: "default auto healthy",
+          }}
+          onSelect={(val) => {
+            plannerTarget = val;
+            if (val) store.recordRecentModel(val);
+          }}
+        />
       </div>
 
       <div class="setting-row">
@@ -678,12 +692,25 @@
           <div class="setting-name">Executor Model</div>
           <div class="setting-desc">Used for code edits, tool calls, and execution steps.</div>
         </div>
-        <select class="select-ctrl mono" bind:value={executorTarget}>
-          <option value="">Default healthy endpoint</option>
-          {#each store.modelOptions as opt (opt.spec)}
-            <option value={opt.spec}>{opt.label} ({opt.providerId})</option>
-          {/each}
-        </select>
+        <ModelSearchSelect
+          options={store.modelOptions}
+          value={executorTarget}
+          recentSpecs={store.recentModels}
+          placement="top"
+          align="right"
+          variant="field"
+          ariaLabel="Executor model"
+          title="Select Executor model"
+          pinnedOption={{
+            value: "",
+            label: "Default healthy endpoint",
+            searchTerms: "default auto healthy",
+          }}
+          onSelect={(val) => {
+            executorTarget = val;
+            if (val) store.recordRecentModel(val);
+          }}
+        />
       </div>
     {/if}
 
