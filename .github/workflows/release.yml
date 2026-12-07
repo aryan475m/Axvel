@@ -17,34 +17,40 @@ jobs:
       release_id: ${{ steps.release.outputs.release_id }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Ensure draft GitHub Release exists
         id: release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG="${{ github.ref_name }}"
-          else
-            TAG="v$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
-          fi
-
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --draft \
-              --generate-notes \
-              --title "Axvel $TAG" \
-              --target "${{ github.sha }}"
-          fi
-
-          RELEASE_ID="$(gh api "repos/${{ github.repository }}/releases" --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n 1)"
-          if [ -z "$RELEASE_ID" ]; then
-            echo "Failed to resolve release_id for tag $TAG" >&2
-            exit 1
-          fi
-
-          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
-          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('fs');
+            const tag = process.env.GITHUB_REF_TYPE === 'tag'
+              ? process.env.GITHUB_REF_NAME
+              : `v${JSON.parse(fs.readFileSync('apps/desktop/src-tauri/tauri.conf.json', 'utf8')).version}`;
+            const { owner, repo } = context.repo;
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner,
+              repo,
+              per_page: 100,
+            });
+            const existingDraft = releases.find((r) => r.draft && r.tag_name === tag);
+            let releaseId;
+            if (existingDraft) {
+              releaseId = existingDraft.id;
+            } else {
+              const { data } = await github.rest.repos.createRelease({
+                owner,
+                repo,
+                tag_name: tag,
+                name: tag,
+                draft: true,
+                prerelease: false,
+                generate_release_notes: true,
+              });
+              releaseId = data.id;
+            }
+            core.setOutput('release_id', String(releaseId));
+            core.setOutput('tag_name', tag);
 
   build-tauri:
     name: Build Desktop (${{ matrix.platform }})
@@ -59,7 +65,7 @@ jobs:
             tauri_args: "--bundles deb,appimage"
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Tauri v2 Linux system dependencies
         if: matrix.platform == 'ubuntu-22.04'
         run: |
@@ -73,7 +79,7 @@ jobs:
             pkg-config \
             libdbus-1-dev \
             libsecret-1-dev
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
