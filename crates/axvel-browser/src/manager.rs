@@ -92,9 +92,63 @@ const CDP_SAFE_ARGS: &[(&str, &[&str])] = &[
     ("lang", &["en_US"]),
 ];
 
-/// Return the effective CLI launch arguments used for headless CDP sessions.
-#[must_use]
-pub fn cdp_effective_launch_args() -> Vec<String> {
+/// Maximum time allowed for a browser process to launch and expose its CDP endpoint.
+const MAX_BROWSER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Additional Chromium flags required on Linux when unprivileged user namespaces
+/// are restricted (e.g., Ubuntu 24.04 AppArmor, CI runners, or running as root).
+/// Keys MUST NOT include leading `--` because `ArgsBuilder` prepends it.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_NO_SANDBOX_ARGS: &[&str] = &[
+    "no-sandbox",
+    "disable-setuid-sandbox",
+    "disable-dev-shm-usage",
+    "disable-gpu",
+];
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_effective_uid_from_proc_status(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .and_then(|uid| uid.parse::<u32>().ok())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn needs_no_sandbox_from(
+    ci_set: bool,
+    env_override: Option<&str>,
+    is_root: bool,
+    apparmor_restrict_userns: Option<&str>,
+) -> bool {
+    ci_set
+        || env_override == Some("1")
+        || is_root
+        || apparmor_restrict_userns.is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(target_os = "linux")]
+fn needs_no_sandbox() -> bool {
+    let ci_set = std::env::var("CI").is_ok();
+    let env_override = std::env::var("AXVEL_BROWSER_NO_SANDBOX").ok();
+    let is_root = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| parse_effective_uid_from_proc_status(&status))
+        == Some(0);
+    let apparmor_restrict_userns =
+        fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").ok();
+
+    needs_no_sandbox_from(
+        ci_set,
+        env_override.as_deref(),
+        is_root,
+        apparmor_restrict_userns.as_deref(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cdp_effective_launch_args_for(no_sandbox: bool) -> Vec<String> {
     let mut out = vec![
         "--headless=new".to_owned(),
         "--hide-scrollbars".to_owned(),
@@ -107,7 +161,40 @@ pub fn cdp_effective_launch_args() -> Vec<String> {
             out.push(format!("--{key}={}", values.join(",")));
         }
     }
+    if no_sandbox {
+        for flag in LINUX_NO_SANDBOX_ARGS {
+            let cli_flag = format!("--{flag}");
+            if !out.iter().any(|existing| existing == &cli_flag) {
+                out.push(cli_flag);
+            }
+        }
+    }
     out
+}
+
+/// Return the effective CLI launch arguments used for headless CDP sessions.
+#[must_use]
+pub fn cdp_effective_launch_args() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        cdp_effective_launch_args_for(needs_no_sandbox())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut out = vec![
+            "--headless=new".to_owned(),
+            "--hide-scrollbars".to_owned(),
+            "--mute-audio".to_owned(),
+        ];
+        for (key, values) in CDP_SAFE_ARGS {
+            if values.is_empty() {
+                out.push(format!("--{key}"));
+            } else {
+                out.push(format!("--{key}={}", values.join(",")));
+            }
+        }
+        out
+    }
 }
 
 /// Strip `HeadlessChrome` / `HeadlessEdg` markers from a User-Agent string if present.
@@ -254,6 +341,7 @@ impl BrowserManager {
         let profile_dir = temp_dir.keep();
 
         let timeout = Duration::from_millis(self.config.timeout_ms.max(5_000));
+        let launch_timeout = timeout.min(MAX_BROWSER_LAUNCH_TIMEOUT);
         let mut cdp_builder = CdpBrowserConfig::builder()
             .disable_default_args()
             .chrome_executable(&discovered.path)
@@ -269,7 +357,7 @@ impl BrowserManager {
                 has_touch: false,
             }))
             .port(0)
-            .launch_timeout(timeout)
+            .launch_timeout(launch_timeout)
             .request_timeout(timeout);
         for (key, values) in CDP_SAFE_ARGS {
             if values.is_empty() {
@@ -278,12 +366,20 @@ impl BrowserManager {
                 cdp_builder = cdp_builder.arg((*key, *values));
             }
         }
+        #[cfg(target_os = "linux")]
+        if needs_no_sandbox() {
+            for flag in LINUX_NO_SANDBOX_ARGS {
+                if !CDP_SAFE_ARGS.iter().any(|(k, _)| *k == *flag) {
+                    cdp_builder = cdp_builder.arg(*flag);
+                }
+            }
+        }
         let cdp_cfg = cdp_builder.build().map_err(|err| {
             remove_dir_best_effort(&profile_dir);
             BrowserError::LaunchFailed(err)
         })?;
 
-        let launch_res = tokio::time::timeout(timeout, Browser::launch(cdp_cfg)).await;
+        let launch_res = tokio::time::timeout(launch_timeout, Browser::launch(cdp_cfg)).await;
         let (mut browser, mut handler) = match launch_res {
             Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
@@ -292,9 +388,10 @@ impl BrowserManager {
             }
             Err(_) => {
                 remove_dir_best_effort(&profile_dir);
-                return Err(BrowserError::Timeout(
-                    "launching headless browser".to_owned(),
-                ));
+                return Err(BrowserError::Timeout(format!(
+                    "launching headless browser timed out after {}s (browser failed to expose CDP)",
+                    launch_timeout.as_secs()
+                )));
             }
         };
 
@@ -1364,5 +1461,66 @@ mod tests {
 
         let clean = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/132.0.0.0";
         assert_eq!(sanitize_headless_user_agent(clean), None);
+    }
+
+    #[test]
+    fn linux_no_sandbox_detection_matches_ci_env_root_and_apparmor() {
+        assert!(!needs_no_sandbox_from(false, None, false, None));
+        assert!(!needs_no_sandbox_from(false, Some("0"), false, Some("0\n")));
+
+        assert!(needs_no_sandbox_from(true, None, false, None));
+        assert!(needs_no_sandbox_from(false, Some("1"), false, None));
+        assert!(needs_no_sandbox_from(false, None, true, None));
+        assert!(needs_no_sandbox_from(false, None, false, Some("1\n")));
+    }
+
+    #[test]
+    fn parse_effective_uid_reads_euid_from_proc_status() {
+        assert_eq!(
+            parse_effective_uid_from_proc_status("Name:\taxvel\nUid:\t0\t0\t0\t0\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_effective_uid_from_proc_status("Name:\taxvel\nUid:\t1000\t0\t0\t0\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_effective_uid_from_proc_status("Name:\taxvel\nUid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+        assert_eq!(
+            parse_effective_uid_from_proc_status("Name:\taxvel\nGid:\t0\t0\t0\t0\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_sandbox_launch_args_only_added_when_needed_without_duplicates() {
+        let unrestricted = cdp_effective_launch_args_for(false);
+        assert!(!unrestricted.iter().any(|a| a == "--no-sandbox"));
+        assert!(!unrestricted.iter().any(|a| a == "--disable-setuid-sandbox"));
+        assert!(!unrestricted.iter().any(|a| a == "--disable-gpu"));
+        assert_eq!(
+            unrestricted
+                .iter()
+                .filter(|a| *a == "--disable-dev-shm-usage")
+                .count(),
+            1
+        );
+
+        let restricted = cdp_effective_launch_args_for(true);
+        for required in [
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+        ] {
+            assert_eq!(
+                restricted.iter().filter(|a| *a == required).count(),
+                1,
+                "expected exactly one occurrence of {required} in {restricted:?}"
+            );
+        }
+        assert!(!restricted.iter().any(|a| a.starts_with("---")));
     }
 }
