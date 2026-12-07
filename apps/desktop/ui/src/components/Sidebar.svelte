@@ -21,7 +21,7 @@
     if (!store.connection.connected) {
       return store.connection.error ?? "Daemon disconnected — click to reconnect";
     }
-    const ver = store.connection.daemon_version ?? "0.1.0";
+    const ver = store.connection.daemon_version ?? "0.3.0";
     return `axveld v${ver} (${store.connection.mode}) · seq ${store.lastSeq}`;
   });
 </script>

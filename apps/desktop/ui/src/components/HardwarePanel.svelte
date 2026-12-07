@@ -118,7 +118,7 @@
           <span class="hw-k">Daemon</span>
           <span class="hw-v mono">
             {store.connection.connected
-              ? `v${store.connection.daemon_version ?? "0.1.0"} (${store.connection.mode}) · seq ${store.lastSeq}`
+              ? `v${store.connection.daemon_version ?? "0.3.0"} (${store.connection.mode}) · seq ${store.lastSeq}`
               : "disconnected"}
           </span>
         </div>
