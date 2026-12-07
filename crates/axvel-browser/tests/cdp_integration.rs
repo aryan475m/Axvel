@@ -1,7 +1,7 @@
 //! Integration test spinning up a local HTTP test fixture and driving a real
 //! system Chromium/Edge browser via `BrowserManager` (skips cleanly if none is installed).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axvel_browser::{BrowserError, BrowserManager, discover_browser};
@@ -31,18 +31,27 @@ const TEST_HTML: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
-async fn spawn_fixture_server() -> (String, tokio::task::JoinHandle<()>) {
+const PAGE2_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Axvel Browser Page 2</title></head>
+<body><h1>Second Page</h1></body>
+</html>"#;
+
+async fn spawn_fixture_server() -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind local test server");
     let addr = listener.local_addr().expect("local addr");
     let base_url = format!("http://{addr}");
+    let user_agents = Arc::new(Mutex::new(Vec::new()));
+    let recorded_uas = Arc::clone(&user_agents);
 
     let handle = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
+            let ua_store = Arc::clone(&recorded_uas);
             tokio::spawn(async move {
                 let mut buf = [0_u8; 2048];
                 let Ok(n) = stream.read(&mut buf).await else {
@@ -52,6 +61,14 @@ async fn spawn_fixture_server() -> (String, tokio::task::JoinHandle<()>) {
                     return;
                 }
                 let req = String::from_utf8_lossy(&buf[..n]);
+                for line in req.lines() {
+                    if let Some((name, val)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("user-agent")
+                        && let Ok(mut guard) = ua_store.lock()
+                    {
+                        guard.push(val.trim().to_owned());
+                    }
+                }
                 let first_line = req.lines().next().unwrap_or("");
                 let path = first_line.split_whitespace().nth(1).unwrap_or("/");
 
@@ -68,6 +85,11 @@ async fn spawn_fixture_server() -> (String, tokio::task::JoinHandle<()>) {
                         "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_owned()
                     }
+                    "/page2" => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        PAGE2_HTML.len(),
+                        PAGE2_HTML
+                    ),
                     _ => format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         TEST_HTML.len(),
@@ -79,7 +101,7 @@ async fn spawn_fixture_server() -> (String, tokio::task::JoinHandle<()>) {
         }
     });
 
-    (base_url, handle)
+    (base_url, user_agents, handle)
 }
 
 #[tokio::test]
@@ -97,7 +119,7 @@ async fn cdp_fixture_snapshot_click_screenshot_console_network_and_clean_close()
         Err(err) => panic!("unexpected browser discovery error: {err}"),
     }
 
-    let (base_url, server_handle) = spawn_fixture_server().await;
+    let (base_url, recorded_uas, server_handle) = spawn_fixture_server().await;
     let tmp = TempDir::new().expect("tempdir");
     let blobs = BlobStore::new(tmp.path().join("blobs")).expect("blobs");
     let store = Store::open_in_memory().await.expect("store");
@@ -116,7 +138,36 @@ async fn cdp_fixture_snapshot_click_screenshot_console_network_and_clean_close()
         .expect("open fixture page");
     assert_eq!(page.title, "Axvel Browser Test");
     assert!(page.url.starts_with(&base_url));
+    assert!(!page.can_go_back);
+    assert!(!page.can_go_forward);
     assert_eq!(manager.active_session_count().await, 1);
+
+    let page2 = manager
+        .navigate(&sid, &format!("{base_url}/page2"), None)
+        .await
+        .expect("navigate to /page2");
+    assert_eq!(page2.title, "Axvel Browser Page 2");
+    assert!(page2.can_go_back);
+    assert!(!page2.can_go_forward);
+
+    let back_page = manager.back(&sid).await.expect("navigate back");
+    assert_eq!(back_page.title, "Axvel Browser Test");
+    assert!(!back_page.can_go_back);
+    assert!(back_page.can_go_forward);
+
+    // Calling back at the earliest real entry must never jump to about:blank.
+    let still_first = manager.back(&sid).await.expect("back at root");
+    assert_eq!(still_first.title, "Axvel Browser Test");
+    assert_ne!(still_first.url, "about:blank");
+    assert!(!still_first.can_go_back);
+
+    let fwd_page = manager.forward(&sid).await.expect("navigate forward");
+    assert_eq!(fwd_page.title, "Axvel Browser Page 2");
+    assert!(fwd_page.can_go_back);
+    assert!(!fwd_page.can_go_forward);
+
+    let back_again = manager.back(&sid).await.expect("back to fixture");
+    assert_eq!(back_again.title, "Axvel Browser Test");
 
     // Poll briefly until the async fetch("/missing-endpoint") and console.error arrive over CDP.
     let mut console_entries = Vec::new();
@@ -184,6 +235,32 @@ async fn cdp_fixture_snapshot_click_screenshot_console_network_and_clean_close()
     assert!(status_open.active);
     assert!(status_open.console_errors >= 1);
     assert!(status_open.network_errors >= 1);
+
+    let js_ua = manager
+        .evaluate_js(&sid, "navigator.userAgent")
+        .await
+        .expect("evaluate navigator.userAgent");
+    let js_ua_str = js_ua.as_str().expect("userAgent string");
+    assert!(
+        !js_ua_str.contains("HeadlessChrome") && !js_ua_str.contains("HeadlessEdg"),
+        "navigator.userAgent must not leak Headless tokens: {js_ua_str}"
+    );
+    let webdriver = manager
+        .evaluate_js(&sid, "navigator.webdriver")
+        .await
+        .expect("evaluate navigator.webdriver");
+    assert_eq!(
+        webdriver,
+        serde_json::Value::Bool(false),
+        "navigator.webdriver must be false under AutomationControlled mitigation"
+    );
+    let uas = recorded_uas.lock().expect("ua lock").clone();
+    assert!(!uas.is_empty(), "expected recorded HTTP User-Agent headers");
+    assert!(
+        uas.iter()
+            .all(|ua| !ua.contains("HeadlessChrome") && !ua.contains("HeadlessEdg")),
+        "HTTP User-Agent headers must not advertise HeadlessChrome/HeadlessEdg: {uas:?}"
+    );
 
     assert!(manager.close(&sid).await.expect("close"));
     assert_eq!(manager.active_session_count().await, 0);

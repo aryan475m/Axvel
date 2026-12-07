@@ -37,6 +37,12 @@ pub struct BrowserPageInfoDto {
     pub title: String,
     /// Active viewport dimensions.
     pub viewport: BrowserViewportDto,
+    /// Whether a non-blank previous history entry is available.
+    #[serde(default)]
+    pub can_go_back: bool,
+    /// Whether a non-blank forward history entry is available.
+    #[serde(default)]
+    pub can_go_forward: bool,
 }
 
 /// Compact representation of an interactive DOM element in a snapshot.
@@ -146,6 +152,11 @@ pub struct BrowserOpenParams {
     /// Optional viewport dimensions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport: Option<BrowserViewportDto>,
+    /// Whether this navigation was directly initiated by a human user in the desktop UI.
+    /// Allows `http://` / `https://` external URLs while still blocking dangerous schemes;
+    /// defaults to `false` for agent/programmatic calls.
+    #[serde(default)]
+    pub user_initiated: bool,
 }
 
 /// Result returned by `browser.open` and `browser.navigate`.
@@ -171,6 +182,11 @@ pub struct BrowserNavigateParams {
     pub session_id: SessionId,
     /// Target URL to navigate to.
     pub url: String,
+    /// Whether this navigation was directly initiated by a human user in the desktop UI.
+    /// Allows `http://` / `https://` external URLs while still blocking dangerous schemes;
+    /// defaults to `false` for agent/programmatic calls.
+    #[serde(default)]
+    pub user_initiated: bool,
 }
 
 impl RpcMethod for BrowserNavigate {
@@ -362,6 +378,12 @@ pub struct BrowserStatusResult {
     pub console_errors: usize,
     /// Number of captured failed/HTTP>=400 network entries in the session ring buffer.
     pub network_errors: usize,
+    /// Whether a non-blank previous history entry is available.
+    #[serde(default)]
+    pub can_go_back: bool,
+    /// Whether a non-blank forward history entry is available.
+    #[serde(default)]
+    pub can_go_forward: bool,
 }
 
 impl RpcMethod for BrowserStatus {

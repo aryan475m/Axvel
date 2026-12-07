@@ -90,6 +90,12 @@
         run: () => store.openDiffReview(),
       },
       {
+        id: "browser-preview",
+        label: "Open Browser Preview",
+        group: "Navigation",
+        run: () => store.openBrowserTab(),
+      },
+      {
         id: "checkpoints",
         label: "Open Checkpoints Timeline",
         group: "Navigation",

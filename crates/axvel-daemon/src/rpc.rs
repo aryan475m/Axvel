@@ -2735,6 +2735,7 @@ impl DaemonRpcHandler {
         &self,
         session_id: &SessionId,
         raw_url: &str,
+        user_initiated: bool,
     ) -> Result<(), JsonRpcError> {
         let allow_file = self.service.config().browser.allow_file_urls;
         match classify_url(raw_url, allow_file) {
@@ -2745,6 +2746,9 @@ impl DaemonRpcHandler {
                 None,
             )),
             UrlClassification::External { host, .. } => {
+                if user_initiated && host != "file" {
+                    return Ok(());
+                }
                 let eval = {
                     let policy = self
                         .service
@@ -2803,7 +2807,7 @@ impl DaemonRpcHandler {
 
     async fn handle_browser_open(&self, params: BrowserOpenParams) -> Result<Value, JsonRpcError> {
         if let Some(ref url) = params.url {
-            self.enforce_browser_url_policy(&params.session_id, url)?;
+            self.enforce_browser_url_policy(&params.session_id, url, params.user_initiated)?;
         }
         let page = self
             .service
@@ -2818,7 +2822,7 @@ impl DaemonRpcHandler {
         &self,
         params: BrowserNavigateParams,
     ) -> Result<Value, JsonRpcError> {
-        self.enforce_browser_url_policy(&params.session_id, &params.url)?;
+        self.enforce_browser_url_policy(&params.session_id, &params.url, params.user_initiated)?;
         let page = self
             .service
             .browser_manager()

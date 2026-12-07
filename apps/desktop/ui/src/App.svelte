@@ -10,6 +10,7 @@
   import Timeline from "./components/Timeline.svelte";
   import Titlebar from "./components/Titlebar.svelte";
   import WorkbenchPane from "./components/WorkbenchPane.svelte";
+  import { embeddedBrowserSetVisible } from "./lib/ipc";
   import { store } from "./lib/store.svelte";
 
   let splitEl: HTMLDivElement | undefined = $state();
@@ -99,6 +100,12 @@
   let workbenchWidthStyle = $derived(
     `width: clamp(380px, ${store.workbenchWidthPct}%, calc(100% - 320px));`,
   );
+
+  $effect(() => {
+    if (!store.shouldShowEmbeddedBrowser) {
+      void embeddedBrowserSetVisible(false);
+    }
+  });
 
   onMount(() => {
     void store.init();

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { store } from "../lib/store.svelte";
   import type { ModelOption } from "../lib/types";
 
   interface PinnedOption {
@@ -90,6 +91,7 @@
       void tick().then(() => {
         searchEl?.focus();
       });
+      return store.registerBlockingOverlay();
     }
   });
 

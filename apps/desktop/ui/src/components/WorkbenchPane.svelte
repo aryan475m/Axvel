@@ -2,7 +2,9 @@
   import { getFileBadge, splitFilePath } from "../lib/fileIcons";
   import { store } from "../lib/store.svelte";
   import type { WorkbenchTab } from "../lib/types";
+  import { isExplicitUrl, looksLikeUrlOrDomain, normalizeBrowserUrl } from "../lib/url";
   import ArtifactViewerTab from "./ArtifactViewerTab.svelte";
+  import BrowserTab from "./BrowserTab.svelte";
   import CheckpointsPanel from "./CheckpointsPanel.svelte";
   import DiffViewer from "./DiffViewer.svelte";
   import FileViewerTab from "./FileViewerTab.svelte";
@@ -34,6 +36,10 @@
   let diagErrors = $derived(store.diagnosticsErrors);
   let diagWarnings = $derived(store.diagnosticsWarnings);
   let diagTotal = $derived(diagErrors + diagWarnings);
+  let browserActive = $derived(store.activeBrowserState.active);
+  let browserErrorCount = $derived(
+    store.activeBrowserState.consoleErrorCount + store.activeBrowserState.networkErrorCount,
+  );
 
   interface LauncherAction {
     id: string;
@@ -50,6 +56,17 @@
       subtitle: "Interactive shell session inside an isolated PTY",
       hint: "Ctrl+`",
       run: () => void store.openTerminalTab({ forceNew: true }),
+    },
+    {
+      id: "browser",
+      label: "Browser",
+      subtitle: "Live preview, DOM snapshot, console & network inspector",
+      hint: browserActive
+        ? browserErrorCount > 0
+          ? `${browserErrorCount} err · Active`
+          : "Active"
+        : "Idle",
+      run: () => store.openBrowserTab(),
     },
     {
       id: "mission_control",
@@ -132,6 +149,26 @@
       .slice(0, 6);
   });
 
+  let detectedUrl = $derived.by<string | null>(() => {
+    const q = launcherQuery.trim();
+    if (!q) return null;
+    if (isExplicitUrl(q)) {
+      return normalizeBrowserUrl(q);
+    }
+    if (matchingFiles.length === 0 && looksLikeUrlOrDomain(q)) {
+      return normalizeBrowserUrl(q);
+    }
+    return null;
+  });
+
+  let webSearchUrl = $derived.by<string | null>(() => {
+    const q = launcherQuery.trim();
+    if (!q || detectedUrl || matchingFiles.length > 0 || filteredActions.length > 0) {
+      return null;
+    }
+    return normalizeBrowserUrl(q);
+  });
+
   let filteredTasks = $derived.by(() => {
     const q = launcherQuery.trim().toLowerCase();
     if (!q) return store.backgroundTasks;
@@ -205,12 +242,27 @@
             <span class="tab-kind mono">⌘</span>
           {:else if tab.kind === "artifact"}
             <span class="tab-kind mono">§</span>
+          {:else if tab.kind === "browser"}
+            <span class="tab-kind mono">◎</span>
           {/if}
 
           <span class="tab-title" title={tab.filePath ?? tab.title}>{tab.title}</span>
 
           {#if count !== null}
             <span class="tab-count mono">{count}</span>
+          {/if}
+
+          {#if tab.kind === "browser" && browserActive}
+            {#if browserErrorCount > 0}
+              <span
+                class="tab-diag err mono"
+                title={`${browserErrorCount} browser console/network error${browserErrorCount === 1 ? "" : "s"}`}
+              >
+                ● {browserErrorCount}
+              </span>
+            {:else}
+              <span class="tab-dot browser-active" title="Browser session active"></span>
+            {/if}
           {/if}
 
           {#if tab.kind === "review" && diagTotal > 0}
@@ -335,6 +387,8 @@
       <MissionControlTab runId={activeTab.runId} />
     {:else if activeTab.kind === "artifact"}
       <ArtifactViewerTab artifactId={activeTab.artifactId} />
+    {:else if activeTab.kind === "browser"}
+      <BrowserTab />
     {:else}
       <div class="launcher-scroll">
         <div class="launcher-center">
@@ -358,20 +412,78 @@
             <input
               type="text"
               bind:value={launcherQuery}
-              placeholder="Search files, actions, or commands…"
-              aria-label="Search Workbench"
+              placeholder="Search or enter a URL"
+              aria-label="Search or enter a URL"
               oninput={handleLauncherSearchInput}
               onkeydown={(e) => {
                 if (e.key === "Enter") {
-                  if (matchingFiles.length > 0) {
+                  if (detectedUrl) {
+                    e.preventDefault();
+                    const target = detectedUrl;
+                    launcherQuery = "";
+                    store.openBrowserTab(target);
+                  } else if (matchingFiles.length > 0) {
                     store.openFileTab(matchingFiles[0].path);
                   } else if (filteredActions.length > 0) {
                     filteredActions[0].run();
+                  } else if (webSearchUrl) {
+                    e.preventDefault();
+                    const target = webSearchUrl;
+                    launcherQuery = "";
+                    store.openBrowserTab(target);
                   }
                 }
               }}
             />
           </div>
+
+          {#if detectedUrl}
+            <div class="launcher-section">
+              <div class="section-label">Browser</div>
+              <div class="action-card">
+                <button
+                  type="button"
+                  class="launcher-row"
+                  onclick={() => {
+                    const target = detectedUrl;
+                    if (!target) return;
+                    launcherQuery = "";
+                    store.openBrowserTab(target);
+                  }}
+                >
+                  <div class="row-left">
+                    <span class="tab-kind mono">◎</span>
+                    <span class="row-title">Open in Browser</span>
+                    <span class="row-sub mono">{detectedUrl}</span>
+                  </div>
+                  <span class="row-hint mono">Enter</span>
+                </button>
+              </div>
+            </div>
+          {:else if webSearchUrl}
+            <div class="launcher-section">
+              <div class="section-label">Browser</div>
+              <div class="action-card">
+                <button
+                  type="button"
+                  class="launcher-row"
+                  onclick={() => {
+                    const target = webSearchUrl;
+                    if (!target) return;
+                    launcherQuery = "";
+                    store.openBrowserTab(target);
+                  }}
+                >
+                  <div class="row-left">
+                    <span class="tab-kind mono">◎</span>
+                    <span class="row-title">Search in Browser</span>
+                    <span class="row-sub mono">{launcherQuery.trim()}</span>
+                  </div>
+                  <span class="row-hint mono">Enter</span>
+                </button>
+              </div>
+            </div>
+          {/if}
 
           {#if matchingFiles.length > 0}
             <div class="launcher-section">
@@ -575,6 +687,10 @@
     height: 6px;
     border-radius: 50%;
     flex-shrink: 0;
+  }
+
+  .tab-dot.browser-active {
+    background: var(--text-primary);
   }
 
   .tab-kind {

@@ -3,6 +3,15 @@ import {
   askSideQuestion,
   attachGitWorktree,
   base64ToBytes,
+  browserAction,
+  browserClose,
+  browserConsole,
+  browserNavigate,
+  browserNetwork,
+  browserOpen,
+  browserScreenshot,
+  browserSnapshot,
+  browserStatus,
   cancelModelDownload,
   cancelOrchestration,
   cancelTurn,
@@ -16,6 +25,9 @@ import {
   createTerminal,
   deleteSession,
   discoverLocalProviders,
+  embeddedBrowserClose,
+  embeddedBrowserNav,
+  embeddedBrowserOpen,
   fetchCheckpointDiff,
   fetchCheckpoints,
   fetchDoctor,
@@ -45,12 +57,14 @@ import {
   getOrchestration,
   getWorkspaceGitBranch,
   isConnectionError,
+  isTauriRuntime,
   listArtifacts,
   listOrchestrations,
   listSessions,
   listTerminals,
   listWorkspaceFiles,
   onConnectionStatusChange,
+  onEmbeddedBrowserState,
   pickFileRef,
   pickGgufFiles,
   pickModelFolder,
@@ -86,6 +100,7 @@ import {
   upsertProvider,
 } from "./ipc";
 import { splitFilePath } from "./fileIcons";
+import { isAutoSyncLocalDevUrl, normalizeBrowserUrl, urlsHaveSameTarget } from "./url";
 import type {
   ApprovalDecision,
   ApprovalRequestedData,
@@ -97,6 +112,13 @@ import type {
   ArtifactUpdatedData,
   AutonomyLevel,
   BackgroundTaskEntry,
+  BrowserActionKind,
+  BrowserConsoleEntryData,
+  BrowserNetworkEntryData,
+  BrowserNetworkEntryDto,
+  BrowserSessionState,
+  BrowserUpdatedData,
+  BrowserViewMode,
   CheckpointSummary,
   ConnectionStatus,
   ContentPart,
@@ -107,6 +129,7 @@ import type {
   DiscoveredLocalServerDto,
   DownloadProgressData,
   DownloadStatusDto,
+  EmbeddedBrowserEventDto,
   EventEnvelope,
   GitStatusResult,
   GitWorktreeDto,
@@ -168,6 +191,35 @@ const DENSITY_STORAGE_KEY = "axvel.ui_density.v1";
 const WORKBENCH_WIDTH_STORAGE_KEY = "axvel.workbench_width_pct.v1";
 const RECENT_FILES_STORAGE_KEY = "axvel.recent_files.v1";
 const RECENT_MODELS_STORAGE_KEY = "axvel.recent_models.v1";
+const MAX_BROWSER_LOG_ENTRIES = 200;
+const LOCAL_BROWSER_KEY = "__local__";
+
+function defaultBrowserState(): BrowserSessionState {
+  return {
+    active: false,
+    url: "",
+    title: "",
+    viewport: { width: 1280, height: 800 },
+    canGoBack: false,
+    canGoForward: false,
+    cdpActive: false,
+    cdpSyncedUrl: null,
+    cdpSyncing: false,
+    cdpError: null,
+    screenshotDataUrl: null,
+    snapshot: null,
+    consoleEntries: [],
+    networkEntries: [],
+    consoleErrorCount: 0,
+    networkErrorCount: 0,
+    loading: false,
+    error: null,
+  };
+}
+
+function countNetworkErrors(entries: BrowserNetworkEntryDto[]): number {
+  return entries.filter((e) => e.failed || (e.status != null && e.status >= 400)).length;
+}
 
 let nextLocalId = 1;
 function uid(prefix: string): string {
@@ -306,6 +358,11 @@ class AxvelStore {
   artifacts = $state<ArtifactSummaryDto[]>([]);
   artifactDocs = $state<Record<string, ArtifactDocumentDto>>({});
   orchestrationBusy = $state(false);
+  browserStates = $state<Record<string, BrowserSessionState>>({});
+  browserViewMode = $state<BrowserViewMode>("live");
+  embeddedLiveUrl = $state<string>("");
+  pendingLiveNav = $state<{ url: string; nonce: number } | null>(null);
+  activeOverlayCount = $state<number>(0);
 
   /* Telemetry, models, runtimes, providers, skills, MCP */
   hwSnapshot = $state<HardwareSnapshot | null>(null);
@@ -339,11 +396,45 @@ class AxvelStore {
   private hasPrunedEmptySessions = false;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private unlistenStatus: (() => void) | null = null;
+  private unlistenEmbeddedBrowser: (() => void) | null = null;
   private visibilityHandler: (() => void) | null = null;
   private focusHandler: (() => void) | null = null;
   private recoverPromise: Promise<boolean> | null = null;
   private lastFocusCheckMs = 0;
   private terminalOutputListeners = new Map<string, Set<(bytes: Uint8Array) => void>>();
+  private browserRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private cdpSyncedUrls = new Map<string, string>();
+  private cdpSyncingUrls = new Map<string, string>();
+  private pendingLiveNavSeq = 0;
+
+  hasBlockingOverlay = $derived(
+    this.commandPaletteOpen ||
+      this.settingsOpen ||
+      this.quickOpenOpen ||
+      this.activeOverlayCount > 0,
+  );
+
+  registerBlockingOverlay(): () => void {
+    this.activeOverlayCount += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeOverlayCount = Math.max(0, this.activeOverlayCount - 1);
+    };
+  }
+
+  consumePendingLiveNav(): { url: string; nonce: number } | null {
+    const next = this.pendingLiveNav;
+    this.pendingLiveNav = null;
+    return next;
+  }
+
+  applyEmbeddedBrowserSnapshot(ev: EmbeddedBrowserEventDto): void {
+    this.handleEmbeddedBrowserEvent(ev);
+  }
+
+  currentBrowserKey = $derived(this.activeSessionId ?? LOCAL_BROWSER_KEY);
 
   isConnectionIssue = $derived.by(
     () => !this.connection.connected || isConnectionError(this.globalError),
@@ -415,6 +506,18 @@ class AxvelStore {
     if (!this.activeSessionId) return [];
     return this.sessionCheckpoints[this.activeSessionId] ?? [];
   });
+
+  activeBrowserState = $derived.by<BrowserSessionState>(() => {
+    return this.browserStates[this.currentBrowserKey] ?? defaultBrowserState();
+  });
+
+  shouldShowEmbeddedBrowser = $derived(
+    this.workbenchOpen &&
+      this.activeWorkbenchTab.kind === "browser" &&
+      !this.hasBlockingOverlay &&
+      this.browserViewMode === "live" &&
+      this.activeBrowserState.active,
+  );
 
   pendingApprovalCount = $derived.by(() => {
     if (!this.activeSessionId) return 0;
@@ -630,6 +733,10 @@ class AxvelStore {
       this.connecting = false;
     }
 
+    this.unlistenEmbeddedBrowser = await onEmbeddedBrowserState((ev) => {
+      this.handleEmbeddedBrowserEvent(ev);
+    });
+
     this.unlistenStatus = await onConnectionStatusChange((status) => {
       const wasConnected = this.connection.connected;
       this.connection = status;
@@ -690,6 +797,10 @@ class AxvelStore {
       this.unlistenStatus();
       this.unlistenStatus = null;
     }
+    if (this.unlistenEmbeddedBrowser) {
+      this.unlistenEmbeddedBrowser();
+      this.unlistenEmbeddedBrowser = null;
+    }
     if (this.visibilityHandler && typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.visibilityHandler);
       this.visibilityHandler = null;
@@ -698,6 +809,10 @@ class AxvelStore {
       window.removeEventListener("focus", this.focusHandler);
       this.focusHandler = null;
     }
+    for (const timer of this.browserRefreshTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.browserRefreshTimers.clear();
   }
 
   clearError(): void {
@@ -802,6 +917,8 @@ class AxvelStore {
         } else {
           void this.refreshArtifacts();
         }
+      } else if (tab.kind === "browser" && this.activeSessionId) {
+        void this.refreshBrowserState(this.activeSessionId);
       }
     }
   }
@@ -908,6 +1025,8 @@ class AxvelStore {
       } else {
         void this.refreshArtifacts();
       }
+    } else if (found.kind === "browser" && this.activeSessionId) {
+      void this.refreshBrowserState(this.activeSessionId);
     }
   }
 
@@ -990,6 +1109,18 @@ class AxvelStore {
         void this.loadArtifact(artifactId);
       }
       void this.refreshArtifacts();
+    }
+  }
+
+  openBrowserTab(initialUrl?: string): void {
+    this.ensureWorkbenchTab("browser", "Browser");
+    if (initialUrl && initialUrl.trim()) {
+      this.browserViewMode = "live";
+      void this.openOrNavigateBrowser(initialUrl);
+      return;
+    }
+    if (this.connection.connected && this.activeSessionId) {
+      void this.refreshBrowserState(this.activeSessionId);
     }
   }
 
@@ -1311,6 +1442,7 @@ class AxvelStore {
         this.refreshSessionDiff(this.activeSessionId),
         this.refreshCheckpoints(this.activeSessionId),
         this.refreshUsageSummary(this.activeSessionId),
+        this.refreshBrowserState(this.activeSessionId),
       ]);
     } else {
       void this.refreshUsageSummary(null);
@@ -2149,6 +2281,7 @@ class AxvelStore {
       void this.refreshUsageSummary(sessionId);
       void this.refreshOrchestrations();
       void this.refreshArtifacts();
+      void this.refreshBrowserState(sessionId);
     }
   }
 
@@ -2422,6 +2555,17 @@ class AxvelStore {
     delete nextTimelines[sessionId];
     this.timelines = nextTimelines;
 
+    const timer = this.browserRefreshTimers.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.browserRefreshTimers.delete(sessionId);
+    }
+    if (sessionId in this.browserStates) {
+      const nextBrowser = { ...this.browserStates };
+      delete nextBrowser[sessionId];
+      this.browserStates = nextBrowser;
+    }
+
     if (this.activeSessionId === sessionId) {
       const fallback = this.workspaceSessions[0] ?? this.sessions[0] ?? null;
       this.activeSessionId = fallback ? fallback.id : null;
@@ -2552,6 +2696,509 @@ class AxvelStore {
     } catch (err) {
       this.globalError = formatErr(err);
     }
+  }
+
+  private patchBrowserState(
+    sessionId: string,
+    updater: (prev: BrowserSessionState) => BrowserSessionState,
+  ): void {
+    const prev = this.browserStates[sessionId] ?? defaultBrowserState();
+    this.browserStates = {
+      ...this.browserStates,
+      [sessionId]: updater(prev),
+    };
+  }
+
+  private async ensureBrowserSessionId(): Promise<string> {
+    if (this.activeSessionId) return this.activeSessionId;
+    const ws =
+      this.draftWorktreePath || this.activeWorkspace || (await getDefaultWorkspaceDir());
+    const created = await createSession({
+      workspace: ws,
+      mode: this.draftMode,
+      title: "Browser session",
+      profile: this.draftProfile ?? undefined,
+    });
+    this.addWorkspace(created.workspace_root);
+    this.activeWorkspace = created.workspace_root;
+    this.draftWorktreePath = null;
+    this.draftExplicit = false;
+    void this.refreshGitState(created.workspace_root);
+    this.sessions = [created, ...this.sessions];
+    this.activeSessionId = created.id;
+    this.draftMode = toUiMode(created.mode);
+    this.timelines = { ...this.timelines, [created.id]: [] };
+    return created.id;
+  }
+
+  private scheduleBrowserVisualRefresh(sessionId: string): void {
+    const existing = this.browserRefreshTimers.get(sessionId);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      this.browserRefreshTimers.delete(sessionId);
+      const current = this.browserStates[sessionId];
+      if (!current?.active || !current.cdpActive || !this.connection.connected) return;
+      if (this.browserViewMode === "agent") {
+        void this.refreshBrowserScreenshot(sessionId);
+      } else if (this.browserViewMode === "dom") {
+        void this.refreshBrowserSnapshot(sessionId);
+      }
+    }, 200);
+    this.browserRefreshTimers.set(sessionId, timer);
+  }
+
+  private isExternalLiveUnattached(state: BrowserSessionState): boolean {
+    if (this.browserViewMode !== "live" || !state.active || !state.url) {
+      return false;
+    }
+    if (isAutoSyncLocalDevUrl(state.url)) {
+      return false;
+    }
+    return !state.cdpActive || !urlsHaveSameTarget(state.url, state.cdpSyncedUrl);
+  }
+
+  private handleEmbeddedBrowserEvent(ev: EmbeddedBrowserEventDto): void {
+    const key = this.currentBrowserKey;
+    this.embeddedLiveUrl = ev.active ? ev.url : "";
+    // Incoming native WebView2 events ONLY update reactive display state and never trigger
+    // any navigation or CDP RPC calls.
+    this.patchBrowserState(key, (prev) => {
+      const nextUrl = ev.active ? ev.url || prev.url : prev.cdpActive ? prev.url : "";
+      const clearStaleCdp =
+        this.browserViewMode === "live" &&
+        ev.active &&
+        Boolean(nextUrl) &&
+        !isAutoSyncLocalDevUrl(nextUrl) &&
+        (!prev.cdpActive || !urlsHaveSameTarget(nextUrl, prev.cdpSyncedUrl));
+      return {
+        ...prev,
+        active: ev.active || prev.cdpActive,
+        url: nextUrl,
+        title: ev.active ? ev.title || prev.title : prev.cdpActive ? prev.title : "",
+        loading: ev.active ? ev.loading : false,
+        canGoBack: this.browserViewMode === "live" ? ev.can_go_back : prev.canGoBack,
+        canGoForward: this.browserViewMode === "live" ? ev.can_go_forward : prev.canGoForward,
+        consoleEntries: clearStaleCdp ? [] : prev.consoleEntries,
+        networkEntries: clearStaleCdp ? [] : prev.networkEntries,
+        consoleErrorCount: clearStaleCdp ? 0 : prev.consoleErrorCount,
+        networkErrorCount: clearStaleCdp ? 0 : prev.networkErrorCount,
+        cdpError: clearStaleCdp ? null : prev.cdpError,
+        screenshotDataUrl: clearStaleCdp ? null : prev.screenshotDataUrl,
+        snapshot: clearStaleCdp ? null : prev.snapshot,
+      };
+    });
+  }
+
+  private async syncBrowserCdp(
+    sid: string,
+    url: string,
+    silentInLive: boolean,
+  ): Promise<void> {
+    if (this.cdpSyncingUrls.get(sid) === url) {
+      return;
+    }
+    this.cdpSyncingUrls.set(sid, url);
+    const current = this.browserStates[sid] ?? defaultBrowserState();
+    this.patchBrowserState(sid, (prev) => ({
+      ...prev,
+      cdpSyncing: true,
+      cdpError: null,
+    }));
+    try {
+      const res = current.cdpActive
+        ? await browserNavigate({ sessionId: sid, url, userInitiated: true })
+        : await browserOpen({ sessionId: sid, url, userInitiated: true });
+      const syncedUrl = res.page.url || url;
+      this.cdpSyncedUrls.set(sid, syncedUrl);
+      this.patchBrowserState(sid, (prev) => ({
+        ...prev,
+        active: true,
+        cdpActive: true,
+        cdpSyncedUrl: syncedUrl,
+        cdpSyncing: false,
+        cdpError: null,
+        url: this.browserViewMode === "live" && prev.url ? prev.url : res.page.url,
+        title: this.browserViewMode === "live" && prev.title ? prev.title : res.page.title,
+        viewport: res.page.viewport,
+        canGoBack:
+          this.browserViewMode === "live" ? prev.canGoBack : Boolean(res.page.can_go_back),
+        canGoForward:
+          this.browserViewMode === "live" ? prev.canGoForward : Boolean(res.page.can_go_forward),
+        loading: this.browserViewMode === "live" ? prev.loading : false,
+        error: null,
+      }));
+      const tasks: Promise<void>[] = [this.refreshBrowserLogs(sid)];
+      if (this.browserViewMode === "agent") {
+        tasks.push(this.refreshBrowserScreenshot(sid));
+      } else if (this.browserViewMode === "dom") {
+        tasks.push(this.refreshBrowserSnapshot(sid));
+      }
+      await Promise.allSettled(tasks);
+    } catch (err) {
+      const msg = formatErr(err);
+      this.cdpSyncedUrls.set(sid, url);
+      const suppressTopError = silentInLive || this.browserViewMode === "live";
+      this.patchBrowserState(sid, (prev) => ({
+        ...prev,
+        cdpActive: false,
+        cdpSyncing: false,
+        cdpError: msg,
+        loading: this.browserViewMode === "live" ? prev.loading : false,
+        error: suppressTopError ? prev.error : msg,
+      }));
+    } finally {
+      if (this.cdpSyncingUrls.get(sid) === url) {
+        this.cdpSyncingUrls.delete(sid);
+      }
+    }
+  }
+
+  async setBrowserViewMode(mode: BrowserViewMode): Promise<void> {
+    this.browserViewMode = mode;
+    if (mode === "live") {
+      return;
+    }
+    const activeState = this.activeBrowserState;
+    const prevKey = this.currentBrowserKey;
+    if (!activeState.active || !activeState.url || !this.connection.connected) {
+      return;
+    }
+    const sid = await this.ensureBrowserSessionId();
+    if (sid !== prevKey && !this.browserStates[sid]?.active) {
+      this.patchBrowserState(sid, (prev) => ({
+        ...prev,
+        active: true,
+        url: activeState.url,
+        title: activeState.title,
+        canGoBack: activeState.canGoBack,
+        canGoForward: activeState.canGoForward,
+      }));
+    }
+    if (
+      !this.browserStates[sid]?.cdpActive ||
+      !urlsHaveSameTarget(activeState.url, this.cdpSyncedUrls.get(sid) ?? null)
+    ) {
+      await this.syncBrowserCdp(sid, activeState.url, true);
+      return;
+    }
+    if (mode === "dom") {
+      await this.refreshBrowserSnapshot(sid);
+    } else {
+      await this.refreshBrowserScreenshot(sid);
+    }
+  }
+
+  async refreshBrowserState(sessionId?: string): Promise<void> {
+    const sid = sessionId ?? this.activeSessionId;
+    if (!sid || !this.connection.connected) return;
+    try {
+      const status = await browserStatus(sid);
+      const prevSnapshot = this.browserStates[sid];
+      const keepLive = this.browserViewMode === "live" && Boolean(prevSnapshot?.active);
+      const suppressExternal =
+        keepLive &&
+        Boolean(prevSnapshot?.url) &&
+        !isAutoSyncLocalDevUrl(prevSnapshot.url) &&
+        (!status.active || !urlsHaveSameTarget(prevSnapshot.url, status.url ?? null));
+
+      this.patchBrowserState(sid, (prev) => ({
+        ...prev,
+        active: status.active || (this.browserViewMode === "live" && prev.active),
+        cdpActive: status.active,
+        cdpSyncedUrl: status.active ? (status.url ?? prev.cdpSyncedUrl) : null,
+        url:
+          this.browserViewMode === "live" && prev.active && prev.url
+            ? prev.url
+            : (status.url ?? (status.active ? prev.url : "")),
+        title:
+          this.browserViewMode === "live" && prev.active && prev.title
+            ? prev.title
+            : (status.title ?? (status.active ? prev.title : "")),
+        canGoBack:
+          this.browserViewMode === "live" && prev.active
+            ? prev.canGoBack
+            : Boolean(status.can_go_back),
+        canGoForward:
+          this.browserViewMode === "live" && prev.active
+            ? prev.canGoForward
+            : Boolean(status.can_go_forward),
+        consoleEntries: suppressExternal ? [] : prev.consoleEntries,
+        networkEntries: suppressExternal ? [] : prev.networkEntries,
+        consoleErrorCount: suppressExternal ? 0 : status.console_errors,
+        networkErrorCount: suppressExternal ? 0 : status.network_errors,
+        screenshotDataUrl: !suppressExternal && status.active ? prev.screenshotDataUrl : null,
+        snapshot: !suppressExternal && status.active ? prev.snapshot : null,
+      }));
+      if (status.active && !suppressExternal) {
+        const tasks: Promise<void>[] = [this.refreshBrowserLogs(sid)];
+        if (this.browserViewMode === "agent") {
+          tasks.push(this.refreshBrowserScreenshot(sid));
+        }
+        await Promise.allSettled(tasks);
+      }
+    } catch {
+      // Ignore transient browser status errors
+    }
+  }
+
+  async refreshBrowserScreenshot(sessionId?: string, fullPage = false): Promise<void> {
+    const sid = sessionId ?? this.activeSessionId;
+    if (!sid || !this.connection.connected) return;
+    try {
+      const res = await browserScreenshot(sid, fullPage);
+      const mime = res.mime || "image/png";
+      this.patchBrowserState(sid, (prev) => ({
+        ...prev,
+        screenshotDataUrl: `data:${mime};base64,${res.data_base64}`,
+        viewport: { width: res.width, height: res.height },
+      }));
+    } catch (err) {
+      this.patchBrowserState(sid, (prev) => ({
+        ...prev,
+        error: formatErr(err),
+      }));
+    }
+  }
+
+  async refreshBrowserSnapshot(sessionId?: string): Promise<void> {
+    const sid = sessionId ?? this.activeSessionId;
+    if (!sid || !this.connection.connected) return;
+    try {
+      const snap = await browserSnapshot(sid);
+      this.patchBrowserState(sid, (prev) => ({
+        ...prev,
+        url: snap.url || prev.url,
+        title: snap.title || prev.title,
+        snapshot: snap,
+      }));
+    } catch (err) {
+      this.patchBrowserState(sid, (prev) => ({
+        ...prev,
+        error: formatErr(err),
+      }));
+    }
+  }
+
+  async refreshBrowserLogs(sessionId?: string): Promise<void> {
+    const sid = sessionId ?? this.activeSessionId;
+    if (!sid || !this.connection.connected) return;
+    const [conRes, netRes] = await Promise.allSettled([
+      browserConsole(sid, MAX_BROWSER_LOG_ENTRIES),
+      browserNetwork(sid, { limit: MAX_BROWSER_LOG_ENTRIES }),
+    ]);
+    this.patchBrowserState(sid, (prev) => {
+      const consoleEntries =
+        conRes.status === "fulfilled"
+          ? conRes.value.entries.slice(-MAX_BROWSER_LOG_ENTRIES)
+          : prev.consoleEntries;
+      const networkEntries =
+        netRes.status === "fulfilled"
+          ? netRes.value.entries.slice(-MAX_BROWSER_LOG_ENTRIES)
+          : prev.networkEntries;
+      return {
+        ...prev,
+        consoleEntries,
+        networkEntries,
+        consoleErrorCount:
+          conRes.status === "fulfilled"
+            ? consoleEntries.filter((e) => e.is_error).length
+            : prev.consoleErrorCount,
+        networkErrorCount:
+          netRes.status === "fulfilled"
+            ? countNetworkErrors(networkEntries)
+            : prev.networkErrorCount,
+      };
+    });
+  }
+
+  async openOrNavigateBrowser(
+    rawUrl: string,
+    bounds?: { x: number; y: number; width: number; height: number },
+  ): Promise<void> {
+    const url = normalizeBrowserUrl(rawUrl);
+    if (this.browserViewMode === "live" && isTauriRuntime()) {
+      const key = this.currentBrowserKey;
+      const autoSyncCdp = isAutoSyncLocalDevUrl(url);
+      this.patchBrowserState(key, (prev) => ({
+        ...prev,
+        active: true,
+        url,
+        loading: true,
+        error: null,
+        cdpError: null,
+        consoleEntries: autoSyncCdp ? prev.consoleEntries : [],
+        networkEntries: autoSyncCdp ? prev.networkEntries : [],
+        consoleErrorCount: autoSyncCdp ? prev.consoleErrorCount : 0,
+        networkErrorCount: autoSyncCdp ? prev.networkErrorCount : 0,
+        screenshotDataUrl: autoSyncCdp ? prev.screenshotDataUrl : null,
+        snapshot: autoSyncCdp ? prev.snapshot : null,
+      }));
+      if (bounds) {
+        this.pendingLiveNav = null;
+        this.embeddedLiveUrl = url;
+        try {
+          const ev = await embeddedBrowserOpen({ url, ...bounds });
+          if (ev) {
+            this.handleEmbeddedBrowserEvent(ev);
+          }
+        } catch (err) {
+          this.embeddedLiveUrl = "";
+          this.patchBrowserState(key, (prev) => ({
+            ...prev,
+            loading: false,
+            error: formatErr(err),
+          }));
+        }
+      } else {
+        this.pendingLiveNav = { url, nonce: ++this.pendingLiveNavSeq };
+      }
+      if (autoSyncCdp && this.connection.connected && this.activeSessionId) {
+        void this.syncBrowserCdp(this.activeSessionId, url, true);
+      }
+      return;
+    }
+
+    await this.ensureConnectedForAction();
+    const sid = await this.ensureBrowserSessionId();
+    this.patchBrowserState(sid, (prev) => ({
+      ...prev,
+      loading: true,
+      error: null,
+      cdpError: null,
+    }));
+    await this.syncBrowserCdp(sid, url, false);
+  }
+
+  async runBrowserNav(action: "back" | "forward" | "reload"): Promise<void> {
+    if (this.browserViewMode === "live" && isTauriRuntime()) {
+      const key = this.currentBrowserKey;
+      try {
+        await embeddedBrowserNav(action);
+      } catch (err) {
+        this.patchBrowserState(key, (prev) => ({
+          ...prev,
+          error: formatErr(err),
+        }));
+      }
+      return;
+    }
+    await this.runBrowserAction(action);
+  }
+
+  async runBrowserAction(
+    action: BrowserActionKind,
+    opts?: { selector?: string; text?: string; submit?: boolean; script?: string },
+  ): Promise<void> {
+    if (!this.activeSessionId) return;
+    const sid = this.activeSessionId;
+    await this.ensureConnectedForAction();
+    this.patchBrowserState(sid, (prev) => ({
+      ...prev,
+      loading: true,
+      error: null,
+    }));
+    try {
+      const res = await browserAction({
+        sessionId: sid,
+        action,
+        selector: opts?.selector,
+        text: opts?.text,
+        submit: opts?.submit,
+        script: opts?.script,
+      });
+      this.cdpSyncedUrls.set(sid, res.page.url);
+      this.patchBrowserState(sid, (prev) => ({
+        ...prev,
+        active: true,
+        cdpActive: true,
+        cdpSyncedUrl: res.page.url,
+        cdpError: null,
+        url: res.page.url,
+        title: res.page.title,
+        viewport: res.page.viewport,
+        canGoBack: Boolean(res.page.can_go_back),
+        canGoForward: Boolean(res.page.can_go_forward),
+        loading: false,
+        error: null,
+      }));
+      const tasks: Promise<void>[] = [this.refreshBrowserLogs(sid)];
+      if (this.browserViewMode === "agent") {
+        tasks.push(this.refreshBrowserScreenshot(sid));
+      } else if (this.browserViewMode === "dom") {
+        tasks.push(this.refreshBrowserSnapshot(sid));
+      }
+      await Promise.allSettled(tasks);
+    } catch (err) {
+      await this.handleActionError(err);
+      this.patchBrowserState(sid, (prev) => ({
+        ...prev,
+        loading: false,
+        error: formatErr(err),
+      }));
+    }
+  }
+
+  async closeBrowserSession(): Promise<void> {
+    const key = this.currentBrowserKey;
+    const sid = this.activeSessionId;
+    if (sid) {
+      const timer = this.browserRefreshTimers.get(sid);
+      if (timer) {
+        clearTimeout(timer);
+        this.browserRefreshTimers.delete(sid);
+      }
+    }
+    this.patchBrowserState(key, (prev) => ({
+      ...prev,
+      loading: true,
+      error: null,
+    }));
+    try {
+      this.pendingLiveNav = null;
+      if (isTauriRuntime()) {
+        await embeddedBrowserClose();
+      }
+      this.embeddedLiveUrl = "";
+      if (sid && this.connection.connected && this.browserStates[sid]?.cdpActive) {
+        await browserClose(sid);
+      }
+      if (sid) {
+        this.cdpSyncedUrls.delete(sid);
+      }
+      this.browserStates = {
+        ...this.browserStates,
+        [key]: defaultBrowserState(),
+      };
+    } catch (err) {
+      this.patchBrowserState(key, (prev) => ({
+        ...prev,
+        loading: false,
+        error: formatErr(err),
+      }));
+    }
+  }
+
+  clearBrowserLogs(kind: "console" | "network" | "all"): void {
+    const sid = this.currentBrowserKey;
+    this.patchBrowserState(sid, (prev) => ({
+      ...prev,
+      consoleEntries: kind === "console" || kind === "all" ? [] : prev.consoleEntries,
+      consoleErrorCount:
+        kind === "console" || kind === "all" ? 0 : prev.consoleErrorCount,
+      networkEntries: kind === "network" || kind === "all" ? [] : prev.networkEntries,
+      networkErrorCount:
+        kind === "network" || kind === "all" ? 0 : prev.networkErrorCount,
+    }));
+  }
+
+  dismissBrowserError(): void {
+    const sid = this.currentBrowserKey;
+    this.patchBrowserState(sid, (prev) => ({
+      ...prev,
+      error: null,
+    }));
   }
 
   async resolveApproval(
@@ -2685,6 +3332,97 @@ class AxvelStore {
       return;
     }
 
+    if (ev.topic === "browser.updated") {
+      const data = ev.data as BrowserUpdatedData;
+      const sid = ev.session_id ?? data.session_id;
+      if (!sid) return;
+      if (data.active && data.url) {
+        this.cdpSyncedUrls.set(sid, data.url);
+      } else if (!data.active) {
+        this.cdpSyncedUrls.delete(sid);
+      }
+      const prevState = this.browserStates[sid];
+      const keepLive = this.browserViewMode === "live" && Boolean(prevState?.active);
+      const suppressExternal =
+        keepLive &&
+        Boolean(prevState?.url) &&
+        !isAutoSyncLocalDevUrl(prevState.url) &&
+        (!data.active || !urlsHaveSameTarget(prevState.url, data.url ?? null));
+
+      this.patchBrowserState(sid, (prev) => ({
+        ...prev,
+        active: data.active || (this.browserViewMode === "live" && prev.active),
+        cdpActive: data.active,
+        cdpSyncedUrl: data.active ? (data.url ?? prev.cdpSyncedUrl) : null,
+        url:
+          keepLive && prev.url
+            ? prev.url
+            : (data.url ?? (data.active ? prev.url : prev.active ? prev.url : "")),
+        title:
+          keepLive && prev.title
+            ? prev.title
+            : (data.title ?? (data.active ? prev.title : prev.active ? prev.title : "")),
+        canGoBack: keepLive ? prev.canGoBack : Boolean(data.can_go_back),
+        canGoForward: keepLive ? prev.canGoForward : Boolean(data.can_go_forward),
+        consoleEntries: suppressExternal ? [] : prev.consoleEntries,
+        networkEntries: suppressExternal ? [] : prev.networkEntries,
+        consoleErrorCount: suppressExternal ? 0 : data.console_errors,
+        networkErrorCount: suppressExternal ? 0 : data.network_errors,
+        loading: keepLive ? prev.loading : false,
+        error: null,
+        screenshotDataUrl: !suppressExternal && data.active ? prev.screenshotDataUrl : null,
+        snapshot: !suppressExternal && data.active ? prev.snapshot : null,
+      }));
+      if (
+        data.active &&
+        !suppressExternal &&
+        this.workbenchTabs.some((t) => t.kind === "browser")
+      ) {
+        this.scheduleBrowserVisualRefresh(sid);
+      }
+      return;
+    }
+
+    if (ev.topic === "browser.console_entry") {
+      const data = ev.data as BrowserConsoleEntryData;
+      const sid = ev.session_id ?? data.session_id;
+      if (!sid) return;
+      this.patchBrowserState(sid, (prev) => {
+        if (this.isExternalLiveUnattached(prev)) {
+          return prev;
+        }
+        const consoleEntries = [...prev.consoleEntries, data.entry].slice(
+          -MAX_BROWSER_LOG_ENTRIES,
+        );
+        return {
+          ...prev,
+          consoleEntries,
+          consoleErrorCount: consoleEntries.filter((e) => e.is_error).length,
+        };
+      });
+      return;
+    }
+
+    if (ev.topic === "browser.network_entry") {
+      const data = ev.data as BrowserNetworkEntryData;
+      const sid = ev.session_id ?? data.session_id;
+      if (!sid) return;
+      this.patchBrowserState(sid, (prev) => {
+        if (this.isExternalLiveUnattached(prev)) {
+          return prev;
+        }
+        const networkEntries = [...prev.networkEntries, data.entry].slice(
+          -MAX_BROWSER_LOG_ENTRIES,
+        );
+        return {
+          ...prev,
+          networkEntries,
+          networkErrorCount: countNetworkErrors(networkEntries),
+        };
+      });
+      return;
+    }
+
     const sessionId = ev.session_id;
     if (!sessionId) return;
 
@@ -2768,6 +3506,13 @@ class AxvelStore {
           }
           if ((data.hooks_ran?.length ?? 0) > 0) {
             void this.refreshLspAndHooks();
+          }
+          if (
+            found.kind === "tool" &&
+            found.name.startsWith("browser_") &&
+            this.workbenchTabs.some((t) => t.kind === "browser")
+          ) {
+            this.scheduleBrowserVisualRefresh(sessionId);
           }
         }
         break;

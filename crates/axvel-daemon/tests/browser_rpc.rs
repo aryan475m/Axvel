@@ -198,6 +198,7 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
                 session_id: session.id.clone(),
                 url: Some(blocked.to_owned()),
                 viewport: None,
+                user_initiated: false,
             })
             .await
             .expect_err("policy should block dangerous or unapproved external URL");
@@ -210,12 +211,66 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
             .call::<BrowserNavigate>(BrowserNavigateParams {
                 session_id: session.id.clone(),
                 url: blocked.to_owned(),
+                user_initiated: false,
             })
             .await
             .expect_err("browser.navigate should enforce policy");
         assert!(
             matches!(nav_err, IpcError::Rpc { code, .. } if code == error_codes::POLICY_DENIED),
             "unexpected nav error for {blocked}: {nav_err}"
+        );
+    }
+
+    // 2b. User-initiated external https:// URLs bypass the agent network policy check
+    // (tested via browser.navigate with no active CDP session so it passes policy -> NOT_FOUND
+    // without depending on external internet access), while dangerous schemes remain blocked.
+    for external_ok in ["https://google.com", "https://example.com/"] {
+        let nav_res = client
+            .call::<BrowserNavigate>(BrowserNavigateParams {
+                session_id: session.id.clone(),
+                url: external_ok.to_owned(),
+                user_initiated: true,
+            })
+            .await
+            .expect_err("no active CDP session yet");
+        assert!(
+            matches!(nav_res, IpcError::Rpc { code, .. } if code == error_codes::NOT_FOUND),
+            "user_initiated navigation to {external_ok} should pass policy (got {nav_res})"
+        );
+    }
+
+    for dangerous in [
+        "javascript:alert(1)",
+        "chrome://settings",
+        "file:///etc/passwd",
+    ] {
+        let open_err = client
+            .call::<BrowserOpen>(BrowserOpenParams {
+                session_id: session.id.clone(),
+                url: Some(dangerous.to_owned()),
+                viewport: None,
+                user_initiated: true,
+            })
+            .await
+            .expect_err("dangerous scheme must still be blocked when user_initiated=true");
+        assert!(
+            matches!(open_err, IpcError::Rpc { code, .. } if code == error_codes::POLICY_DENIED),
+            "unexpected open error for {dangerous}: {open_err}"
+        );
+
+        let nav_err = client
+            .call::<BrowserNavigate>(BrowserNavigateParams {
+                session_id: session.id.clone(),
+                url: dangerous.to_owned(),
+                user_initiated: true,
+            })
+            .await
+            .expect_err(
+                "dangerous scheme must still be blocked on navigate when user_initiated=true",
+            );
+        assert!(
+            matches!(nav_err, IpcError::Rpc { code, .. } if code == error_codes::POLICY_DENIED),
+            "unexpected nav error for {dangerous}: {nav_err}"
         );
     }
 
@@ -245,6 +300,7 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
                     session_id: session.id.clone(),
                     url: Some(base_url.clone()),
                     viewport: None,
+                    user_initiated: false,
                 })
                 .await
                 .expect("browser.open local url");

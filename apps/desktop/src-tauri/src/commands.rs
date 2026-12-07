@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use axvel_protocol::events::EventEnvelope;
 use serde_json::Value;
-use tauri::State;
 use tauri::ipc::Channel;
+use tauri::{AppHandle, State, Window};
 use tracing::debug;
 
 use crate::bridge::{ConnectionStatusDto, DaemonBridge};
+use crate::embedded_browser::{self, EmbeddedBrowserEventDto, EmbeddedBrowserState};
 
 /// Return the current daemon connection status.
 #[tauri::command]
@@ -153,6 +154,63 @@ pub fn toggle_devtools(window: tauri::WebviewWindow) -> bool {
         let _ = window;
         false
     }
+}
+
+/// Create or navigate the native embedded child webview at the given logical bounds.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn embedded_browser_open(
+    app: AppHandle,
+    window: Window,
+    state: State<'_, EmbeddedBrowserState>,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<EmbeddedBrowserEventDto, String> {
+    embedded_browser::open_or_navigate(app, window, state.inner(), url, x, y, width, height).await
+}
+
+/// Update the logical position and dimensions of the embedded child webview.
+#[tauri::command]
+pub fn embedded_browser_set_bounds(
+    app: AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    embedded_browser::set_bounds(&app, x, y, width, height)
+}
+
+/// Show or hide the embedded child webview so UI overlays are never occluded.
+#[tauri::command]
+pub fn embedded_browser_set_visible(
+    app: AppHandle,
+    state: State<'_, EmbeddedBrowserState>,
+    visible: bool,
+) -> Result<(), String> {
+    embedded_browser::set_visible(&app, state.inner(), visible)
+}
+
+/// Trigger `"back"`, `"forward"`, or `"reload"` on the embedded child webview.
+#[tauri::command]
+pub fn embedded_browser_nav(
+    app: AppHandle,
+    state: State<'_, EmbeddedBrowserState>,
+    action: String,
+) -> Result<(), String> {
+    embedded_browser::navigate_action(&app, state.inner(), &action)
+}
+
+/// Close and destroy the embedded child webview.
+#[tauri::command]
+pub fn embedded_browser_close(
+    app: AppHandle,
+    state: State<'_, EmbeddedBrowserState>,
+) -> Result<(), String> {
+    embedded_browser::close(&app, state.inner())
 }
 
 #[cfg(test)]

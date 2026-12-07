@@ -2,26 +2,28 @@
 
 pub mod bridge;
 pub mod commands;
+pub mod embedded_browser;
 
 use tauri::{Emitter, Manager};
 use tracing::warn;
 
 use crate::bridge::DaemonBridge;
+use crate::embedded_browser::EmbeddedBrowserState;
 
 /// Build and run the Tauri v2 desktop application.
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    let filter = axvel_core::build_env_filter("info").unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("info,chromiumoxide::handler=error")
+    });
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let bridge = DaemonBridge::new();
+    let embedded_browser_state = EmbeddedBrowserState::new();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(bridge)
+        .manage(embedded_browser_state)
         .setup(|app| {
             let status_handle = app.handle().clone();
             let bridge_state = status_handle.state::<DaemonBridge>();
@@ -60,6 +62,11 @@ pub fn run() {
             commands::default_workspace_dir,
             commands::workspace_git_branch,
             commands::toggle_devtools,
+            commands::embedded_browser_open,
+            commands::embedded_browser_set_bounds,
+            commands::embedded_browser_set_visible,
+            commands::embedded_browser_nav,
+            commands::embedded_browser_close,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Axvel desktop shell");

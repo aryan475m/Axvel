@@ -52,6 +52,12 @@
   }
 
   $effect(() => {
+    if (openMenu !== null) {
+      return store.registerBlockingOverlay();
+    }
+  });
+
+  $effect(() => {
     if (store.composerFocusSeq > 0) {
       void tick().then(() => {
         textareaEl?.focus();

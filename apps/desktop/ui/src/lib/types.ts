@@ -47,7 +47,10 @@ export type EventTopic =
   | "diagnostics.updated"
   | "terminal.output"
   | "terminal.exit"
-  | "session.updated";
+  | "session.updated"
+  | "browser.updated"
+  | "browser.console_entry"
+  | "browser.network_entry";
 
 export interface EventEnvelope {
   seq: number;
@@ -714,7 +717,8 @@ export type WorkbenchTabKind =
   | "hardware"
   | "terminal"
   | "mission_control"
-  | "artifact";
+  | "artifact"
+  | "browser";
 
 export interface WorkbenchTab {
   id: string;
@@ -995,3 +999,156 @@ export type TimelineItem =
       message: string;
       ts: string;
     };
+
+export interface BrowserViewportDto {
+  width: number;
+  height: number;
+}
+
+export interface BrowserPageInfoDto {
+  session_id: string;
+  url: string;
+  title: string;
+  viewport: BrowserViewportDto;
+  can_go_back?: boolean;
+  can_go_forward?: boolean;
+}
+
+export interface BrowserElementDto {
+  index: number;
+  tag: string;
+  role?: string | null;
+  selector: string;
+  text: string;
+  href?: string | null;
+  input_type?: string | null;
+  value?: string | null;
+  disabled: boolean;
+}
+
+export interface BrowserConsoleEntryDto {
+  ts: string;
+  level: string;
+  text: string;
+  source?: string | null;
+  is_error: boolean;
+}
+
+export interface BrowserNetworkEntryDto {
+  ts: string;
+  request_id: string;
+  method: string;
+  url: string;
+  status?: number | null;
+  status_text?: string | null;
+  resource_type?: string | null;
+  failed: boolean;
+  error_text?: string | null;
+}
+
+export type BrowserActionKind =
+  | "click"
+  | "type"
+  | "eval"
+  | "reload"
+  | "back"
+  | "forward";
+
+export interface BrowserPageResult {
+  page: BrowserPageInfoDto;
+}
+
+export interface BrowserActionResult {
+  page: BrowserPageInfoDto;
+  result?: unknown;
+}
+
+export interface BrowserSnapshotResult {
+  url: string;
+  title: string;
+  text: string;
+  elements: BrowserElementDto[];
+}
+
+export interface BrowserScreenshotResult {
+  blob_hash: string;
+  mime: string;
+  width: number;
+  height: number;
+  data_base64: string;
+}
+
+export interface BrowserConsoleResult {
+  entries: BrowserConsoleEntryDto[];
+}
+
+export interface BrowserNetworkResult {
+  entries: BrowserNetworkEntryDto[];
+}
+
+export interface BrowserStatusResult {
+  active: boolean;
+  url?: string | null;
+  title?: string | null;
+  console_errors: number;
+  network_errors: number;
+  can_go_back?: boolean;
+  can_go_forward?: boolean;
+}
+
+export interface BrowserCloseResult {
+  closed: boolean;
+}
+
+export interface BrowserUpdatedData {
+  session_id: string;
+  active: boolean;
+  url?: string | null;
+  title?: string | null;
+  console_errors: number;
+  network_errors: number;
+  can_go_back?: boolean;
+  can_go_forward?: boolean;
+}
+
+export interface BrowserConsoleEntryData {
+  session_id: string;
+  entry: BrowserConsoleEntryDto;
+}
+
+export interface BrowserNetworkEntryData {
+  session_id: string;
+  entry: BrowserNetworkEntryDto;
+}
+
+export type BrowserViewMode = "live" | "dom" | "agent";
+
+export interface EmbeddedBrowserEventDto {
+  active: boolean;
+  url: string;
+  title: string;
+  loading: boolean;
+  can_go_back: boolean;
+  can_go_forward: boolean;
+}
+
+export interface BrowserSessionState {
+  active: boolean;
+  url: string;
+  title: string;
+  viewport: BrowserViewportDto;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  cdpActive: boolean;
+  cdpSyncedUrl: string | null;
+  cdpSyncing: boolean;
+  cdpError: string | null;
+  screenshotDataUrl: string | null;
+  snapshot: BrowserSnapshotResult | null;
+  consoleEntries: BrowserConsoleEntryDto[];
+  networkEntries: BrowserNetworkEntryDto[];
+  consoleErrorCount: number;
+  networkErrorCount: number;
+  loading: boolean;
+  error: string | null;
+}

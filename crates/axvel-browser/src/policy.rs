@@ -28,11 +28,85 @@ pub enum UrlClassification {
     },
 }
 
+/// Normalize a user-typed URL or bare domain (e.g. `google.com` -> `https://google.com`,
+/// `localhost:5173` -> `http://localhost:5173`) while leaving explicit schemes untouched.
+#[must_use]
+pub fn normalize_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return "about:blank".to_owned();
+    }
+    if trimmed.contains("://") {
+        return trimmed.to_owned();
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    for scheme in [
+        "javascript:",
+        "data:",
+        "about:",
+        "vbscript:",
+        "mailto:",
+        "blob:",
+        "view-source:",
+    ] {
+        if lower.starts_with(scheme) {
+            return trimmed.to_owned();
+        }
+    }
+
+    if trimmed.chars().any(char::is_whitespace) {
+        return trimmed.to_owned();
+    }
+
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
+    if authority.starts_with('[') {
+        let lower_auth = authority.to_ascii_lowercase();
+        let is_ipv6_loopback = lower_auth == "[::1]"
+            || lower_auth
+                .strip_prefix("[::1]:")
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+        if is_ipv6_loopback {
+            return format!("http://{trimmed}");
+        }
+        return trimmed.to_owned();
+    }
+
+    let (host, maybe_port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(port) = maybe_port
+        && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return trimmed.to_owned();
+    }
+
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower == "127.0.0.1"
+        || host_lower == "0.0.0.0"
+    {
+        return format!("http://{trimmed}");
+    }
+
+    if !host.is_empty() && host.contains('.') && !host.starts_with('.') && !host.ends_with('.') {
+        return format!("https://{trimmed}");
+    }
+
+    trimmed.to_owned()
+}
+
 /// Classify `raw_url` into [`UrlClassification::Local`], [`UrlClassification::External`],
 /// or [`UrlClassification::Blocked`].
 #[must_use]
 pub fn classify_url(raw_url: &str, allow_file_urls: bool) -> UrlClassification {
-    let trimmed = raw_url.trim();
+    let normalized = normalize_url(raw_url);
+    let trimmed = normalized.as_str();
     if trimmed.is_empty() {
         return UrlClassification::Blocked {
             reason: "URL cannot be empty".to_owned(),
@@ -176,6 +250,46 @@ mod tests {
         assert!(matches!(
             classify_url("file:///tmp/fixture.html", true),
             UrlClassification::External { ref host, .. } if host == "file"
+        ));
+    }
+
+    #[test]
+    fn normalizes_bare_domains_and_loopback_addresses() {
+        assert_eq!(normalize_url("google.com"), "https://google.com");
+        assert_eq!(normalize_url("docs.rs/tokio"), "https://docs.rs/tokio");
+        assert_eq!(normalize_url("localhost:5173"), "http://localhost:5173");
+        assert_eq!(
+            normalize_url("127.0.0.1:3000/app"),
+            "http://127.0.0.1:3000/app"
+        );
+        assert_eq!(normalize_url("[::1]:5173"), "http://[::1]:5173");
+
+        assert!(matches!(
+            classify_url("google.com", false),
+            UrlClassification::External { ref normalized_url, ref host }
+                if normalized_url == "https://google.com/" && host == "google.com"
+        ));
+        assert!(matches!(
+            classify_url("example.com:8080/api", false),
+            UrlClassification::External { ref normalized_url, ref host }
+                if normalized_url == "https://example.com:8080/api" && host == "example.com"
+        ));
+        assert!(matches!(
+            classify_url("localhost:5173", false),
+            UrlClassification::Local { ref normalized_url, ref host }
+                if normalized_url == "http://localhost:5173/" && host == "localhost"
+        ));
+        assert!(matches!(
+            classify_url("127.0.0.1:3000/app", false),
+            UrlClassification::Local { ref host, .. } if host == "127.0.0.1"
+        ));
+        assert!(matches!(
+            classify_url("[::1]:5173", false),
+            UrlClassification::Local { ref host, .. } if host == "[::1]"
+        ));
+        assert!(matches!(
+            classify_url("javascript:alert(1)", false),
+            UrlClassification::Blocked { .. }
         ));
     }
 }

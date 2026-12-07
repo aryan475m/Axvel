@@ -13,7 +13,7 @@ pub use discovery::{
     system_browser_candidates,
 };
 pub use error::BrowserError;
-pub use manager::BrowserManager;
-pub use policy::{UrlClassification, classify_url, validate_allowed_scheme};
+pub use manager::{BrowserManager, cdp_effective_launch_args, sanitize_headless_user_agent};
+pub use policy::{UrlClassification, classify_url, normalize_url, validate_allowed_scheme};
 pub use snapshot::{DOM_SNAPSHOT_JS, format_snapshot_for_agent, parse_png_dimensions};
 pub use telemetry::{BoundedRing, PageTelemetry};

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { store } from "../lib/store.svelte";
+
   interface Props {
     name: string;
     callId: string;
@@ -24,6 +26,10 @@
   }: Props = $props();
   let expanded = $state(false);
 
+  let isBrowserTool = $derived(
+    name === "browser_navigate" || name === "browser_screenshot" || name.startsWith("browser_"),
+  );
+
   let argsText = $derived.by(() => {
     try {
       return JSON.stringify(args, null, 2);
@@ -46,50 +52,62 @@
 </script>
 
 <div class="tool-row" class:is-error={status === "error"}>
-  <button
-    type="button"
-    class="tool-trigger"
-    onclick={() => (expanded = !expanded)}
-    aria-expanded={expanded}
-  >
-    <span class="tool-left">
-      <span
-        class="dot"
-        class:running={status === "running"}
-        class:ok={status === "ok"}
-        class:err={status === "error"}
-      ></span>
-      <span class="tool-name mono">{name}</span>
-      {#if argsPreview}
-        <span class="tool-preview mono">{argsPreview}</span>
-      {/if}
-    </span>
-    <span class="tool-right">
-      {#if hooksRan && hooksRan.length > 0}
-        <span class="meta-pill mono" title={`Hooks: ${hooksRan.join(", ")}`}>
-          {hooksRan.length === 1 ? `hook:${hooksRan[0]}` : `${hooksRan.length} hooks`}
-        </span>
-      {/if}
-      {#if lspErrors !== null && lspErrors !== undefined}
+  <div class="tool-head">
+    <button
+      type="button"
+      class="tool-trigger"
+      onclick={() => (expanded = !expanded)}
+      aria-expanded={expanded}
+    >
+      <span class="tool-left">
         <span
-          class="meta-pill mono"
-          class:diag-err={lspErrors > 0}
-          class:diag-warn={lspErrors === 0 && (lspWarnings ?? 0) > 0}
-          class:diag-ok={lspErrors === 0 && (lspWarnings ?? 0) === 0}
-        >
-          {lspErrors > 0
-            ? `${lspErrors} err`
-            : (lspWarnings ?? 0) > 0
-              ? `${lspWarnings} warn`
-              : "lsp ok"}
-        </span>
-      {/if}
-      <span class="state-label mono">
-        {status === "running" ? "running" : status === "ok" ? "done" : "failed"}
+          class="dot"
+          class:running={status === "running"}
+          class:ok={status === "ok"}
+          class:err={status === "error"}
+        ></span>
+        <span class="tool-name mono">{name}</span>
+        {#if argsPreview}
+          <span class="tool-preview mono">{argsPreview}</span>
+        {/if}
       </span>
-      <span class="chevron" class:open={expanded}>▸</span>
-    </span>
-  </button>
+      <span class="tool-right">
+        {#if hooksRan && hooksRan.length > 0}
+          <span class="meta-pill mono" title={`Hooks: ${hooksRan.join(", ")}`}>
+            {hooksRan.length === 1 ? `hook:${hooksRan[0]}` : `${hooksRan.length} hooks`}
+          </span>
+        {/if}
+        {#if lspErrors !== null && lspErrors !== undefined}
+          <span
+            class="meta-pill mono"
+            class:diag-err={lspErrors > 0}
+            class:diag-warn={lspErrors === 0 && (lspWarnings ?? 0) > 0}
+            class:diag-ok={lspErrors === 0 && (lspWarnings ?? 0) === 0}
+          >
+            {lspErrors > 0
+              ? `${lspErrors} err`
+              : (lspWarnings ?? 0) > 0
+                ? `${lspWarnings} warn`
+                : "lsp ok"}
+          </span>
+        {/if}
+        <span class="state-label mono">
+          {status === "running" ? "running" : status === "ok" ? "done" : "failed"}
+        </span>
+        <span class="chevron" class:open={expanded}>▸</span>
+      </span>
+    </button>
+
+    {#if isBrowserTool}
+      <button
+        type="button"
+        class="open-browser-btn mono"
+        onclick={() => store.openBrowserTab()}
+      >
+        Open Browser →
+      </button>
+    {/if}
+  </div>
 
   {#if expanded}
     <div class="tool-detail">
@@ -126,8 +144,15 @@
     border-color: rgba(248, 113, 113, 0.35);
   }
 
+  .tool-head {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+
   .tool-trigger {
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     height: 32px;
     padding: 0 11px;
     border: none;
@@ -138,6 +163,25 @@
     gap: 10px;
     text-align: left;
     transition: background-color 110ms ease;
+  }
+
+  .open-browser-btn {
+    height: 22px;
+    margin-right: 8px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    flex-shrink: 0;
+    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+  }
+
+  .open-browser-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
   }
 
   .tool-trigger:hover {

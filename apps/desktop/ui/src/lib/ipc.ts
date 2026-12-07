@@ -10,12 +10,23 @@ import type {
   ArtifactStatus,
   ArtifactSummaryDto,
   AutonomyLevel,
+  BrowserActionKind,
+  BrowserActionResult,
+  BrowserCloseResult,
+  BrowserConsoleResult,
+  BrowserNetworkResult,
+  BrowserPageResult,
+  BrowserScreenshotResult,
+  BrowserSnapshotResult,
+  BrowserStatusResult,
+  BrowserViewportDto,
   CheckpointSummary,
   ConnectionStatus,
   ContentPart,
   DaemonDoctorResult,
   DiscoveredLocalServerDto,
   DownloadStatusDto,
+  EmbeddedBrowserEventDto,
   EventEnvelope,
   GitCommitResult,
   GitStageResult,
@@ -946,4 +957,146 @@ export async function setArtifactStatus(
     status,
   });
   return res.artifact;
+}
+
+export async function browserOpen(params: {
+  sessionId: string;
+  url?: string;
+  viewport?: BrowserViewportDto;
+  userInitiated?: boolean;
+}): Promise<BrowserPageResult> {
+  return rpcCall<BrowserPageResult>("browser.open", {
+    session_id: params.sessionId,
+    url: params.url ?? null,
+    viewport: params.viewport ?? null,
+    user_initiated: Boolean(params.userInitiated),
+  });
+}
+
+export async function browserNavigate(params: {
+  sessionId: string;
+  url: string;
+  userInitiated?: boolean;
+}): Promise<BrowserPageResult> {
+  return rpcCall<BrowserPageResult>("browser.navigate", {
+    session_id: params.sessionId,
+    url: params.url,
+    user_initiated: Boolean(params.userInitiated),
+  });
+}
+
+export async function browserAction(params: {
+  sessionId: string;
+  action: BrowserActionKind;
+  selector?: string;
+  text?: string;
+  submit?: boolean;
+  script?: string;
+}): Promise<BrowserActionResult> {
+  return rpcCall<BrowserActionResult>("browser.action", {
+    session_id: params.sessionId,
+    action: params.action,
+    selector: params.selector ?? null,
+    text: params.text ?? null,
+    submit: params.submit ?? null,
+    script: params.script ?? null,
+  });
+}
+
+export async function browserSnapshot(sessionId: string): Promise<BrowserSnapshotResult> {
+  return rpcCall<BrowserSnapshotResult>("browser.snapshot", {
+    session_id: sessionId,
+  });
+}
+
+export async function browserScreenshot(
+  sessionId: string,
+  fullPage?: boolean,
+): Promise<BrowserScreenshotResult> {
+  return rpcCall<BrowserScreenshotResult>("browser.screenshot", {
+    session_id: sessionId,
+    full_page: fullPage ?? null,
+  });
+}
+
+export async function browserConsole(
+  sessionId: string,
+  limit?: number,
+): Promise<BrowserConsoleResult> {
+  return rpcCall<BrowserConsoleResult>("browser.console", {
+    session_id: sessionId,
+    limit: limit ?? null,
+  });
+}
+
+export async function browserNetwork(
+  sessionId: string,
+  opts?: { errorsOnly?: boolean; limit?: number },
+): Promise<BrowserNetworkResult> {
+  return rpcCall<BrowserNetworkResult>("browser.network", {
+    session_id: sessionId,
+    errors_only: opts?.errorsOnly ?? null,
+    limit: opts?.limit ?? null,
+  });
+}
+
+export async function browserStatus(sessionId: string): Promise<BrowserStatusResult> {
+  return rpcCall<BrowserStatusResult>("browser.status", {
+    session_id: sessionId,
+  });
+}
+
+export async function browserClose(sessionId: string): Promise<BrowserCloseResult> {
+  return rpcCall<BrowserCloseResult>("browser.close", {
+    session_id: sessionId,
+  });
+}
+
+export async function embeddedBrowserOpen(params: {
+  url: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}): Promise<EmbeddedBrowserEventDto | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<EmbeddedBrowserEventDto>("embedded_browser_open", params);
+}
+
+export async function embeddedBrowserSetBounds(params: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("embedded_browser_set_bounds", params);
+}
+
+export async function embeddedBrowserSetVisible(visible: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("embedded_browser_set_visible", { visible });
+}
+
+export async function embeddedBrowserNav(
+  action: "back" | "forward" | "reload",
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("embedded_browser_nav", { action });
+}
+
+export async function embeddedBrowserClose(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("embedded_browser_close");
+}
+
+export async function onEmbeddedBrowserState(
+  handler: (event: EmbeddedBrowserEventDto) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<EmbeddedBrowserEventDto>("axvel://embedded-browser-state", (event) => {
+    handler(event.payload);
+  });
 }

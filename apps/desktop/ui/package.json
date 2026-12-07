@@ -8,6 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit",
+    "test": "node --test tests/url.test.ts",
     "tauri": "node ../run-tauri.mjs",
     "tauri:dev": "node ../run-tauri.mjs dev",
     "tauri:build": "node ../run-tauri.mjs build"

@@ -558,6 +558,12 @@ pub struct BrowserUpdatedData {
     pub console_errors: usize,
     /// Total failed/HTTP>=400 network entries in the session ring buffer.
     pub network_errors: usize,
+    /// Whether a non-blank previous history entry is available.
+    #[serde(default)]
+    pub can_go_back: bool,
+    /// Whether a non-blank forward history entry is available.
+    #[serde(default)]
+    pub can_go_forward: bool,
 }
 
 /// Payload for `browser.console_entry`.

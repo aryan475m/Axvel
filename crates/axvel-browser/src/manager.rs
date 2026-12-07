@@ -23,7 +23,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chromiumoxide::browser::{Browser, BrowserConfig as CdpBrowserConfig};
 use chromiumoxide::cdp::browser_protocol::network::{
     EnableParams as NetworkEnableParams, EventLoadingFailed, EventRequestWillBeSent,
-    EventResponseReceived,
+    EventResponseReceived, SetUserAgentOverrideParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, GetNavigationHistoryParams, NavigateToHistoryEntryParams,
@@ -42,9 +42,114 @@ use tracing::{debug, warn};
 
 use crate::discovery::discover_browser;
 use crate::error::BrowserError;
-use crate::policy::validate_allowed_scheme;
+use crate::policy::{normalize_url, validate_allowed_scheme};
 use crate::snapshot::{DOM_SNAPSHOT_JS, parse_png_dimensions};
 use crate::telemetry::PageTelemetry;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HistoryNavState {
+    can_go_back: bool,
+    can_go_forward: bool,
+    back_entry_id: Option<i64>,
+    forward_entry_id: Option<i64>,
+}
+
+fn is_blank_history_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
+}
+
+/// Curated Chromium launch flags replacing `chromiumoxide`'s `DEFAULT_ARGS` so
+/// `--enable-automation` is omitted and `--disable-blink-features=AutomationControlled`
+/// is always passed. Keys MUST NOT include leading `--` because `ArgsBuilder` prepends it.
+const CDP_SAFE_ARGS: &[(&str, &[&str])] = &[
+    ("disable-background-networking", &[]),
+    (
+        "enable-features",
+        &["NetworkService", "NetworkServiceInProcess"],
+    ),
+    ("disable-background-timer-throttling", &[]),
+    ("disable-backgrounding-occluded-windows", &[]),
+    ("disable-breakpad", &[]),
+    ("disable-client-side-phishing-detection", &[]),
+    ("disable-component-extensions-with-background-pages", &[]),
+    ("disable-default-apps", &[]),
+    ("disable-dev-shm-usage", &[]),
+    ("disable-features", &["TranslateUI"]),
+    ("disable-hang-monitor", &[]),
+    ("disable-ipc-flooding-protection", &[]),
+    ("disable-popup-blocking", &[]),
+    ("disable-prompt-on-repost", &[]),
+    ("disable-renderer-backgrounding", &[]),
+    ("disable-sync", &[]),
+    ("force-color-profile", &["srgb"]),
+    ("metrics-recording-only", &[]),
+    ("no-first-run", &[]),
+    ("password-store", &["basic"]),
+    ("use-mock-keychain", &[]),
+    ("enable-blink-features", &["IdleDetection"]),
+    ("disable-blink-features", &["AutomationControlled"]),
+    ("lang", &["en_US"]),
+];
+
+/// Return the effective CLI launch arguments used for headless CDP sessions.
+#[must_use]
+pub fn cdp_effective_launch_args() -> Vec<String> {
+    let mut out = vec![
+        "--headless=new".to_owned(),
+        "--hide-scrollbars".to_owned(),
+        "--mute-audio".to_owned(),
+    ];
+    for (key, values) in CDP_SAFE_ARGS {
+        if values.is_empty() {
+            out.push(format!("--{key}"));
+        } else {
+            out.push(format!("--{key}={}", values.join(",")));
+        }
+    }
+    out
+}
+
+/// Strip `HeadlessChrome` / `HeadlessEdg` markers from a User-Agent string if present.
+#[must_use]
+pub fn sanitize_headless_user_agent(ua: &str) -> Option<String> {
+    if ua.contains("HeadlessChrome") || ua.contains("HeadlessEdg") {
+        Some(
+            ua.replace("HeadlessChrome", "Chrome")
+                .replace("HeadlessEdg", "Edg"),
+        )
+    } else {
+        None
+    }
+}
+
+fn compute_history_nav(current_index: i64, entries: &[(i64, &str)]) -> HistoryNavState {
+    let Ok(cur) = usize::try_from(current_index) else {
+        return HistoryNavState::default();
+    };
+    if cur >= entries.len() {
+        return HistoryNavState::default();
+    }
+
+    let back_entry_id = entries[..cur]
+        .iter()
+        .rev()
+        .find(|(_, url)| !is_blank_history_url(url))
+        .map(|(id, _)| *id);
+    let forward_entry_id = entries
+        .get(cur + 1..)
+        .into_iter()
+        .flatten()
+        .find(|(_, url)| !is_blank_history_url(url))
+        .map(|(id, _)| *id);
+
+    HistoryNavState {
+        can_go_back: back_entry_id.is_some(),
+        can_go_forward: forward_entry_id.is_some(),
+        back_entry_id,
+        forward_entry_id,
+    }
+}
 
 /// Manages isolated headless Chromium/Edge sessions keyed by Axvel [`SessionId`].
 pub struct BrowserManager {
@@ -123,12 +228,13 @@ impl BrowserManager {
         url: Option<&str>,
         viewport: Option<BrowserViewportDto>,
     ) -> Result<BrowserPageInfoDto, BrowserError> {
-        if let Some(target_url) = url {
+        let normalized_url = url.map(normalize_url);
+        if let Some(ref target_url) = normalized_url {
             validate_allowed_scheme(target_url, self.config.allow_file_urls)?;
         }
 
         if let Some(existing) = self.sessions.lock().await.get(session_id).cloned() {
-            if let Some(target_url) = url {
+            if let Some(ref target_url) = normalized_url {
                 self.navigate_session(&existing, target_url, None).await?;
             }
             let info = self.page_info(&existing).await?;
@@ -148,7 +254,8 @@ impl BrowserManager {
         let profile_dir = temp_dir.keep();
 
         let timeout = Duration::from_millis(self.config.timeout_ms.max(5_000));
-        let cdp_cfg = CdpBrowserConfig::builder()
+        let mut cdp_builder = CdpBrowserConfig::builder()
+            .disable_default_args()
             .chrome_executable(&discovered.path)
             .user_data_dir(&profile_dir)
             .new_headless_mode()
@@ -163,12 +270,18 @@ impl BrowserManager {
             }))
             .port(0)
             .launch_timeout(timeout)
-            .request_timeout(timeout)
-            .build()
-            .map_err(|err| {
-                remove_dir_best_effort(&profile_dir);
-                BrowserError::LaunchFailed(err)
-            })?;
+            .request_timeout(timeout);
+        for (key, values) in CDP_SAFE_ARGS {
+            if values.is_empty() {
+                cdp_builder = cdp_builder.arg(*key);
+            } else {
+                cdp_builder = cdp_builder.arg((*key, *values));
+            }
+        }
+        let cdp_cfg = cdp_builder.build().map_err(|err| {
+            remove_dir_best_effort(&profile_dir);
+            BrowserError::LaunchFailed(err)
+        })?;
 
         let launch_res = tokio::time::timeout(timeout, Browser::launch(cdp_cfg)).await;
         let (mut browser, mut handler) = match launch_res {
@@ -221,6 +334,13 @@ impl BrowserManager {
             }
         };
 
+        if let Ok(ua) = browser.user_agent().await
+            && let Some(clean_ua) = sanitize_headless_user_agent(&ua)
+        {
+            let _ = page
+                .set_user_agent(SetUserAgentOverrideParams::new(clean_ua))
+                .await;
+        }
         if let Err(err) = page.enable_runtime().await {
             debug!("failed to enable CDP Runtime domain: {err}");
         }
@@ -248,7 +368,7 @@ impl BrowserManager {
             profile_dir: StdMutex::new(Some(profile_dir)),
         });
 
-        if let Some(target_url) = url
+        if let Some(ref target_url) = normalized_url
             && !target_url.eq_ignore_ascii_case("about:blank")
             && let Err(err) = self.navigate_session(&session, target_url, None).await
         {
@@ -273,14 +393,16 @@ impl BrowserManager {
         url: &str,
         wait_until: Option<&str>,
     ) -> Result<BrowserPageInfoDto, BrowserError> {
-        validate_allowed_scheme(url, self.config.allow_file_urls)?;
+        let normalized = normalize_url(url);
+        validate_allowed_scheme(&normalized, self.config.allow_file_urls)?;
         if let Some(session) = self.sessions.lock().await.get(session_id).cloned() {
-            self.navigate_session(&session, url, wait_until).await?;
+            self.navigate_session(&session, &normalized, wait_until)
+                .await?;
             let info = self.page_info(&session).await?;
             self.emit_updated(session_id, &session, Some(&info)).await;
             Ok(info)
         } else {
-            let info = self.open(session_id, Some(url), None).await?;
+            let info = self.open(session_id, Some(&normalized), None).await?;
             if let Some(wait) = wait_until
                 && let Some(session) = self.sessions.lock().await.get(session_id).cloned()
             {
@@ -297,9 +419,11 @@ impl BrowserManager {
         url: &str,
         wait_until: Option<&str>,
     ) -> Result<BrowserPageInfoDto, BrowserError> {
-        validate_allowed_scheme(url, self.config.allow_file_urls)?;
+        let normalized = normalize_url(url);
+        validate_allowed_scheme(&normalized, self.config.allow_file_urls)?;
         let session = self.require_session(session_id).await?;
-        self.navigate_session(&session, url, wait_until).await?;
+        self.navigate_session(&session, &normalized, wait_until)
+            .await?;
         let info = self.page_info(&session).await?;
         self.emit_updated(session_id, &session, Some(&info)).await;
         Ok(info)
@@ -344,15 +468,27 @@ impl BrowserManager {
             .await?
             .map_err(|e| BrowserError::Cdp(format!("navigation history failed: {e}")))?;
 
-        let target_idx = history.result.current_index as isize + delta;
-        if target_idx >= 0
-            && let Some(entry) = history.result.entries.get(target_idx as usize)
-        {
+        let pairs: Vec<(i64, &str)> = history
+            .result
+            .entries
+            .iter()
+            .map(|e| (e.id, e.url.as_str()))
+            .collect();
+        let nav = compute_history_nav(history.result.current_index, &pairs);
+        let target_id = if delta < 0 {
+            nav.back_entry_id
+        } else if delta > 0 {
+            nav.forward_entry_id
+        } else {
+            None
+        };
+
+        if let Some(entry_id) = target_id {
             self.with_timeout(
                 "navigate history entry",
                 session
                     .page
-                    .execute(NavigateToHistoryEntryParams::new(entry.id)),
+                    .execute(NavigateToHistoryEntryParams::new(entry_id)),
             )
             .await?
             .map_err(|e| BrowserError::Cdp(format!("history navigation failed: {e}")))?;
@@ -626,6 +762,8 @@ impl BrowserManager {
                 title: None,
                 console_errors: 0,
                 network_errors: 0,
+                can_go_back: false,
+                can_go_forward: false,
             });
         };
 
@@ -639,9 +777,11 @@ impl BrowserManager {
         Ok(BrowserStatusResult {
             active: true,
             url: info.as_ref().map(|i| i.url.clone()),
-            title: info.map(|i| i.title),
+            title: info.as_ref().map(|i| i.title.clone()),
             console_errors,
             network_errors,
+            can_go_back: info.as_ref().is_some_and(|i| i.can_go_back),
+            can_go_forward: info.as_ref().is_some_and(|i| i.can_go_forward),
         })
     }
 
@@ -663,6 +803,8 @@ impl BrowserManager {
                 title: None,
                 console_errors: 0,
                 network_errors: 0,
+                can_go_back: false,
+                can_go_forward: false,
             })
         {
             let _ = bus
@@ -694,6 +836,8 @@ impl BrowserManager {
                     title: None,
                     console_errors: 0,
                     network_errors: 0,
+                    can_go_back: false,
+                    can_go_forward: false,
                 })
             {
                 bus.publish_ephemeral(Some(session_id), EventTopic::BrowserUpdated, payload);
@@ -741,6 +885,25 @@ impl BrowserManager {
         Ok(())
     }
 
+    async fn history_nav_state(&self, session: &BrowserSession) -> HistoryNavState {
+        let Ok(Ok(history)) = self
+            .with_timeout(
+                "read navigation history",
+                session.page.execute(GetNavigationHistoryParams::default()),
+            )
+            .await
+        else {
+            return HistoryNavState::default();
+        };
+        let pairs: Vec<(i64, &str)> = history
+            .result
+            .entries
+            .iter()
+            .map(|e| (e.id, e.url.as_str()))
+            .collect();
+        compute_history_nav(history.result.current_index, &pairs)
+    }
+
     async fn page_info(
         &self,
         session: &BrowserSession,
@@ -756,12 +919,15 @@ impl BrowserManager {
             .map_err(|e| BrowserError::Cdp(format!("read title failed: {e}")))?
             .unwrap_or_default();
         let viewport = session.viewport.lock().map(|g| *g).unwrap_or_default();
+        let nav = self.history_nav_state(session).await;
 
         Ok(BrowserPageInfoDto {
             session_id: session.session_id.clone(),
             url,
             title,
             viewport,
+            can_go_back: nav.can_go_back,
+            can_go_forward: nav.can_go_forward,
         })
     }
 
@@ -786,6 +952,8 @@ impl BrowserManager {
             title: info.map(|i| i.title.clone()),
             console_errors,
             network_errors,
+            can_go_back: info.is_some_and(|i| i.can_go_back),
+            can_go_forward: info.is_some_and(|i| i.can_go_forward),
         }) {
             let _ = bus
                 .publish(
@@ -1100,5 +1268,101 @@ fn format_remote_object(obj: &RemoteObject) -> String {
         unserializable.clone().into()
     } else {
         format!("{:?}", obj.r#type)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_history_nav_skips_about_blank_entries() {
+        assert_eq!(
+            compute_history_nav(1, &[(1, "about:blank"), (2, "http://localhost:5173/")]),
+            HistoryNavState {
+                can_go_back: false,
+                can_go_forward: false,
+                back_entry_id: None,
+                forward_entry_id: None,
+            }
+        );
+
+        assert_eq!(
+            compute_history_nav(
+                2,
+                &[
+                    (1, "about:blank"),
+                    (2, "http://localhost:5173/"),
+                    (3, "http://localhost:5173/docs"),
+                ]
+            ),
+            HistoryNavState {
+                can_go_back: true,
+                can_go_forward: false,
+                back_entry_id: Some(2),
+                forward_entry_id: None,
+            }
+        );
+
+        assert_eq!(
+            compute_history_nav(
+                1,
+                &[
+                    (10, "http://localhost:5173/a"),
+                    (11, "http://localhost:5173/b"),
+                    (12, "about:blank"),
+                    (13, "http://localhost:5173/c"),
+                ]
+            ),
+            HistoryNavState {
+                can_go_back: true,
+                can_go_forward: true,
+                back_entry_id: Some(10),
+                forward_entry_id: Some(13),
+            }
+        );
+
+        assert_eq!(
+            compute_history_nav(-1, &[(1, "http://localhost:5173/")]),
+            HistoryNavState::default()
+        );
+    }
+
+    #[test]
+    fn cdp_launch_args_use_new_headless_and_exclude_automation_flags() {
+        let args = cdp_effective_launch_args();
+        assert!(args.iter().any(|a| a == "--headless=new"));
+        assert!(
+            args.iter()
+                .any(|a| a == "--disable-blink-features=AutomationControlled")
+        );
+        assert!(
+            !args.iter().any(|a| a == "--headless"),
+            "legacy --headless must never be passed"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--enable-automation"),
+            "--enable-automation must not be passed"
+        );
+        assert!(
+            !args.iter().any(|a| a.starts_with("---")),
+            "keys must not double-prefix dashes: {args:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_headless_user_agent_removes_headless_tokens() {
+        let dirty = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/132.0.0.0 Safari/537.36 Edg/132.0.0.0";
+        let cleaned = sanitize_headless_user_agent(dirty).expect("sanitized");
+        assert!(!cleaned.contains("HeadlessChrome"));
+        assert!(cleaned.contains("Chrome/132.0.0.0"));
+
+        let dirty_edge = "Mozilla/5.0 HeadlessEdg/132.0.0.0";
+        let cleaned_edge = sanitize_headless_user_agent(dirty_edge).expect("sanitized edge");
+        assert!(!cleaned_edge.contains("HeadlessEdg"));
+        assert!(cleaned_edge.contains("Edg/132.0.0.0"));
+
+        let clean = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/132.0.0.0";
+        assert_eq!(sanitize_headless_user_agent(clean), None);
     }
 }
