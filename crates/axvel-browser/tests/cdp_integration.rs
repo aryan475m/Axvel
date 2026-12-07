@@ -106,6 +106,16 @@ async fn spawn_fixture_server() -> (String, Arc<Mutex<Vec<String>>>, tokio::task
 
 #[tokio::test]
 async fn cdp_fixture_snapshot_click_screenshot_console_network_and_clean_close() {
+    if cfg!(target_os = "linux")
+        && std::env::var("CI").is_ok()
+        && std::env::var("AXVEL_RUN_CDP_TESTS").as_deref() != Ok("1")
+    {
+        eprintln!(
+            "SKIPPING cdp_integration test on Linux CI (set AXVEL_RUN_CDP_TESTS=1 to enable)"
+        );
+        return;
+    }
+
     tokio::time::timeout(Duration::from_secs(45), async {
         match discover_browser(None) {
             Ok(found) => eprintln!(

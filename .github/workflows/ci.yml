@@ -27,6 +27,7 @@ jobs:
 
   rust:
     name: Rust Workspace (${{ matrix.os }})
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:

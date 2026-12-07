@@ -93,7 +93,7 @@ const CDP_SAFE_ARGS: &[(&str, &[&str])] = &[
 ];
 
 /// Maximum time allowed for a browser process to launch and expose its CDP endpoint.
-const MAX_BROWSER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BROWSER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Additional Chromium flags required on Linux when unprivileged user namespaces
 /// are restricted (e.g., Ubuntu 24.04 AppArmor, CI runners, or running as root).
@@ -357,7 +357,7 @@ impl BrowserManager {
                 has_touch: false,
             }))
             .port(0)
-            .launch_timeout(launch_timeout)
+            .launch_timeout(Duration::from_secs(20))
             .request_timeout(timeout);
         for (key, values) in CDP_SAFE_ARGS {
             if values.is_empty() {
@@ -368,8 +368,9 @@ impl BrowserManager {
         }
         #[cfg(target_os = "linux")]
         if needs_no_sandbox() {
+            cdp_builder = cdp_builder.no_sandbox();
             for flag in LINUX_NO_SANDBOX_ARGS {
-                if !CDP_SAFE_ARGS.iter().any(|(k, _)| *k == *flag) {
+                if *flag != "no-sandbox" && !CDP_SAFE_ARGS.iter().any(|(k, _)| *k == *flag) {
                     cdp_builder = cdp_builder.arg(*flag);
                 }
             }
@@ -1263,11 +1264,16 @@ impl BrowserSession {
         let maybe_browser = self.browser.lock().await.take();
         if let Some(mut browser) = maybe_browser {
             let _ = tokio::time::timeout(Duration::from_secs(2), browser.close()).await;
+
+            if let Ok(mut tasks) = self.tasks.lock() {
+                for handle in tasks.drain(..) {
+                    handle.abort();
+                }
+            }
+
             let _ = tokio::time::timeout(Duration::from_secs(2), browser.kill()).await;
             let _ = tokio::time::timeout(Duration::from_secs(2), browser.wait()).await;
-        }
-
-        if let Ok(mut tasks) = self.tasks.lock() {
+        } else if let Ok(mut tasks) = self.tasks.lock() {
             for handle in tasks.drain(..) {
                 handle.abort();
             }
