@@ -101,6 +101,17 @@ import {
 } from "./ipc";
 import { splitFilePath } from "./fileIcons";
 import { isAutoSyncLocalDevUrl, normalizeBrowserUrl, urlsHaveSameTarget } from "./url";
+import {
+  checkForUpdate,
+  downloadAndInstallUpdate,
+  getCurrentAppVersion,
+  restartApp,
+  type AvailableUpdateInfo,
+  type Update,
+  type UpdateProgress,
+  type UpdaterStatus,
+} from "./updater";
+import pkg from "../../package.json";
 import type {
   ApprovalDecision,
   ApprovalRequestedData,
@@ -389,6 +400,14 @@ class AxvelStore {
   lastSeq = $state<number>(0);
   globalError = $state<string | null>(null);
 
+  /* App updates */
+  appVersion = $state<string>(pkg.version);
+  updateStatus = $state<UpdaterStatus>("idle");
+  updateInfo = $state<AvailableUpdateInfo | null>(null);
+  updateProgress = $state<UpdateProgress | null>(null);
+  updateError = $state<string | null>(null);
+  updateBannerDismissed = $state(false);
+
   private initialized = false;
   private eventStreamAttached = false;
   private draftExplicit = false;
@@ -406,6 +425,7 @@ class AxvelStore {
   private cdpSyncedUrls = new Map<string, string>();
   private cdpSyncingUrls = new Map<string, string>();
   private pendingLiveNavSeq = 0;
+  private pendingUpdate: Update | null = null;
 
   hasBlockingOverlay = $derived(
     this.commandPaletteOpen ||
@@ -709,6 +729,10 @@ class AxvelStore {
     this.initialized = true;
     this.connecting = true;
     this.applyDensityAttr();
+    void getCurrentAppVersion().then((v) => {
+      this.appVersion = v;
+    });
+    void this.checkForUpdates(false);
 
     try {
       const defaultWs = await getDefaultWorkspaceDir();
@@ -813,6 +837,89 @@ class AxvelStore {
       clearTimeout(timer);
     }
     this.browserRefreshTimers.clear();
+    if (this.pendingUpdate) {
+      void this.pendingUpdate.close().catch(() => {});
+      this.pendingUpdate = null;
+    }
+  }
+
+  async checkForUpdates(manual = false): Promise<void> {
+    if (this.updateStatus === "checking" || this.updateStatus === "downloading") {
+      return;
+    }
+    if (!isTauriRuntime()) {
+      if (manual) {
+        this.updateStatus = "error";
+        this.updateError = "Updates are only available in the Axvel desktop app.";
+      }
+      return;
+    }
+    if (import.meta.env.DEV && !manual) {
+      return;
+    }
+
+    this.updateStatus = "checking";
+    this.updateError = null;
+    try {
+      const update = await checkForUpdate({ manual });
+      if (update) {
+        if (this.pendingUpdate) {
+          void this.pendingUpdate.close().catch(() => {});
+        }
+        this.pendingUpdate = update;
+        this.updateInfo = {
+          version: update.version,
+          currentVersion: update.currentVersion,
+          date: update.date ?? null,
+          body: update.body ?? null,
+        };
+        this.updateProgress = null;
+        this.updateStatus = "available";
+        this.updateBannerDismissed = false;
+      } else {
+        if (this.pendingUpdate) {
+          void this.pendingUpdate.close().catch(() => {});
+          this.pendingUpdate = null;
+        }
+        this.updateInfo = null;
+        this.updateProgress = null;
+        this.updateStatus = manual ? "up_to_date" : "idle";
+      }
+    } catch (err) {
+      if (manual) {
+        this.updateStatus = "error";
+        this.updateError = formatErr(err);
+      } else {
+        this.updateStatus = "idle";
+      }
+    }
+  }
+
+  async installAvailableUpdate(): Promise<void> {
+    if (!this.pendingUpdate || this.updateStatus === "downloading") {
+      return;
+    }
+    this.updateStatus = "downloading";
+    this.updateError = null;
+    this.updateProgress = { downloaded: 0, total: null, pct: null };
+
+    try {
+      await downloadAndInstallUpdate(this.pendingUpdate, (progress) => {
+        this.updateProgress = progress;
+      });
+      this.updateStatus = "ready_to_restart";
+    } catch (err) {
+      this.updateStatus = "error";
+      this.updateError = formatErr(err);
+    }
+  }
+
+  async confirmRestartForUpdate(): Promise<void> {
+    await restartApp();
+  }
+
+  dismissUpdateBanner(): void {
+    this.updateBannerDismissed = true;
   }
 
   clearError(): void {

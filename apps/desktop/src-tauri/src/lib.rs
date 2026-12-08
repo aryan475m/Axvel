@@ -20,8 +20,13 @@ pub fn run() {
     let bridge = DaemonBridge::new();
     let embedded_browser_state = EmbeddedBrowserState::new();
 
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    #[cfg(desktop)]
+    let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init());
+
+    let app = builder
         .manage(bridge)
         .manage(embedded_browser_state)
         .setup(|app| {

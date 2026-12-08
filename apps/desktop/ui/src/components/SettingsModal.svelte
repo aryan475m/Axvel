@@ -25,6 +25,10 @@
     }
   }
 
+  function formatMb(bytes: number): string {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
   function handleBackdropClick(e: MouseEvent): void {
     if (e.target === e.currentTarget) {
       store.closeSettings();
@@ -164,6 +168,112 @@
               {/each}
             {:else}
               <div class="placeholder-row">Click Run doctor to inspect SQLite, hardware probe, and providers.</div>
+            {/if}
+          </div>
+
+          <div class="group">
+            <div class="group-head">
+              <div class="group-title">Updates</div>
+              {#if store.updateStatus === "up_to_date"}
+                <span class="status-tag mono ok">UP TO DATE</span>
+              {:else if store.updateStatus === "available"}
+                <span class="status-tag mono warn">UPDATE AVAILABLE</span>
+              {:else if store.updateStatus === "ready_to_restart"}
+                <span class="status-tag mono ok">READY TO RESTART</span>
+              {:else if store.updateStatus === "error"}
+                <span class="status-tag mono err">ERROR</span>
+              {/if}
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">
+                  Axvel Desktop <span class="badge mono" style="margin-left: 6px;">v{store.appVersion}</span>
+                </div>
+                <div class="setting-desc">
+                  {#if store.updateStatus === "checking"}
+                    Checking GitHub Releases for updates…
+                  {:else if store.updateStatus === "up_to_date"}
+                    You are running the latest version of Axvel.
+                  {:else if store.updateStatus === "available" && store.updateInfo}
+                    Version <span class="mono">v{store.updateInfo.version}</span> is ready to download and install.
+                  {:else if store.updateStatus === "downloading"}
+                    Downloading update…
+                    {#if store.updateProgress}
+                      <span class="mono">
+                        {#if store.updateProgress.pct !== null}
+                          {store.updateProgress.pct}%
+                        {/if}
+                        {#if store.updateProgress.total}
+                          ({formatMb(store.updateProgress.downloaded)} / {formatMb(store.updateProgress.total)})
+                        {:else if store.updateProgress.downloaded > 0}
+                          ({formatMb(store.updateProgress.downloaded)})
+                        {/if}
+                      </span>
+                    {/if}
+                  {:else if store.updateStatus === "ready_to_restart" && store.updateInfo}
+                    Update <span class="mono">v{store.updateInfo.version}</span> installed. Restart Axvel to finish applying it.
+                  {:else if store.updateStatus === "error"}
+                    {store.updateError ?? "Could not check for updates."}
+                  {:else}
+                    Signed automatic updates via GitHub Releases.
+                  {/if}
+                </div>
+              </div>
+
+              <div class="update-actions">
+                {#if store.updateStatus === "ready_to_restart"}
+                  <button
+                    type="button"
+                    class="cta-btn"
+                    onclick={() => void store.confirmRestartForUpdate()}
+                  >
+                    Restart Now
+                  </button>
+                {:else if store.updateInfo && (store.updateStatus === "available" || store.updateStatus === "error")}
+                  <button
+                    type="button"
+                    class="cta-btn"
+                    onclick={() => void store.installAvailableUpdate()}
+                  >
+                    Install &amp; Restart
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="action-btn"
+                  disabled={store.updateStatus === "checking" || store.updateStatus === "downloading"}
+                  onclick={() => void store.checkForUpdates(true)}
+                >
+                  {store.updateStatus === "checking" ? "Checking…" : "Check for Updates"}
+                </button>
+              </div>
+            </div>
+
+            {#if store.updateStatus === "downloading"}
+              <div class="update-progress-wrap" aria-label="Update download progress">
+                <div class="update-progress-track">
+                  <div
+                    class="update-progress-fill"
+                    class:indeterminate={store.updateProgress?.pct === null}
+                    style={store.updateProgress?.pct !== null
+                      ? `width: ${store.updateProgress?.pct ?? 0}%`
+                      : undefined}
+                  ></div>
+                </div>
+              </div>
+            {/if}
+
+            {#if store.updateInfo?.body}
+              <div class="update-notes-wrap">
+                <div class="update-notes-head">
+                  <span>Release Notes · v{store.updateInfo.version}</span>
+                  {#if store.updateInfo.date}
+                    <span class="mono">{store.updateInfo.date.slice(0, 10)}</span>
+                  {/if}
+                </div>
+                <pre class="update-notes-body">{store.updateInfo.body}</pre>
+              </div>
             {/if}
           </div>
         {:else if store.settingsTab === "models"}
@@ -763,9 +873,105 @@
     flex-shrink: 0;
   }
 
-  .action-btn:hover {
+  .action-btn:hover:not(:disabled) {
     background: var(--bg-hover);
     border-color: var(--border-strong);
+  }
+
+  .action-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .cta-btn {
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 6px;
+    border: 1px solid var(--cta-bg);
+    background: var(--cta-bg);
+    color: var(--cta-text);
+    font-size: 12px;
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .cta-btn:hover {
+    background: var(--cta-hover);
+    border-color: var(--cta-hover);
+  }
+
+  .update-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .update-progress-wrap {
+    padding: 0 14px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .update-progress-wrap:last-child {
+    border-bottom: none;
+  }
+
+  .update-progress-track {
+    height: 4px;
+    width: 100%;
+    border-radius: 999px;
+    background: var(--bg-chrome);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .update-progress-fill {
+    height: 100%;
+    background: var(--cta-bg);
+    transition: width 120ms ease;
+  }
+
+  .update-progress-fill.indeterminate {
+    width: 35%;
+    animation: update-indeterminate 1.1s ease-in-out infinite;
+  }
+
+  @keyframes update-indeterminate {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(320%);
+    }
+  }
+
+  .update-notes-wrap {
+    padding: 10px 14px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: var(--bg-chrome);
+  }
+
+  .update-notes-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .update-notes-body {
+    margin: 0;
+    max-height: 140px;
+    overflow-y: auto;
+    font-family: var(--font-sans);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
   }
 
   .link-btn {
@@ -808,6 +1014,11 @@
   .status-tag.err {
     background: var(--status-err-bg);
     color: var(--status-err);
+  }
+
+  .status-tag.warn {
+    background: var(--status-warn-bg);
+    color: var(--status-warn);
   }
 
   .status-tag.muted {

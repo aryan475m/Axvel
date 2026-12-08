@@ -133,6 +133,49 @@
           class:sidebar-closed={!store.sidebarOpen}
           class:workbench-open={store.workbenchOpen}
         >
+          {#if store.updateInfo && !store.updateBannerDismissed && (store.updateStatus === "available" || store.updateStatus === "ready_to_restart")}
+            <div class="update-banner" role="status">
+              <div class="update-msg">
+                <span class="update-dot" class:ready={store.updateStatus === "ready_to_restart"}></span>
+                <span>
+                  {#if store.updateStatus === "ready_to_restart"}
+                    Update <span class="mono">v{store.updateInfo.version}</span> installed — restart Axvel to finish.
+                  {:else}
+                    Update <span class="mono">v{store.updateInfo.version}</span> is available.
+                  {/if}
+                </span>
+              </div>
+              <div class="err-actions">
+                {#if store.updateStatus === "ready_to_restart"}
+                  <button
+                    type="button"
+                    class="conn-retry"
+                    onclick={() => void store.confirmRestartForUpdate()}
+                  >
+                    Restart now
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="conn-retry"
+                    onclick={() => store.openSettings("general")}
+                  >
+                    View update
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="update-dismiss"
+                  title="Dismiss update notice"
+                  aria-label="Dismiss update notice"
+                  onclick={() => store.dismissUpdateBanner()}
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+          {/if}
+
           {#if !store.connection.connected && !store.connecting}
             <div class="conn-banner" role="alert">
               <div class="conn-msg">
@@ -384,5 +427,59 @@
 
   .err-dismiss:hover {
     background: rgba(248, 113, 113, 0.16);
+  }
+
+  .update-banner {
+    margin: 12px auto 0;
+    width: calc(100% - 48px);
+    max-width: 780px;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .update-msg {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .update-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--status-warn);
+    flex-shrink: 0;
+  }
+
+  .update-dot.ready {
+    background: var(--status-ok);
+  }
+
+  .update-dismiss {
+    width: 22px;
+    height: 22px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 15px;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+  }
+
+  .update-dismiss:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
   }
 </style>
