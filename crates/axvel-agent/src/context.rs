@@ -22,7 +22,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AgentError;
-use crate::mcp::McpToolPointer;
+use crate::mcp::McpServerDirectoryEntry;
 use crate::skills::SkillPointer;
 
 const SYSTEM_PROMPT_MD: &str = include_str!("../../../assets/prompts/system.md");
@@ -234,7 +234,7 @@ impl ContextEngine {
         config: ContextConfig,
         tools: Arc<[ToolSpec]>,
         skills: &[SkillPointer],
-        mcp_pointers: &[McpToolPointer],
+        mcp_directory: &[McpServerDirectoryEntry],
     ) -> Self {
         let calibrator = TokenCalibrator::default();
         let frozen_prefix = build_frozen_prefix(
@@ -243,7 +243,7 @@ impl ContextEngine {
             &config,
             tools,
             skills,
-            mcp_pointers,
+            mcp_directory,
             &calibrator,
         );
 
@@ -274,7 +274,7 @@ impl ContextEngine {
         &mut self,
         mode: SessionMode,
         skills: &[SkillPointer],
-        mcp_pointers: &[McpToolPointer],
+        mcp_directory: &[McpServerDirectoryEntry],
     ) {
         if self.mode == mode {
             return;
@@ -286,7 +286,7 @@ impl ContextEngine {
             &self.config,
             Arc::clone(&self.frozen_prefix.tools),
             skills,
-            mcp_pointers,
+            mcp_directory,
             &self.calibrator,
         );
     }
@@ -519,7 +519,7 @@ impl ContextEngine {
         retained_messages: Vec<MessageRecordLite>,
         latest_compaction: Option<CompactionSummary>,
         skills: &[SkillPointer],
-        mcp_pointers: &[McpToolPointer],
+        mcp_directory: &[McpServerDirectoryEntry],
     ) {
         self.frozen_prefix = build_frozen_prefix(
             &self.workspace_root,
@@ -527,7 +527,7 @@ impl ContextEngine {
             &self.config,
             Arc::clone(&self.frozen_prefix.tools),
             skills,
-            mcp_pointers,
+            mcp_directory,
             &self.calibrator,
         );
         self.apply_compaction_summary(latest_compaction);
@@ -554,7 +554,7 @@ impl ContextEngine {
         store: &Store,
         session_id: &SessionId,
         skills: &[SkillPointer],
-        mcp_pointers: &[McpToolPointer],
+        mcp_directory: &[McpServerDirectoryEntry],
         cancel: &CancellationToken,
     ) -> Result<CompactionRecord, AgentError> {
         let tokens_before = self.usage().total_tokens();
@@ -613,7 +613,7 @@ impl ContextEngine {
             &self.config,
             Arc::clone(&self.frozen_prefix.tools),
             skills,
-            mcp_pointers,
+            mcp_directory,
             &self.calibrator,
         );
 
@@ -726,7 +726,7 @@ fn build_frozen_prefix(
     config: &ContextConfig,
     tools: Arc<[ToolSpec]>,
     skills: &[SkillPointer],
-    mcp_pointers: &[McpToolPointer],
+    mcp_directory: &[McpServerDirectoryEntry],
     calibrator: &TokenCalibrator,
 ) -> FrozenPrefixSnapshot {
     let mut parts = Vec::new();
@@ -753,25 +753,54 @@ fn build_frozen_prefix(
         parts.push(format!("## Workspace AGENTS.md\n{}", body.trim()));
     }
 
-    // Snapshot Manifest of Pointers (sorted deterministically).
-    let mut manifest_lines = Vec::new();
-    let mut sorted_skills = skills.to_vec();
-    sorted_skills.sort_by(|a, b| a.name.cmp(&b.name));
-    for sk in sorted_skills {
-        manifest_lines.push(format!("- skill `{}` — {}", sk.name, sk.trigger));
-    }
-    let mut sorted_mcp = mcp_pointers.to_vec();
-    sorted_mcp.sort_by(|a, b| a.server.cmp(&b.server).then_with(|| a.tool.cmp(&b.tool)));
-    for m in sorted_mcp {
-        manifest_lines.push(format!(
-            "- mcp `{}.{}` — {}",
-            m.server, m.tool, m.description
+    // Progressive Disclosure Tier 1 Catalog: compact, deterministically sorted 1-line entries only.
+    if !skills.is_empty() {
+        let mut sorted_skills = skills.to_vec();
+        sorted_skills.sort_by(|a, b| {
+            let ka = if a.id.is_empty() { &a.name } else { &a.id };
+            let kb = if b.id.is_empty() { &b.name } else { &b.id };
+            ka.cmp(kb).then_with(|| a.name.cmp(&b.name))
+        });
+        let skill_lines: Vec<String> = sorted_skills
+            .into_iter()
+            .map(|sk| {
+                let slug = if sk.id.is_empty() {
+                    sk.name.as_str()
+                } else {
+                    sk.id.as_str()
+                };
+                format!("- {slug}: {}", sk.trigger)
+            })
+            .collect();
+        parts.push(format!(
+            "## Available Skills (call `load_skill(slug)` when relevant)\n{}",
+            skill_lines.join("\n")
         ));
     }
-    if !manifest_lines.is_empty() {
+
+    if !mcp_directory.is_empty() {
+        let mut sorted_mcp = mcp_directory.to_vec();
+        sorted_mcp.sort_by(|a, b| a.server.cmp(&b.server));
+        let mcp_lines: Vec<String> = sorted_mcp
+            .into_iter()
+            .map(|entry| {
+                if entry.tool_count == 0 {
+                    format!(
+                        "- {}: 0 tools (call mcp_search_tools to discover)",
+                        entry.server
+                    )
+                } else {
+                    let mut preview = entry.top_tools.join(", ");
+                    if entry.tool_count > entry.top_tools.len() {
+                        preview.push_str(", ...");
+                    }
+                    format!("- {}: {} tools ({preview})", entry.server, entry.tool_count)
+                }
+            })
+            .collect();
         parts.push(format!(
-            "## Manifest of Pointers\n{}",
-            manifest_lines.join("\n")
+            "## MCP Servers (use `mcp_search_tools(query, server?)` then `mcp_call(server, tool, arguments)`)\n{}",
+            mcp_lines.join("\n")
         ));
     }
 

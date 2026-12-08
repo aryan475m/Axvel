@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use axvel_agent::{AgentError, ApprovePolicy, Effects, McpServerStatus, PolicyDecision};
+use axvel_agent::{AgentError, ApprovePolicy, Effects, PolicyDecision};
 use axvel_artifacts::{AddCommentRequest, ArtifactError};
 use axvel_browser::{BrowserError, UrlClassification, classify_url, discover_browser};
 use axvel_code::{CodeError, RepoMapIndex, SearchOptions, search_workspace};
@@ -57,14 +57,16 @@ use axvel_protocol::methods::{
     GitWorktreeCreateParams, GitWorktreeCreateResult, GitWorktreeList, GitWorktreeListParams,
     GitWorktreeListResult, GitWorktreeRemove, GitWorktreeRemoveParams, HooksList, HooksListParams,
     HooksListResult, HwSnapshot, InstalledModelDto, LspDiagnostics, LspDiagnosticsParams,
-    LspDiagnosticsResult, LspStatus, LspStatusParams, McpList, McpListResult, McpRestart,
-    McpRestartParams, McpServerDto, ModelCancelDownload, ModelCancelDownloadParams, ModelDownload,
-    ModelDownloadParams, ModelDownloadResult, ModelDownloads, ModelDownloadsResult,
-    ModelListInstalled, ModelListInstalledResult, ModelRecommend, ModelRecommendParams,
-    ModelRecommendResult, ModelScanLocal, ModelScanLocalParams, ModelScanLocalResult,
-    OrchestratorApprovePlan, OrchestratorApprovePlanParams, OrchestratorCancel,
-    OrchestratorCancelParams, OrchestratorCancelResult, OrchestratorGet, OrchestratorGetParams,
-    OrchestratorGetResult, OrchestratorList, OrchestratorListParams, OrchestratorListResult,
+    LspDiagnosticsResult, LspStatus, LspStatusParams, McpList, McpListParams, McpReload,
+    McpReloadParams, McpRemove, McpRemoveParams, McpRestart, McpRestartParams, McpTest,
+    McpTestParams, McpToggle, McpToggleParams, McpUpsert, McpUpsertParams, ModelCancelDownload,
+    ModelCancelDownloadParams, ModelDownload, ModelDownloadParams, ModelDownloadResult,
+    ModelDownloads, ModelDownloadsResult, ModelListInstalled, ModelListInstalledResult,
+    ModelRecommend, ModelRecommendParams, ModelRecommendResult, ModelScanLocal,
+    ModelScanLocalParams, ModelScanLocalResult, OrchestratorApprovePlan,
+    OrchestratorApprovePlanParams, OrchestratorCancel, OrchestratorCancelParams,
+    OrchestratorCancelResult, OrchestratorGet, OrchestratorGetParams, OrchestratorGetResult,
+    OrchestratorList, OrchestratorListParams, OrchestratorListResult,
     OrchestratorRequestPlanChanges, OrchestratorRequestPlanChangesParams, OrchestratorRetryNode,
     OrchestratorRetryNodeParams, OrchestratorRunResult, OrchestratorStart, OrchestratorStartParams,
     PolicyGet, PolicyGetParams, PolicySet, PolicySetParams, PolicyStatusResult,
@@ -79,8 +81,9 @@ use axvel_protocol::methods::{
     SessionListParams, SessionListResult, SessionMessageDto, SessionMessages,
     SessionMessagesParams, SessionMessagesResult, SessionPruneEmpty, SessionPruneEmptyParams,
     SessionPruneEmptyResult, SessionRename, SessionRenameParams, SessionSummary, SessionUpdate,
-    SessionUpdateParams, SideQuestionAsk, SideQuestionAskParams, SideQuestionAskResult,
-    SkillPointerDto, SkillsList, SkillsListResult, SkillsReload, SkillsReloadResult, TerminalClose,
+    SessionUpdateParams, SideQuestionAsk, SideQuestionAskParams, SideQuestionAskResult, SkillsList,
+    SkillsListParams, SkillsReload, SkillsReloadParams, SkillsRemove, SkillsRemoveParams,
+    SkillsToggle, SkillsToggleParams, SkillsUpsert, SkillsUpsertParams, TerminalClose,
     TerminalCloseParams, TerminalCreate, TerminalCreateParams, TerminalCreateResult,
     TerminalHistory, TerminalHistoryParams, TerminalHistoryResult, TerminalList,
     TerminalListResult, TerminalResize, TerminalResizeParams, TerminalSessionDto, TerminalWrite,
@@ -319,9 +322,50 @@ impl DaemonRpcHandler {
                 Ok(p) => self.handle_side_question_ask(p).await,
                 Err(e) => Err(e),
             },
-            SkillsList::METHOD => self.handle_skills_list(),
-            SkillsReload::METHOD => self.handle_skills_reload(),
-            McpList::METHOD => self.handle_mcp_list().await,
+            SkillsList::METHOD => match parse_params_default::<SkillsListParams>(params) {
+                Ok(p) => self.handle_skills_list(p),
+                Err(e) => Err(e),
+            },
+            SkillsUpsert::METHOD => match parse_params::<SkillsUpsertParams>(params) {
+                Ok(p) => self.handle_skills_upsert(p),
+                Err(e) => Err(e),
+            },
+            SkillsToggle::METHOD => match parse_params::<SkillsToggleParams>(params) {
+                Ok(p) => self.handle_skills_toggle(p),
+                Err(e) => Err(e),
+            },
+            SkillsRemove::METHOD => match parse_params::<SkillsRemoveParams>(params) {
+                Ok(p) => self.handle_skills_remove(p),
+                Err(e) => Err(e),
+            },
+            SkillsReload::METHOD => match parse_params_default::<SkillsReloadParams>(params) {
+                Ok(p) => self.handle_skills_reload(p),
+                Err(e) => Err(e),
+            },
+            McpList::METHOD => match parse_params_default::<McpListParams>(params) {
+                Ok(p) => self.handle_mcp_list(p).await,
+                Err(e) => Err(e),
+            },
+            McpUpsert::METHOD => match parse_params::<McpUpsertParams>(params) {
+                Ok(p) => self.handle_mcp_upsert(p).await,
+                Err(e) => Err(e),
+            },
+            McpRemove::METHOD => match parse_params::<McpRemoveParams>(params) {
+                Ok(p) => self.handle_mcp_remove(p).await,
+                Err(e) => Err(e),
+            },
+            McpToggle::METHOD => match parse_params::<McpToggleParams>(params) {
+                Ok(p) => self.handle_mcp_toggle(p).await,
+                Err(e) => Err(e),
+            },
+            McpTest::METHOD => match parse_params::<McpTestParams>(params) {
+                Ok(p) => self.handle_mcp_test(p).await,
+                Err(e) => Err(e),
+            },
+            McpReload::METHOD => match parse_params_default::<McpReloadParams>(params) {
+                Ok(p) => self.handle_mcp_reload(p).await,
+                Err(e) => Err(e),
+            },
             McpRestart::METHOD => match parse_params::<McpRestartParams>(params) {
                 Ok(p) => self.handle_mcp_restart(p).await,
                 Err(e) => Err(e),
@@ -2126,54 +2170,130 @@ impl DaemonRpcHandler {
         })
     }
 
-    fn handle_skills_list(&self) -> Result<Value, JsonRpcError> {
-        let guard = self
-            .service
-            .agent()
-            .skills()
-            .read()
-            .map_err(|_| internal_err("skill registry lock poisoned"))?;
-        let skills = guard
-            .pointers()
-            .into_iter()
-            .map(|p| SkillPointerDto {
-                name: p.name,
-                trigger: p.trigger,
-                source_path: p.source_path,
-            })
-            .collect();
-        ok_json(SkillsListResult { skills })
+    fn resolve_workspace_opt(&self, workspace: Option<PathBuf>) -> Option<PathBuf> {
+        workspace.or_else(|| self.service.default_workspace().map(Path::to_path_buf))
     }
 
-    fn handle_skills_reload(&self) -> Result<Value, JsonRpcError> {
-        let mut guard = self
-            .service
-            .agent()
-            .skills()
-            .write()
-            .map_err(|_| internal_err("skill registry lock poisoned"))?;
-        let diff = guard.reload().map_err(agent_to_rpc)?;
-        ok_json(SkillsReloadResult {
-            added: diff.added,
-            updated: diff.updated,
-            removed: diff.removed,
-        })
+    fn handle_skills_list(&self, mut params: SkillsListParams) -> Result<Value, JsonRpcError> {
+        params.workspace = self.resolve_workspace_opt(params.workspace);
+        let res = crate::extensions::skills_list(
+            self.service.paths(),
+            self.service.agent().skills(),
+            params,
+        )?;
+        ok_json(res)
     }
 
-    async fn handle_mcp_list(&self) -> Result<Value, JsonRpcError> {
-        let servers: Vec<McpServerStatus> = self.service.agent().mcp().list_servers().await;
-        let dtos = servers
-            .into_iter()
-            .map(|s| McpServerDto {
-                name: s.name,
-                transport_kind: s.transport_kind,
-                connected: s.connected,
-                schema_version: s.schema_version,
-                tool_count: s.tool_count,
-                last_error: s.last_error,
-            })
-            .collect();
-        ok_json(McpListResult { servers: dtos })
+    fn handle_skills_upsert(&self, mut params: SkillsUpsertParams) -> Result<Value, JsonRpcError> {
+        params.workspace = self.resolve_workspace_opt(params.workspace);
+        let res = crate::extensions::skills_upsert(
+            self.service.paths(),
+            self.service.agent().skills(),
+            params,
+        )?;
+        ok_json(res)
+    }
+
+    fn handle_skills_toggle(&self, mut params: SkillsToggleParams) -> Result<Value, JsonRpcError> {
+        params.workspace = self.resolve_workspace_opt(params.workspace);
+        let res = crate::extensions::skills_toggle(
+            self.service.paths(),
+            self.service.agent().skills(),
+            params,
+        )?;
+        ok_json(res)
+    }
+
+    fn handle_skills_remove(&self, mut params: SkillsRemoveParams) -> Result<Value, JsonRpcError> {
+        params.workspace = self.resolve_workspace_opt(params.workspace);
+        let res = crate::extensions::skills_remove(
+            self.service.paths(),
+            self.service.agent().skills(),
+            params,
+        )?;
+        ok_json(res)
+    }
+
+    fn handle_skills_reload(&self, mut params: SkillsReloadParams) -> Result<Value, JsonRpcError> {
+        params.workspace = self.resolve_workspace_opt(params.workspace);
+        let res = crate::extensions::skills_reload(
+            self.service.paths(),
+            self.service.agent().skills(),
+            params,
+        )?;
+        ok_json(res)
+    }
+
+    async fn handle_mcp_list(&self, mut params: McpListParams) -> Result<Value, JsonRpcError> {
+        params.workspace = self.resolve_workspace_opt(params.workspace);
+        let res = crate::extensions::mcp_list(
+            self.service.paths(),
+            self.service.secrets().as_ref(),
+            self.service.agent().mcp(),
+            params,
+        )
+        .await?;
+        ok_json(res)
+    }
+
+    async fn handle_mcp_upsert(&self, mut params: McpUpsertParams) -> Result<Value, JsonRpcError> {
+        params.workspace = self.resolve_workspace_opt(params.workspace);
+        let res = crate::extensions::mcp_upsert(
+            self.service.paths(),
+            self.service.secrets().as_ref(),
+            self.service.agent().mcp(),
+            params,
+        )
+        .await?;
+        ok_json(res)
+    }
+
+    async fn handle_mcp_remove(&self, mut params: McpRemoveParams) -> Result<Value, JsonRpcError> {
+        params.workspace = self.resolve_workspace_opt(params.workspace);
+        let res = crate::extensions::mcp_remove(
+            self.service.paths(),
+            self.service.secrets().as_ref(),
+            self.service.agent().mcp(),
+            params,
+        )
+        .await?;
+        ok_json(res)
+    }
+
+    async fn handle_mcp_toggle(&self, mut params: McpToggleParams) -> Result<Value, JsonRpcError> {
+        params.workspace = self.resolve_workspace_opt(params.workspace);
+        let res = crate::extensions::mcp_toggle(
+            self.service.paths(),
+            self.service.secrets().as_ref(),
+            self.service.agent().mcp(),
+            params,
+        )
+        .await?;
+        ok_json(res)
+    }
+
+    async fn handle_mcp_test(&self, mut params: McpTestParams) -> Result<Value, JsonRpcError> {
+        params.workspace = self.resolve_workspace_opt(params.workspace);
+        let res = crate::extensions::mcp_test(
+            self.service.paths(),
+            self.service.secrets().as_ref(),
+            self.service.agent().mcp(),
+            params,
+        )
+        .await?;
+        ok_json(res)
+    }
+
+    async fn handle_mcp_reload(&self, mut params: McpReloadParams) -> Result<Value, JsonRpcError> {
+        params.workspace = self.resolve_workspace_opt(params.workspace);
+        let res = crate::extensions::mcp_reload(
+            self.service.paths(),
+            self.service.secrets().as_ref(),
+            self.service.agent().mcp(),
+            params,
+        )
+        .await?;
+        ok_json(res)
     }
 
     async fn handle_mcp_restart(&self, params: McpRestartParams) -> Result<Value, JsonRpcError> {

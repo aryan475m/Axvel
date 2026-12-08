@@ -105,6 +105,18 @@ impl AxvelPaths {
         workspace_root.join(".axvel").join("config.toml")
     }
 
+    /// Global user skills directory (`~/.axvel/skills`).
+    #[must_use]
+    pub fn skills_dir(&self) -> PathBuf {
+        self.root.join("skills")
+    }
+
+    /// Workspace-local skills directory (`<workspace>/.axvel/skills`).
+    #[must_use]
+    pub fn workspace_skills_dir(workspace_root: &Path) -> PathBuf {
+        workspace_root.join(".axvel").join("skills")
+    }
+
     /// Create all core Axvel directories if they do not yet exist.
     pub fn ensure_dirs(&self) -> Result<(), CoreError> {
         for dir in [

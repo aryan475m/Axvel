@@ -56,8 +56,8 @@
           />
         </svg>
         <span>Skills &amp; MCP</span>
-        {#if store.skills.length > 0}
-          <span class="nav-count mono">{store.skills.length}</span>
+        {#if store.activeSkillsCount + store.enabledMcpCount > 0}
+          <span class="nav-count mono">{store.activeSkillsCount + store.enabledMcpCount}</span>
         {/if}
       </button>
 

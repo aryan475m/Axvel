@@ -4,6 +4,7 @@
 pub mod browser;
 pub mod error;
 pub mod events;
+pub mod extensions;
 pub mod hw;
 pub mod ids;
 pub mod jsonrpc;

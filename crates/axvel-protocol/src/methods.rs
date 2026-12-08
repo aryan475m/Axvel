@@ -9,6 +9,7 @@ use serde_json::Value;
 
 pub use crate::browser::*;
 use crate::events::{DiagnosticItem, EventTopic};
+pub use crate::extensions::*;
 use crate::hw::HardwareSnapshot;
 use crate::ids::{ApprovalId, CheckpointId, ModelId, SessionId, TurnId, WorkspaceId};
 use crate::jsonrpc::RpcMethod;
@@ -1890,105 +1891,8 @@ impl RpcMethod for SideQuestionAsk {
 }
 
 // ---------------------------------------------------------------------------
-// skills.* & mcp.*
+// skills.* & mcp.* (re-exported from crate::extensions)
 // ---------------------------------------------------------------------------
-
-/// Progressive skill pointer returned by `skills.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SkillPointerDto {
-    /// Skill name.
-    pub name: String,
-    /// Trigger condition / 1-line summary.
-    pub trigger: String,
-    /// Source `SKILL.md` path.
-    pub source_path: PathBuf,
-}
-
-/// `skills.list` RPC method.
-pub struct SkillsList;
-
-/// Result of `skills.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SkillsListResult {
-    /// Discovered skills.
-    pub skills: Vec<SkillPointerDto>,
-}
-
-impl RpcMethod for SkillsList {
-    const METHOD: &'static str = "skills.list";
-    type Params = EmptyParams;
-    type Result = SkillsListResult;
-}
-
-/// `skills.reload` RPC method.
-pub struct SkillsReload;
-
-/// Result of `skills.reload`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SkillsReloadResult {
-    /// Newly added skill names.
-    pub added: Vec<String>,
-    /// Updated skill names.
-    pub updated: Vec<String>,
-    /// Removed skill names.
-    pub removed: Vec<String>,
-}
-
-impl RpcMethod for SkillsReload {
-    const METHOD: &'static str = "skills.reload";
-    type Params = EmptyParams;
-    type Result = SkillsReloadResult;
-}
-
-/// MCP server status entry returned by `mcp.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct McpServerDto {
-    /// Server name.
-    pub name: String,
-    /// Transport kind (`"stdio"` or `"http"`).
-    pub transport_kind: String,
-    /// Whether the server is currently connected/initialized.
-    pub connected: bool,
-    /// Current schema cache version.
-    pub schema_version: u64,
-    /// Cached tool count.
-    pub tool_count: usize,
-    /// Last error, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-}
-
-/// `mcp.list` RPC method.
-pub struct McpList;
-
-/// Result of `mcp.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct McpListResult {
-    /// Configured MCP servers.
-    pub servers: Vec<McpServerDto>,
-}
-
-impl RpcMethod for McpList {
-    const METHOD: &'static str = "mcp.list";
-    type Params = EmptyParams;
-    type Result = McpListResult;
-}
-
-/// `mcp.restart` RPC method.
-pub struct McpRestart;
-
-/// Parameters for `mcp.restart`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct McpRestartParams {
-    /// Name of the MCP server to restart.
-    pub server: String,
-}
-
-impl RpcMethod for McpRestart {
-    const METHOD: &'static str = "mcp.restart";
-    type Params = McpRestartParams;
-    type Result = AckResult;
-}
 
 // ---------------------------------------------------------------------------
 // terminal.*
@@ -2533,6 +2437,11 @@ mod tests {
         let orch_start_schema = schemars::schema_for!(OrchestratorStartParams);
         let orch_get_schema = schemars::schema_for!(OrchestratorGetResult);
         let art_doc_schema = schemars::schema_for!(ArtifactDocumentDto);
+        let mcp_list_schema = schemars::schema_for!(McpListResult);
+        let mcp_upsert_schema = schemars::schema_for!(McpUpsertParams);
+        let mcp_test_schema = schemars::schema_for!(McpTestResult);
+        let skills_list_schema = schemars::schema_for!(SkillsListResult);
+        let skills_upsert_schema = schemars::schema_for!(SkillsUpsertParams);
 
         assert!(serde_json::to_value(&hello_schema).is_ok());
         assert!(serde_json::to_value(&hw_schema).is_ok());
@@ -2549,6 +2458,11 @@ mod tests {
         assert!(serde_json::to_value(&orch_start_schema).is_ok());
         assert!(serde_json::to_value(&orch_get_schema).is_ok());
         assert!(serde_json::to_value(&art_doc_schema).is_ok());
+        assert!(serde_json::to_value(&mcp_list_schema).is_ok());
+        assert!(serde_json::to_value(&mcp_upsert_schema).is_ok());
+        assert!(serde_json::to_value(&mcp_test_schema).is_ok());
+        assert!(serde_json::to_value(&skills_list_schema).is_ok());
+        assert!(serde_json::to_value(&skills_upsert_schema).is_ok());
     }
 
     #[test]

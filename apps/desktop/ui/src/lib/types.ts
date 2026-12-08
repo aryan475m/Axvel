@@ -666,25 +666,77 @@ export interface SessionMessageDto {
   turn_id?: string | null;
 }
 
-export interface SkillPointerDto {
-  name: string;
-  trigger: string;
-  source_path: string;
+export type ConfigScope = "global" | "workspace";
+export type McpTransportKind = "stdio" | "http" | "sse";
+export type McpServerState = "connected" | "disconnected" | "error";
+
+export interface McpKeyValueDto {
+  key: string;
+  value?: string | null;
+  is_secret: boolean;
+  has_secret: boolean;
 }
+
+export interface McpKeyValueInput {
+  key: string;
+  value?: string | null;
+  is_secret: boolean;
+}
+
+export interface McpToolSummaryDto {
+  name: string;
+  description: string;
+  input_schema: unknown;
+  schema_summary?: string | null;
+}
+
+export interface McpServerDto {
+  name: string;
+  scope: ConfigScope;
+  transport: McpTransportKind;
+  transport_kind: string;
+  command?: string | null;
+  args: string[];
+  env: McpKeyValueDto[];
+  url?: string | null;
+  headers: McpKeyValueDto[];
+  enabled: boolean;
+  status: McpServerState;
+  connected: boolean;
+  schema_version: number;
+  tool_count: number;
+  tools: McpToolSummaryDto[];
+  last_error?: string | null;
+}
+
+export interface McpTestResult {
+  server: McpServerDto;
+  ok: boolean;
+  latency_ms: number;
+  error?: string | null;
+}
+
+export interface SkillDto {
+  id: string;
+  name: string;
+  description: string;
+  trigger: string;
+  scope: ConfigScope;
+  path: string;
+  source_path: string;
+  enabled: boolean;
+  triggers: string[];
+  body: string;
+  preview: string;
+}
+
+export type SkillPointerDto = SkillDto;
 
 export interface SkillsReloadResult {
   added: string[];
   updated: string[];
   removed: string[];
-}
-
-export interface McpServerDto {
-  name: string;
-  transport_kind: string;
-  connected: boolean;
-  schema_version: number;
-  tool_count: number;
-  last_error?: string | null;
+  skills: SkillDto[];
 }
 
 export interface DoctorCheck {
@@ -921,6 +973,7 @@ export type SettingsTab =
   | "general"
   | "models"
   | "providers"
+  | "extensions"
   | "usage"
   | "permissions"
   | "hooks_lsp"

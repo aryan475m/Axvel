@@ -2,6 +2,7 @@
   import { formatCompactTokens, formatExactTokens } from "../lib/format";
   import { store } from "../lib/store.svelte";
   import type { SettingsTab } from "../lib/types";
+  import ExtensionsPanel from "./ExtensionsPanel.svelte";
   import ModelsRuntimePanel from "./ModelsRuntimePanel.svelte";
   import ProvidersPanel from "./ProvidersPanel.svelte";
 
@@ -9,6 +10,7 @@
     { id: "general", label: "General" },
     { id: "models", label: "Models & Runtime" },
     { id: "providers", label: "Providers & Keys" },
+    { id: "extensions", label: "MCP & Skills" },
     { id: "usage", label: "Usage" },
     { id: "permissions", label: "Permissions" },
     { id: "hooks_lsp", label: "Hooks & LSP" },
@@ -22,6 +24,8 @@
       void store.refreshLspAndHooks();
     } else if (id === "usage") {
       void store.refreshUsageSummary();
+    } else if (id === "extensions") {
+      void store.refreshSkillsAndMcp();
     }
   }
 
@@ -280,6 +284,8 @@
           <ModelsRuntimePanel />
         {:else if store.settingsTab === "providers"}
           <ProvidersPanel />
+        {:else if store.settingsTab === "extensions"}
+          <ExtensionsPanel />
         {:else if store.settingsTab === "usage"}
           {@const summary = store.usageSummary}
           <div class="usage-cards">

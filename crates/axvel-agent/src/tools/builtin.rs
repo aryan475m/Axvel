@@ -20,6 +20,7 @@ use tempfile::NamedTempFile;
 use tokio::process::Command;
 
 use crate::error::ToolError;
+use crate::mcp::compact_tool_schema;
 use crate::policy::Effects;
 use crate::tools::{Tool, ToolCtx, ToolOutput, spill_if_needed};
 
@@ -1091,7 +1092,7 @@ impl Tool for RecallTool {
 // 10. load_skill
 // ---------------------------------------------------------------------------
 
-/// Lazily load a skill body from `SkillRegistry` into the active tail.
+/// Lazily load a skill body from `SkillRegistry` with per-session deduplication.
 pub struct LoadSkillTool {
     spec: ToolSpec,
 }
@@ -1103,14 +1104,14 @@ impl LoadSkillTool {
         Self {
             spec: ToolSpec {
                 name: "load_skill".to_owned(),
-                description: "Load the full instructions of a skill listed in the manifest."
+                description: "Load the full SKILL.md instructions for an enabled skill slug."
                     .to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "name": { "type": "string" }
+                        "slug": { "type": "string", "description": "Skill slug listed in Available Skills" }
                     },
-                    "required": ["name"],
+                    "required": ["slug"],
                     "additionalProperties": false
                 }),
             },
@@ -1126,7 +1127,8 @@ impl Default for LoadSkillTool {
 
 #[derive(Deserialize)]
 struct LoadSkillArgs {
-    name: String,
+    #[serde(alias = "name")]
+    slug: String,
 }
 
 #[async_trait]
@@ -1148,48 +1150,70 @@ impl Tool for LoadSkillTool {
                 .read()
                 .map_err(|_| ToolError::Execution("skill registry lock poisoned".into()))?;
             guard
-                .load_body(&parsed.name)
+                .load_body(&parsed.slug)
                 .map_err(|e| ToolError::NotFound(e.to_string()))?
                 .clone()
         };
 
+        let already_loaded = {
+            let mut loaded = ctx
+                .loaded_skills
+                .lock()
+                .map_err(|_| ToolError::Execution("loaded_skills lock poisoned".into()))?;
+            !loaded.insert(doc.id.clone())
+        };
+
+        if already_loaded {
+            return Ok(ToolOutput::success(
+                format!(
+                    "Skill '{}' is already loaded in this session. Refer to the previously disclosed instructions above.",
+                    doc.id
+                ),
+                format!("skill '{}' already loaded (deduplicated)", doc.id),
+            ));
+        }
+
+        let content = format!("[Skill: {}]\n{}", doc.id, doc.body);
         Ok(ToolOutput {
-            content: doc.body.clone(),
+            content,
             ok: true,
-            summary: format!("loaded skill '{}'", doc.pointer.name),
+            summary: format!("loaded skill '{}'", doc.id),
             output_blob: None,
             mutated_paths: Vec::new(),
             accessed_paths: Vec::new(),
-            disclosed_skills: vec![(doc.pointer.name, doc.body)],
+            disclosed_skills: Vec::new(),
             described_tools: Vec::new(),
         })
     }
 }
 
 // ---------------------------------------------------------------------------
-// 11. describe_tool
+// 11. mcp_search_tools
 // ---------------------------------------------------------------------------
 
-/// Lazily fetch and disclose an MCP tool's JSON Schema into the active tail.
-pub struct DescribeToolTool {
+/// Lazily search MCP tools and return concise, boilerplate-stripped JSON schemas (max 5 by default).
+pub struct McpSearchToolsTool {
     spec: ToolSpec,
 }
 
-impl DescribeToolTool {
+impl McpSearchToolsTool {
     /// Construct tool metadata.
     #[must_use]
     pub fn new() -> Self {
         Self {
             spec: ToolSpec {
-                name: "describe_tool".to_owned(),
-                description: "Fetch and inspect the JSON Schema for an MCP server tool.".to_owned(),
+                name: "mcp_search_tools".to_owned(),
+                description:
+                    "Search enabled MCP servers for matching tools and return concise argument schemas."
+                        .to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "server": { "type": "string" },
-                        "tool": { "type": "string" }
+                        "query": { "type": "string", "description": "Keyword(s) describing the capability or tool name" },
+                        "server": { "type": "string", "description": "Optional MCP server name to restrict search" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Maximum results to return (default 5)" }
                     },
-                    "required": ["server", "tool"],
+                    "required": ["query"],
                     "additionalProperties": false
                 }),
             },
@@ -1197,20 +1221,23 @@ impl DescribeToolTool {
     }
 }
 
-impl Default for DescribeToolTool {
+impl Default for McpSearchToolsTool {
     fn default() -> Self {
         Self::new()
     }
 }
 
 #[derive(Deserialize)]
-struct McpTargetArgs {
-    server: String,
-    tool: String,
+struct McpSearchToolsArgs {
+    query: String,
+    #[serde(default)]
+    server: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[async_trait]
-impl Tool for DescribeToolTool {
+impl Tool for McpSearchToolsTool {
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -1220,47 +1247,56 @@ impl Tool for DescribeToolTool {
     }
 
     async fn call(&self, ctx: &ToolCtx<'_>, args: Value) -> Result<ToolOutput, ToolError> {
-        let parsed: McpTargetArgs =
+        let parsed: McpSearchToolsArgs =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
-        let schema = ctx
+        let limit = parsed.limit.unwrap_or(5).clamp(1, 10);
+        let matches = ctx
             .mcp
-            .describe_tool(&parsed.server, &parsed.tool)
+            .search_tools(&parsed.query, parsed.server.as_deref(), limit)
             .await
             .map_err(|e| ToolError::Execution(e.to_string()))?;
 
-        let serialized = serde_json::to_string_pretty(&schema)
-            .unwrap_or_else(|_| json!({"tool": schema.tool}).to_string());
-        let qualified = format!("{}.{}", schema.server, schema.tool);
+        if matches.is_empty() {
+            return Ok(ToolOutput::success(
+                "No matching MCP tools found.",
+                "0 matching MCP tools",
+            ));
+        }
+
+        let compact: Vec<Value> = matches.iter().map(compact_tool_schema).collect();
+        let serialized = serde_json::to_string_pretty(&compact).unwrap_or_else(|_| "[]".to_owned());
+        let (content, output_blob) =
+            spill_if_needed(serialized, ctx.spill_threshold_bytes, ctx.blobs, ctx.store).await?;
 
         Ok(ToolOutput {
-            content: serialized,
+            content,
             ok: true,
-            summary: format!("described MCP tool {qualified}"),
-            output_blob: None,
+            summary: format!("found {} matching MCP tool(s)", matches.len()),
+            output_blob,
             mutated_paths: Vec::new(),
             accessed_paths: Vec::new(),
             disclosed_skills: Vec::new(),
-            described_tools: vec![(qualified, schema.input_schema)],
+            described_tools: Vec::new(),
         })
     }
 }
 
 // ---------------------------------------------------------------------------
-// 12. call_tool
+// 12. mcp_call
 // ---------------------------------------------------------------------------
 
-/// Invoke a described MCP tool via [`McpHost`].
-pub struct CallToolTool {
+/// Invoke an MCP server tool via [`McpHost`] through policy/approval gating.
+pub struct McpCallTool {
     spec: ToolSpec,
 }
 
-impl CallToolTool {
+impl McpCallTool {
     /// Construct tool metadata.
     #[must_use]
     pub fn new() -> Self {
         Self {
             spec: ToolSpec {
-                name: "call_tool".to_owned(),
+                name: "mcp_call".to_owned(),
                 description: "Invoke an MCP server tool by server, tool name, and arguments."
                     .to_owned(),
                 parameters: json!({
@@ -1278,14 +1314,14 @@ impl CallToolTool {
     }
 }
 
-impl Default for CallToolTool {
+impl Default for McpCallTool {
     fn default() -> Self {
         Self::new()
     }
 }
 
 #[derive(Deserialize)]
-struct CallMcpToolArgs {
+struct McpCallArgs {
     server: String,
     tool: String,
     #[serde(default)]
@@ -1293,7 +1329,7 @@ struct CallMcpToolArgs {
 }
 
 #[async_trait]
-impl Tool for CallToolTool {
+impl Tool for McpCallTool {
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -1308,7 +1344,7 @@ impl Tool for CallToolTool {
     }
 
     async fn call(&self, ctx: &ToolCtx<'_>, args: Value) -> Result<ToolOutput, ToolError> {
-        let parsed: CallMcpToolArgs =
+        let parsed: McpCallArgs =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
         let arguments = parsed.arguments.unwrap_or_else(|| json!({}));
         let raw_output = ctx

@@ -58,6 +58,10 @@
     return `${backend} · ${snap.cpu.logical_cores}C · ${ram}${rtPart}`;
   });
 
+  let extensionsLabel = $derived(
+    `${store.activeMcpCount}/${store.enabledMcpCount} MCP · ${store.activeSkillsCount} Skills`,
+  );
+
   async function handleMaximize(): Promise<void> {
     maximized = await windowToggleMaximize();
   }
@@ -108,6 +112,21 @@
   </div>
 
   <div class="tb-right" data-tauri-drag-region>
+    <button
+      type="button"
+      class="telemetry-pill mono"
+      title="Manage MCP Servers & Skills"
+      onclick={() => store.openSettings("extensions")}
+    >
+      <span
+        class="dot"
+        class:ok={store.connection.connected && store.mcpErrorCount === 0 && store.activeMcpCount > 0}
+        class:warn={store.connection.connected && store.mcpErrorCount === 0 && store.activeMcpCount === 0}
+        class:err={!store.connection.connected || store.mcpErrorCount > 0}
+      ></span>
+      <span>{extensionsLabel}</span>
+    </button>
+
     <button
       type="button"
       class="telemetry-pill mono"

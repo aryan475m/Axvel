@@ -33,6 +33,76 @@ pub struct AxvelConfig {
     pub orchestrator: OrchestratorConfig,
     /// Headless CDP browser automation settings.
     pub browser: BrowserConfig,
+    /// Managed MCP server definitions (`[mcp]`).
+    pub mcp: McpConfig,
+    /// Progressive skill enable/disable overrides (`[skills]`).
+    pub skills: SkillsConfig,
+}
+
+/// Configured MCP server entry persisted under `[mcp.servers.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerFileEntry {
+    /// Transport protocol (`"stdio"`, `"http"`, or `"sse"`).
+    pub transport: String,
+    /// Executable path or command name for `stdio` servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Command-line arguments for `stdio` servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Plaintext environment variables for `stdio` servers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Keyring secret references (`env_var_name -> keyring_key_ref`) for sensitive env vars.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: BTreeMap<String, String>,
+    /// Endpoint URL for `http` / `sse` servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Plaintext HTTP headers for `http` / `sse` servers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Keyring secret references (`header_name -> keyring_key_ref`) for sensitive headers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_headers: BTreeMap<String, String>,
+    /// Whether this server is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for McpServerFileEntry {
+    fn default() -> Self {
+        Self {
+            transport: "stdio".to_owned(),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            secret_headers: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// MCP server configuration section (`[mcp]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Configured MCP servers keyed by server name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub servers: BTreeMap<String, McpServerFileEntry>,
+}
+
+/// Progressive skills configuration section (`[skills]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillsConfig {
+    /// List of disabled skill IDs in this config scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled: Vec<String>,
 }
 
 /// Headless CDP browser discovery, safety, and telemetry settings (`[browser]`).

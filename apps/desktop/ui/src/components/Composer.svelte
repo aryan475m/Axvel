@@ -14,6 +14,112 @@
   let wtError = $state<string | null>(null);
   let confirmForceWtPath = $state<string | null>(null);
 
+  /* Slash-skill & @-MCP/file autocomplete state */
+  type AutocompleteItem =
+    | {
+        kind: "skill";
+        key: string;
+        slug: string;
+        name: string;
+        description: string;
+        tags: string[];
+      }
+    | {
+        kind: "mcp";
+        key: string;
+        name: string;
+        transport: string;
+        toolCount: number;
+        connected: boolean;
+      }
+    | {
+        kind: "file";
+        key: string;
+        path: string;
+      };
+
+  let selectedSkills = $state<string[]>([]);
+  let selectedMcpServers = $state<string[]>([]);
+  let acMode = $state<"skill" | "mention" | null>(null);
+  let acQuery = $state("");
+  let acRange = $state<{ start: number; end: number } | null>(null);
+  let acIndex = $state(0);
+
+  let acItems = $derived.by((): AutocompleteItem[] => {
+    if (acMode === "skill") {
+      const q = acQuery.trim().toLowerCase();
+      const enabled = store.skills.filter((s) => s.enabled);
+      const matched = enabled
+        .filter((s) => {
+          if (!q) return true;
+          return (
+            s.id.toLowerCase().includes(q) ||
+            s.name.toLowerCase().includes(q) ||
+            s.description.toLowerCase().includes(q) ||
+            s.triggers.some((t) => t.toLowerCase().includes(q))
+          );
+        })
+        .sort((a, b) => {
+          const aPref = q && a.id.toLowerCase().startsWith(q) ? 0 : 1;
+          const bPref = q && b.id.toLowerCase().startsWith(q) ? 0 : 1;
+          return aPref - bPref || a.id.localeCompare(b.id);
+        });
+      return matched.slice(0, 12).map((s) => ({
+        kind: "skill",
+        key: `skill:${s.scope}:${s.id}`,
+        slug: s.id,
+        name: s.name,
+        description: s.description,
+        tags: s.triggers,
+      }));
+    }
+
+    if (acMode === "mention") {
+      const rawQ = acQuery.trim().toLowerCase();
+      const mcpOnly = rawQ.startsWith("mcp:");
+      const q = mcpOnly ? rawQ.slice(4) : rawQ;
+      const items: AutocompleteItem[] = [];
+
+      const servers = store.mcpServers
+        .filter((m) => m.enabled && (!q || m.name.toLowerCase().includes(q)))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      for (const srv of servers) {
+        items.push({
+          kind: "mcp",
+          key: `mcp:${srv.name}`,
+          name: srv.name,
+          transport: srv.transport,
+          toolCount: srv.tool_count,
+          connected: srv.connected,
+        });
+      }
+
+      if (!mcpOnly) {
+        const files = store.workspaceFiles
+          .filter((f) => !q || f.path.toLowerCase().includes(q))
+          .slice(0, 10);
+        for (const f of files) {
+          items.push({
+            kind: "file",
+            key: `file:${f.path}`,
+            path: f.path,
+          });
+        }
+      }
+
+      return items.slice(0, 14);
+    }
+
+    return [];
+  });
+
+  $effect(() => {
+    const len = acItems.length;
+    if (acIndex >= len) {
+      acIndex = 0;
+    }
+  });
+
   function shortWorkspaceName(path: string): string {
     const clean = path.replace(/\\/g, "/").replace(/\/+$/, "");
     const parts = clean.split("/");
@@ -32,19 +138,137 @@
     textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, 180)}px`;
   }
 
+  function closeAutocomplete(): void {
+    acMode = null;
+    acQuery = "";
+    acRange = null;
+    acIndex = 0;
+  }
+
+  function detectAutocomplete(): void {
+    if (!textareaEl) {
+      closeAutocomplete();
+      return;
+    }
+    const caret = textareaEl.selectionStart ?? draft.length;
+    if (textareaEl.selectionEnd !== caret) {
+      closeAutocomplete();
+      return;
+    }
+    const beforeCaret = draft.slice(0, caret);
+
+    const skillMatch = /(^|\s)\/([a-zA-Z0-9_-]*)$/.exec(beforeCaret);
+    if (skillMatch) {
+      const start = caret - skillMatch[2].length - 1;
+      acMode = "skill";
+      acQuery = skillMatch[2];
+      acRange = { start, end: caret };
+      acIndex = 0;
+      return;
+    }
+
+    const mentionMatch = /(^|\s)@([^\s]*)$/.exec(beforeCaret);
+    if (mentionMatch) {
+      const start = caret - mentionMatch[2].length - 1;
+      acMode = "mention";
+      acQuery = mentionMatch[2];
+      acRange = { start, end: caret };
+      acIndex = 0;
+      if (
+        !acQuery.toLowerCase().startsWith("mcp:") &&
+        store.workspaceFiles.length === 0 &&
+        store.activeWorkspace &&
+        store.connection.connected &&
+        !store.workspaceFilesLoading
+      ) {
+        void store.refreshWorkspaceFiles();
+      }
+      return;
+    }
+
+    closeAutocomplete();
+  }
+
+  function selectAutocompleteItem(item: AutocompleteItem): void {
+    const range = acRange;
+    if (item.kind === "skill") {
+      if (!selectedSkills.includes(item.slug)) {
+        selectedSkills = [...selectedSkills, item.slug];
+      }
+    } else if (item.kind === "mcp") {
+      if (!selectedMcpServers.includes(item.name)) {
+        selectedMcpServers = [...selectedMcpServers, item.name];
+      }
+    } else {
+      store.attachFilePath(item.path);
+    }
+
+    if (range) {
+      const before = draft.slice(0, range.start);
+      const after = draft.slice(range.end);
+      const spacer =
+        before.length > 0 && !/\s$/.test(before) && after.length > 0 && !/^\s/.test(after)
+          ? " "
+          : "";
+      draft = `${before}${spacer}${after}`;
+      const nextCaret = before.length + spacer.length;
+      void tick().then(() => {
+        resizeTextarea();
+        textareaEl?.focus();
+        textareaEl?.setSelectionRange(nextCaret, nextCaret);
+      });
+    }
+    closeAutocomplete();
+  }
+
+  function handleComposerInput(): void {
+    resizeTextarea();
+    detectAutocomplete();
+  }
+
+  function removeSelectedSkill(slug: string): void {
+    selectedSkills = selectedSkills.filter((s) => s !== slug);
+  }
+
+  function removeSelectedMcp(name: string): void {
+    selectedMcpServers = selectedMcpServers.filter((s) => s !== name);
+  }
+
+  function composeSubmittedText(): string {
+    const trimmed = draft.trim();
+    const tokens: string[] = [];
+    for (const slug of selectedSkills) {
+      const marker = `/${slug}`;
+      if (!trimmed.split(/\s+/).includes(marker)) {
+        tokens.push(marker);
+      }
+    }
+    for (const srv of selectedMcpServers) {
+      const marker = `@mcp:${srv}`;
+      if (!trimmed.split(/\s+/).includes(marker) && !trimmed.split(/\s+/).includes(`@${srv}`)) {
+        tokens.push(marker);
+      }
+    }
+    if (tokens.length === 0) return trimmed;
+    return trimmed ? `${tokens.join(" ")} ${trimmed}` : tokens.join(" ");
+  }
+
   async function handleSubmit(): Promise<void> {
+    const finalText = composeSubmittedText();
     if (
-      (!draft.trim() && store.attachedFiles.length === 0) ||
+      (!finalText && store.attachedFiles.length === 0) ||
       store.connecting ||
       store.submittingTurn
     ) {
       return;
     }
     openMenu = null;
-    const text = draft;
-    const sent = await store.sendMessage(text);
+    closeAutocomplete();
+    const sent = await store.sendMessage(finalText);
     if (sent) {
       draft = "";
+      selectedSkills = [];
+      selectedMcpServers = [];
       if (textareaEl) {
         textareaEl.style.height = "auto";
       }
@@ -66,6 +290,34 @@
   });
 
   function handleKeydown(e: KeyboardEvent): void {
+    if (acMode !== null) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeAutocomplete();
+        return;
+      }
+      if (acItems.length > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          acIndex = (acIndex + 1) % acItems.length;
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          acIndex = (acIndex - 1 + acItems.length) % acItems.length;
+          return;
+        }
+        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+          e.preventDefault();
+          const chosen = acItems[acIndex] ?? acItems[0];
+          if (chosen) {
+            selectAutocompleteItem(chosen);
+          }
+          return;
+        }
+      }
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void handleSubmit();
@@ -161,11 +413,11 @@
   }
 
   function handleWindowClick(e: MouseEvent): void {
-    if (!openMenu) return;
     const target = e.target as HTMLElement | null;
     if (target && target.closest(".composer-wrapper")) return;
     openMenu = null;
     confirmForceWtPath = null;
+    closeAutocomplete();
   }
 
   let daemonHostLabel = $derived.by(() => {
@@ -198,7 +450,10 @@
   let canSend = $derived(
     !store.connecting &&
       !store.submittingTurn &&
-      (draft.trim().length > 0 || store.attachedFiles.length > 0),
+      (draft.trim().length > 0 ||
+        store.attachedFiles.length > 0 ||
+        selectedSkills.length > 0 ||
+        selectedMcpServers.length > 0),
   );
 </script>
 
@@ -520,8 +775,100 @@
     </div>
 
     <div class="input-card">
-      {#if store.attachedFiles.length > 0}
+      {#if acMode !== null}
+        <div
+          class="autocomplete-popover"
+          role="listbox"
+          aria-label={acMode === "skill" ? "Skill suggestions" : "MCP and file mentions"}
+        >
+          <div class="ac-head mono">
+            <span>
+              {acMode === "skill"
+                ? "Skills (/slug)"
+                : acQuery.toLowerCase().startsWith("mcp:")
+                  ? "MCP Servers (@mcp:)"
+                  : "MCP Servers & Files (@)"}
+            </span>
+            <span class="ac-hint">↑↓ navigate · Enter/Tab select · Esc</span>
+          </div>
+
+          {#if acItems.length === 0}
+            <div class="ac-empty">
+              {acMode === "skill"
+                ? "No enabled skills match."
+                : "No matching MCP servers or workspace files."}
+            </div>
+          {:else}
+            <div class="ac-list">
+              {#each acItems as item, idx (item.key)}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={idx === acIndex}
+                  class="ac-item"
+                  class:active={idx === acIndex}
+                  onmouseenter={() => (acIndex = idx)}
+                  onmousedown={(e) => {
+                    e.preventDefault();
+                    selectAutocompleteItem(item);
+                  }}
+                >
+                  {#if item.kind === "skill"}
+                    <div class="ac-item-main">
+                      <span class="ac-slug mono">/{item.slug}</span>
+                      <span class="ac-desc">{item.description}</span>
+                    </div>
+                    <span class="ac-badge mono">SKILL</span>
+                  {:else if item.kind === "mcp"}
+                    <div class="ac-item-main">
+                      <span class="ac-slug mono">@mcp:{item.name}</span>
+                      <span class="ac-desc">
+                        {item.transport} · {item.toolCount} tool{item.toolCount === 1 ? "" : "s"}
+                      </span>
+                    </div>
+                    <span class="ac-badge mono">MCP</span>
+                  {:else}
+                    <div class="ac-item-main">
+                      <span class="ac-slug mono">{basename(item.path)}</span>
+                      <span class="ac-desc mono">{item.path}</span>
+                    </div>
+                    <span class="ac-badge mono">FILE</span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if selectedSkills.length > 0 || selectedMcpServers.length > 0 || store.attachedFiles.length > 0}
         <div class="attachments-row">
+          {#each selectedSkills as slug (slug)}
+            <span class="attach-chip skill-pill mono" title={`Pre-load skill /${slug} for this turn`}>
+              <span>/{slug}</span>
+              <button
+                type="button"
+                class="attach-remove"
+                aria-label={`Remove skill ${slug}`}
+                onclick={() => removeSelectedSkill(slug)}
+              >
+                ×
+              </button>
+            </span>
+          {/each}
+          {#each selectedMcpServers as srv (srv)}
+            <span class="attach-chip mcp-pill mono" title={`Pin MCP server ${srv} for this turn`}>
+              <span>@mcp:{srv}</span>
+              <button
+                type="button"
+                class="attach-remove"
+                aria-label={`Remove MCP server ${srv}`}
+                onclick={() => removeSelectedMcp(srv)}
+              >
+                ×
+              </button>
+            </span>
+          {/each}
           {#each store.attachedFiles as file}
             <span class="attach-chip mono" title={file}>
               <span>{basename(file)}</span>
@@ -542,8 +889,9 @@
         bind:this={textareaEl}
         bind:value={draft}
         rows={1}
-        placeholder="Ask anything, @ to mention files, / for commands..."
-        oninput={resizeTextarea}
+        placeholder="Ask anything, / for skills, @ or @mcp: for servers & files..."
+        oninput={handleComposerInput}
+        onclick={detectAutocomplete}
         onkeydown={handleKeydown}
       ></textarea>
 
@@ -1187,6 +1535,7 @@
   }
 
   .input-card {
+    position: relative;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-composer);
@@ -1195,6 +1544,110 @@
     flex-direction: column;
     gap: 10px;
     transition: border-color 140ms ease;
+  }
+
+  .autocomplete-popover {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 8px);
+    z-index: 45;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.78);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .ac-head {
+    padding: 3px 8px 5px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .ac-hint {
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .ac-empty {
+    padding: 10px 8px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .ac-list {
+    max-height: 240px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ac-item {
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    padding: 6px 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    text-align: left;
+    color: var(--text-secondary);
+  }
+
+  .ac-item:hover,
+  .ac-item.active {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .ac-item-main {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .ac-slug {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    flex-shrink: 0;
+  }
+
+  .ac-desc {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ac-badge {
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .skill-pill,
+  .mcp-pill {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
   }
 
   .input-card:focus-within {

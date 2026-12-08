@@ -38,6 +38,8 @@ pub struct ToolCtx<'a> {
     pub spill_threshold_bytes: usize,
     /// Per-session file read deduplication cache.
     pub read_tracker: &'a Mutex<ReadTracker>,
+    /// Per-session deduplication set of skill slugs already disclosed into context.
+    pub loaded_skills: &'a Mutex<HashSet<String>>,
     /// Shared skill registry.
     pub skills: &'a RwLock<SkillRegistry>,
     /// Supervised MCP host.
@@ -293,8 +295,8 @@ impl ToolRegistry {
             Arc::new(builtin::ReadOutputTool::new()),
             Arc::new(builtin::RecallTool::new()),
             Arc::new(builtin::LoadSkillTool::new()),
-            Arc::new(builtin::DescribeToolTool::new()),
-            Arc::new(builtin::CallToolTool::new()),
+            Arc::new(builtin::McpSearchToolsTool::new()),
+            Arc::new(builtin::McpCallTool::new()),
             Arc::new(browser::BrowserNavigateTool::new(allow_file_urls)),
             Arc::new(browser::BrowserSnapshotTool::new()),
             Arc::new(browser::BrowserClickTool::new()),

@@ -19,13 +19,17 @@ pub use context::{
 pub use error::{AgentError, ToolError};
 pub use loop_runner::{AgentRunner, PreparedTurn, SubagentTaskRequest, SubagentTaskResult};
 pub use mcp::{
-    McpHost, McpServerConfig, McpServerStatus, McpToolPointer, McpToolSchema, McpTransport,
+    McpHost, McpServerConfig, McpServerDirectoryEntry, McpServerStatus, McpToolPointer,
+    McpToolSchema, McpTransport, ParsedMcpKeyValue, ParsedMcpServer, compact_tool_schema,
+    extract_mcp_mentions, is_secret_env_or_header_key, parse_mcp_servers_json,
 };
 pub use policy::{
     ApprovalBroker, ApprovePolicy, Effects, PolicyConfig, PolicyDecision, PolicyEngine,
     PolicyEvaluation, PolicyRule, RuleMatch,
 };
-pub use skills::{SkillDoc, SkillPointer, SkillRegistry, SkillReloadDiff};
+pub use skills::{
+    SkillDoc, SkillPointer, SkillRegistry, SkillReloadDiff, SkillScope, extract_slash_skill_slugs,
+};
 pub use snapshot::{
     WorkspaceSnapshotManifest, build_hunks, capture_workspace_snapshot,
     diff_workspace_against_snapshot, restore_workspace_snapshot,

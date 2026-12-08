@@ -88,6 +88,7 @@ pub struct DaemonService {
     pty_forwarder: Mutex<Option<JoinHandle<()>>>,
     shutdown_token: CancellationToken,
     socket_name: String,
+    default_workspace: Option<std::path::PathBuf>,
 }
 
 impl DaemonService {
@@ -173,11 +174,36 @@ impl DaemonService {
         }
         let policy = Arc::new(std::sync::RwLock::new(policy_engine));
         let approvals = Arc::new(ApprovalBroker::new());
-        let skills = Arc::new(std::sync::RwLock::new(SkillRegistry::discover(
-            Some(paths.root()),
-            opts.workspace.as_deref(),
-        )?));
+        let mut skill_registry =
+            SkillRegistry::discover(Some(paths.root()), opts.workspace.as_deref())?;
+        let global_disabled =
+            crate::extensions::load_disabled_skills_from_file(&paths.config_file())
+                .unwrap_or_default();
+        let ws_disabled = opts
+            .workspace
+            .as_deref()
+            .and_then(|ws| {
+                crate::extensions::load_disabled_skills_from_file(
+                    &AxvelPaths::workspace_config_file(ws),
+                )
+                .ok()
+            })
+            .unwrap_or_default();
+        skill_registry.set_disabled(global_disabled, ws_disabled);
+        let _ = skill_registry.reload()?;
+        let skills = Arc::new(std::sync::RwLock::new(skill_registry));
+
         let mcp = Arc::new(McpHost::new());
+        if let Err(err) = crate::extensions::sync_mcp_host(
+            &paths,
+            opts.workspace.as_deref(),
+            secrets.as_ref(),
+            &mcp,
+        )
+        .await
+        {
+            warn!("failed hydrating MCP servers on startup: {}", err.message);
+        }
         let tools = Arc::new(ToolRegistry::with_browser_allow_file_urls(
             config.browser.allow_file_urls,
         ));
@@ -259,7 +285,14 @@ impl DaemonService {
             pty_forwarder: Mutex::new(Some(pty_forwarder)),
             shutdown_token: CancellationToken::new(),
             socket_name,
+            default_workspace: opts.workspace,
         })
+    }
+
+    /// Borrow optional default workspace root configured on startup.
+    #[must_use]
+    pub fn default_workspace(&self) -> Option<&std::path::Path> {
+        self.default_workspace.as_deref()
     }
 
     /// Borrow resolved filesystem paths.

@@ -72,9 +72,12 @@ import {
   pickWorkspaceDir,
   pruneEmptySessions,
   reconnectDaemon,
+  reloadMcpServers,
   reloadSkills,
   removeGitWorktree,
+  removeMcpServer,
   removeProvider,
+  removeSkill,
   renameSession,
   requestOrchestrationPlanChanges,
   resolveArtifactComment,
@@ -95,9 +98,14 @@ import {
   stopRuntime,
   submitTurn,
   syncProviderModels,
+  testMcpServer,
   testProvider,
+  toggleMcpServer,
+  toggleSkill,
   updateSession,
+  upsertMcpServer,
   upsertProvider,
+  upsertSkill,
 } from "./ipc";
 import { splitFilePath } from "./fileIcons";
 import { isAutoSyncLocalDevUrl, normalizeBrowserUrl, urlsHaveSameTarget } from "./url";
@@ -131,6 +139,7 @@ import type {
   BrowserUpdatedData,
   BrowserViewMode,
   CheckpointSummary,
+  ConfigScope,
   ConnectionStatus,
   ContentPart,
   ContextUsageData,
@@ -151,7 +160,10 @@ import type {
   IsolationLevel,
   LspServerStatusDto,
   MainView,
+  McpKeyValueInput,
   McpServerDto,
+  McpTestResult,
+  McpTransportKind,
   MessageDeltaData,
   ModelOption,
   ModelRecommendationDto,
@@ -176,7 +188,7 @@ import type {
   SettingsTab,
   SideQuestionMessage,
   SideQuestionTabState,
-  SkillPointerDto,
+  SkillDto,
   SlotUtilizationDto,
   TaskUpdatedData,
   TerminalExitData,
@@ -389,8 +401,15 @@ class AxvelStore {
   scanningLocalServers = $state(false);
   scanningLocalModels = $state(false);
   routingPolicy = $state<RoutingPolicyDto>("prefer_local");
-  skills = $state<SkillPointerDto[]>([]);
+  skills = $state<SkillDto[]>([]);
   mcpServers = $state<McpServerDto[]>([]);
+
+  activeMcpCount = $derived(this.mcpServers.filter((m) => m.enabled && m.connected).length);
+  enabledMcpCount = $derived(this.mcpServers.filter((m) => m.enabled).length);
+  mcpErrorCount = $derived(
+    this.mcpServers.filter((m) => m.enabled && m.status === "error").length,
+  );
+  activeSkillsCount = $derived(this.skills.filter((s) => s.enabled).length);
   diagnostics = $state<DiagnosticItem[]>([]);
   diagnosticsErrors = $state<number>(0);
   diagnosticsWarnings = $state<number>(0);
@@ -1463,6 +1482,7 @@ class AxvelStore {
       void this.refreshRuntimeLogs();
       void this.refreshPolicy();
       void this.refreshLspAndHooks();
+      void this.refreshSkillsAndMcp();
       void this.refreshUsageSummary();
       void this.runDoctor();
       if (tab === "models") {
@@ -1621,23 +1641,99 @@ class AxvelStore {
     }
   }
 
-  async refreshSkillsAndMcp(): Promise<void> {
+  async refreshSkillsAndMcp(workspaceOverride?: string): Promise<void> {
     if (!this.connection.connected) return;
-    const [sk, mcp] = await Promise.allSettled([fetchSkillsList(), fetchMcpList()]);
+    const ws = (workspaceOverride ?? this.activeWorkspace) || undefined;
+    const [sk, mcp] = await Promise.allSettled([fetchSkillsList(ws), fetchMcpList(ws)]);
     if (sk.status === "fulfilled") this.skills = sk.value;
     if (mcp.status === "fulfilled") this.mcpServers = mcp.value;
   }
 
   async reloadSkillsList(): Promise<void> {
     if (!this.connection.connected) return;
-    await reloadSkills();
-    this.skills = await fetchSkillsList();
+    const ws = this.activeWorkspace || undefined;
+    const res = await reloadSkills(ws);
+    this.skills = res.skills;
+  }
+
+  async saveSkill(params: {
+    id?: string;
+    name: string;
+    description: string;
+    scope: ConfigScope;
+    triggers?: string[];
+    body: string;
+    enabled?: boolean;
+  }): Promise<SkillDto> {
+    const ws = this.activeWorkspace || undefined;
+    const saved = await upsertSkill({ ...params, workspace: ws });
+    this.skills = await fetchSkillsList(ws);
+    return saved;
+  }
+
+  async toggleSkillEnabled(id: string, enabled: boolean, scope: ConfigScope): Promise<void> {
+    if (!this.connection.connected) return;
+    const ws = this.activeWorkspace || undefined;
+    await toggleSkill({ id, enabled, scope, workspace: ws });
+    this.skills = await fetchSkillsList(ws);
+  }
+
+  async deleteSkill(id: string, scope: ConfigScope): Promise<void> {
+    if (!this.connection.connected) return;
+    const ws = this.activeWorkspace || undefined;
+    await removeSkill({ id, scope, workspace: ws });
+    this.skills = await fetchSkillsList(ws);
+  }
+
+  async saveMcpServer(params: {
+    name: string;
+    scope: ConfigScope;
+    transport: McpTransportKind;
+    command?: string;
+    args?: string[];
+    env?: McpKeyValueInput[];
+    url?: string;
+    headers?: McpKeyValueInput[];
+    enabled?: boolean;
+  }): Promise<McpServerDto> {
+    const ws = this.activeWorkspace || undefined;
+    const saved = await upsertMcpServer({ ...params, workspace: ws });
+    this.mcpServers = await fetchMcpList(ws);
+    return saved;
+  }
+
+  async deleteMcpServer(name: string, scope?: ConfigScope): Promise<void> {
+    if (!this.connection.connected) return;
+    const ws = this.activeWorkspace || undefined;
+    await removeMcpServer({ name, scope, workspace: ws });
+    this.mcpServers = await fetchMcpList(ws);
+  }
+
+  async toggleMcp(name: string, enabled: boolean, scope?: ConfigScope): Promise<void> {
+    if (!this.connection.connected) return;
+    const ws = this.activeWorkspace || undefined;
+    await toggleMcpServer({ name, enabled, scope, workspace: ws });
+    this.mcpServers = await fetchMcpList(ws);
+  }
+
+  async testMcp(server: string): Promise<McpTestResult> {
+    const ws = this.activeWorkspace || undefined;
+    const res = await testMcpServer(server, ws);
+    this.mcpServers = await fetchMcpList(ws);
+    return res;
+  }
+
+  async reloadMcp(server?: string): Promise<void> {
+    if (!this.connection.connected) return;
+    const ws = this.activeWorkspace || undefined;
+    this.mcpServers = await reloadMcpServers(server, ws);
   }
 
   async restartMcp(server: string): Promise<void> {
     if (!this.connection.connected) return;
+    const ws = this.activeWorkspace || undefined;
     await restartMcpServer(server);
-    this.mcpServers = await fetchMcpList();
+    this.mcpServers = await fetchMcpList(ws);
   }
 
   async refreshModelsAndRuntime(): Promise<void> {
@@ -2339,6 +2435,7 @@ class AxvelStore {
     void this.refreshGitState(path);
     void this.refreshGitDiff(path);
     void this.refreshLspAndHooks(path);
+    void this.refreshSkillsAndMcp(path);
     if (this.activeSessionId === null) {
       return;
     }
@@ -2363,8 +2460,15 @@ class AxvelStore {
 
   async attachFile(): Promise<void> {
     const picked = await pickFileRef(this.activeWorkspace || undefined);
-    if (picked && !this.attachedFiles.includes(picked)) {
-      this.attachedFiles = [...this.attachedFiles, picked];
+    if (picked) {
+      this.attachFilePath(picked);
+    }
+  }
+
+  attachFilePath(path: string): void {
+    const clean = path.trim();
+    if (clean && !this.attachedFiles.includes(clean)) {
+      this.attachedFiles = [...this.attachedFiles, clean];
     }
   }
 

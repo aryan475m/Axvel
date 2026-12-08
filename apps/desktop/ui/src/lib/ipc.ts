@@ -21,6 +21,7 @@ import type {
   BrowserStatusResult,
   BrowserViewportDto,
   CheckpointSummary,
+  ConfigScope,
   ConnectionStatus,
   ContentPart,
   DaemonDoctorResult,
@@ -37,7 +38,10 @@ import type {
   InstalledModelDto,
   LspDiagnosticsResult,
   LspStatusResult,
+  McpKeyValueInput,
   McpServerDto,
+  McpTestResult,
+  McpTransportKind,
   ModelRecommendationDto,
   ModelScanLocalResult,
   OrchestrationRunDto,
@@ -57,7 +61,7 @@ import type {
   SessionSummary,
   SideQuestionAskResult,
   SideQuestionMessage,
-  SkillPointerDto,
+  SkillDto,
   SkillsReloadResult,
   SlotUtilizationDto,
   TerminalCreateResult,
@@ -411,17 +415,143 @@ export async function fetchProviders(): Promise<ProviderEndpointDto[]> {
   return res.providers;
 }
 
-export async function fetchSkillsList(): Promise<SkillPointerDto[]> {
-  const res = await rpcCall<{ skills: SkillPointerDto[] }>("skills.list", {});
+export async function fetchSkillsList(workspace?: string): Promise<SkillDto[]> {
+  const res = await rpcCall<{ skills: SkillDto[] }>("skills.list", {
+    workspace: workspace ?? null,
+  });
   return res.skills;
 }
 
-export async function reloadSkills(): Promise<SkillsReloadResult> {
-  return rpcCall<SkillsReloadResult>("skills.reload", {});
+export async function upsertSkill(params: {
+  id?: string;
+  name: string;
+  description: string;
+  scope: ConfigScope;
+  workspace?: string;
+  triggers?: string[];
+  body: string;
+  enabled?: boolean;
+}): Promise<SkillDto> {
+  return rpcCall<SkillDto>("skills.upsert", {
+    id: params.id ?? null,
+    name: params.name,
+    description: params.description,
+    scope: params.scope,
+    workspace: params.workspace ?? null,
+    triggers: params.triggers ?? [],
+    body: params.body,
+    enabled: params.enabled ?? true,
+  });
 }
 
-export async function fetchMcpList(): Promise<McpServerDto[]> {
-  const res = await rpcCall<{ servers: McpServerDto[] }>("mcp.list", {});
+export async function toggleSkill(params: {
+  id: string;
+  enabled: boolean;
+  scope: ConfigScope;
+  workspace?: string;
+}): Promise<SkillDto> {
+  return rpcCall<SkillDto>("skills.toggle", {
+    id: params.id,
+    enabled: params.enabled,
+    scope: params.scope,
+    workspace: params.workspace ?? null,
+  });
+}
+
+export async function removeSkill(params: {
+  id: string;
+  scope: ConfigScope;
+  workspace?: string;
+}): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("skills.remove", {
+    id: params.id,
+    scope: params.scope,
+    workspace: params.workspace ?? null,
+  });
+  return res.ok;
+}
+
+export async function reloadSkills(workspace?: string): Promise<SkillsReloadResult> {
+  return rpcCall<SkillsReloadResult>("skills.reload", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function fetchMcpList(workspace?: string): Promise<McpServerDto[]> {
+  const res = await rpcCall<{ servers: McpServerDto[] }>("mcp.list", {
+    workspace: workspace ?? null,
+  });
+  return res.servers;
+}
+
+export async function upsertMcpServer(params: {
+  name: string;
+  scope: ConfigScope;
+  workspace?: string;
+  transport: McpTransportKind;
+  command?: string;
+  args?: string[];
+  env?: McpKeyValueInput[];
+  url?: string;
+  headers?: McpKeyValueInput[];
+  enabled?: boolean;
+}): Promise<McpServerDto> {
+  return rpcCall<McpServerDto>("mcp.upsert", {
+    name: params.name,
+    scope: params.scope,
+    workspace: params.workspace ?? null,
+    transport: params.transport,
+    command: params.command ?? null,
+    args: params.args ?? [],
+    env: params.env ?? [],
+    url: params.url ?? null,
+    headers: params.headers ?? [],
+    enabled: params.enabled ?? true,
+  });
+}
+
+export async function removeMcpServer(params: {
+  name: string;
+  scope?: ConfigScope;
+  workspace?: string;
+}): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("mcp.remove", {
+    name: params.name,
+    scope: params.scope ?? null,
+    workspace: params.workspace ?? null,
+  });
+  return res.ok;
+}
+
+export async function toggleMcpServer(params: {
+  name: string;
+  enabled: boolean;
+  scope?: ConfigScope;
+  workspace?: string;
+}): Promise<McpServerDto> {
+  return rpcCall<McpServerDto>("mcp.toggle", {
+    name: params.name,
+    enabled: params.enabled,
+    scope: params.scope ?? null,
+    workspace: params.workspace ?? null,
+  });
+}
+
+export async function testMcpServer(server: string, workspace?: string): Promise<McpTestResult> {
+  return rpcCall<McpTestResult>("mcp.test", {
+    server,
+    workspace: workspace ?? null,
+  });
+}
+
+export async function reloadMcpServers(
+  server?: string,
+  workspace?: string,
+): Promise<McpServerDto[]> {
+  const res = await rpcCall<{ servers: McpServerDto[] }>("mcp.reload", {
+    server: server ?? null,
+    workspace: workspace ?? null,
+  });
   return res.servers;
 }
 

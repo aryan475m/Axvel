@@ -168,6 +168,7 @@ async fn tools_read_dedup_spillover_patch_and_nested_agents() {
         .expect("session");
 
     let tracker = Mutex::new(ReadTracker::new());
+    let loaded_skills = Mutex::new(std::collections::HashSet::new());
     let skills = RwLock::new(SkillRegistry::load_from_roots(vec![]).expect("skills"));
     let mcp = McpHost::new();
     let cancel = CancellationToken::new();
@@ -182,6 +183,7 @@ async fn tools_read_dedup_spillover_patch_and_nested_agents() {
         blobs: &blobs,
         spill_threshold_bytes: 512,
         read_tracker: &tracker,
+        loaded_skills: &loaded_skills,
         skills: &skills,
         mcp: &mcp,
         browser: None,

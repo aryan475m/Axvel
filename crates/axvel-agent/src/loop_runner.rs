@@ -35,9 +35,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::context::{ContextEngine, MessageRecordLite, parse_and_validate_compaction};
 use crate::error::AgentError;
-use crate::mcp::McpHost;
+use crate::mcp::{McpHost, compact_tool_schema, extract_mcp_mentions};
 use crate::policy::{ApprovalBroker, Effects, PolicyDecision, PolicyEngine};
-use crate::skills::SkillRegistry;
+use crate::skills::{SkillRegistry, extract_slash_skill_slugs};
 use crate::snapshot::{
     capture_workspace_snapshot, diff_workspace_against_snapshot, restore_workspace_snapshot,
 };
@@ -49,6 +49,8 @@ struct SessionRuntime {
     summary: SessionSummary,
     context: ContextEngine,
     read_tracker: StdMutex<ReadTracker>,
+    loaded_skills: StdMutex<HashSet<String>>,
+    disclosed_mcp_servers: HashSet<String>,
     disclosed_agents: HashSet<PathBuf>,
 }
 
@@ -443,6 +445,7 @@ impl AgentRunner {
 
         let effective_session_id = req.parent_session_id.clone().unwrap_or_default();
         let read_tracker = StdMutex::new(ReadTracker::new());
+        let loaded_skills = StdMutex::new(HashSet::new());
         let tool_specs = self.tools.specs();
         let mut messages = vec![
             Message::text(Role::System, &req.system_prompt),
@@ -719,6 +722,7 @@ impl AgentRunner {
                     blobs: &self.blobs,
                     spill_threshold_bytes: self.context_cfg.spill_threshold_bytes,
                     read_tracker: &read_tracker,
+                    loaded_skills: &loaded_skills,
                     skills: &self.skills,
                     mcp: &self.mcp,
                     browser: self.browser.as_deref(),
@@ -980,11 +984,15 @@ impl AgentRunner {
                 .and_then(|c| serde_json::from_value(c.summary_json).ok());
 
             let skills = self.skill_pointers()?;
-            let mcp_ptrs = self.mcp.list_pointers().await;
+            let mcp_dir = self.mcp.list_directory().await;
             let runtime_arc = self.get_or_init_session(&session).await?;
             let mut rt = runtime_arc.lock().await;
             rt.context
-                .restore_after_rewind(retained_lite, latest_cmp, &skills, &mcp_ptrs);
+                .restore_after_rewind(retained_lite, latest_cmp, &skills, &mcp_dir);
+            if let Ok(mut loaded) = rt.loaded_skills.lock() {
+                loaded.clear();
+            }
+            rt.disclosed_mcp_servers.clear();
         }
 
         Ok(())
@@ -1089,11 +1097,12 @@ impl AgentRunner {
         let mut rt = runtime_arc.lock().await;
         if rt.context.mode() != session.mode {
             let skills = self.skill_pointers()?;
-            let mcp_ptrs = self.mcp.list_pointers().await;
-            rt.context.set_mode(session.mode, &skills, &mcp_ptrs);
+            let mcp_dir = self.mcp.list_directory().await;
+            rt.context.set_mode(session.mode, &skills, &mcp_dir);
         }
         rt.summary = session.clone();
 
+        let user_text = extract_user_text(&input);
         let user_msg = content_parts_to_message(&input);
         let user_json = serde_json::to_value(&user_msg)?;
         let user_rec = self
@@ -1110,6 +1119,7 @@ impl AgentRunner {
 
         rt.context.begin_turn(prepared.turn.idx);
         rt.context.push_turn_message(user_rec.seq, user_msg);
+        self.preload_turn_skills_and_mcp(&mut rt, &user_text).await;
 
         // Enforce tail file-slice budget and compact if usage crosses `compact_at_pct`.
         let _ = rt.context.enforce_tail_budget();
@@ -1140,7 +1150,7 @@ impl AgentRunner {
                     .select_with_model(Some("router"))
                     .or_else(|_| self.router.select_with_model(None))?;
                 let skills = self.skill_pointers()?;
-                let mcp_ptrs = self.mcp.list_pointers().await;
+                let mcp_dir = self.mcp.list_directory().await;
                 let cmp_rec = rt
                     .context
                     .compact(
@@ -1149,10 +1159,14 @@ impl AgentRunner {
                         &self.store,
                         &session.id,
                         &skills,
-                        &mcp_ptrs,
+                        &mcp_dir,
                         &prepared.cancel,
                     )
                     .await?;
+                if let Ok(mut loaded) = rt.loaded_skills.lock() {
+                    loaded.clear();
+                }
+                rt.disclosed_mcp_servers.clear();
                 let cmp_payload = serde_json::to_value(CompactionCompletedData {
                     upto_seq: cmp_rec.upto_seq,
                     tokens_before: cmp_rec.tokens_before,
@@ -1847,6 +1861,7 @@ impl AgentRunner {
             blobs: &self.blobs,
             spill_threshold_bytes: self.context_cfg.spill_threshold_bytes,
             read_tracker: &rt.read_tracker,
+            loaded_skills: &rt.loaded_skills,
             skills: &self.skills,
             mcp: &self.mcp,
             browser: self.browser.as_deref(),
@@ -2227,14 +2242,14 @@ impl AgentRunner {
         }
 
         let skills = self.skill_pointers()?;
-        let mcp_ptrs = self.mcp.list_pointers().await;
+        let mcp_dir = self.mcp.list_directory().await;
         let mut context = ContextEngine::initialize(
             &session.workspace_root,
             session.mode,
             self.context_cfg.clone(),
             self.tools.specs(),
             &skills,
-            &mcp_ptrs,
+            &mcp_dir,
         );
 
         let existing_msgs = self.store.list_messages(&session.id, 0, 10_000).await?;
@@ -2254,13 +2269,15 @@ impl AgentRunner {
                     })
                 })
                 .collect();
-            context.restore_after_rewind(lite, existing_cmp, &skills, &mcp_ptrs);
+            context.restore_after_rewind(lite, existing_cmp, &skills, &mcp_dir);
         }
 
         let rt = Arc::new(AsyncMutex::new(SessionRuntime {
             summary: session.clone(),
             context,
             read_tracker: StdMutex::new(ReadTracker::new()),
+            loaded_skills: StdMutex::new(HashSet::new()),
+            disclosed_mcp_servers: HashSet::new(),
             disclosed_agents: HashSet::new(),
         }));
         guard.insert(session.id.clone(), Arc::clone(&rt));
@@ -2293,6 +2310,62 @@ impl AgentRunner {
             .read()
             .map_err(|_| AgentError::Skill("skill registry lock poisoned".into()))?;
         Ok(guard.pointers())
+    }
+
+    async fn preload_turn_skills_and_mcp(&self, rt: &mut SessionRuntime, user_text: &str) {
+        let slash_slugs = extract_slash_skill_slugs(user_text);
+        if !slash_slugs.is_empty() {
+            let mut to_disclose = Vec::new();
+            if let Ok(guard) = self.skills.read() {
+                for slug in slash_slugs {
+                    if let Ok(doc) = guard.load_body(&slug) {
+                        let newly_inserted = rt
+                            .loaded_skills
+                            .lock()
+                            .map(|mut loaded| loaded.insert(doc.id.clone()))
+                            .unwrap_or(false);
+                        if newly_inserted {
+                            to_disclose.push((doc.id.clone(), doc.body.clone()));
+                        }
+                    }
+                }
+            }
+            for (slug, body) in to_disclose {
+                rt.context
+                    .push_tail_disclosure(format!("[Pre-loaded skill '/{slug}']\n{body}"));
+            }
+        }
+
+        let enabled_servers = self.mcp.enabled_server_names().await;
+        let mentioned = extract_mcp_mentions(user_text, &enabled_servers);
+        for server in mentioned {
+            if rt.disclosed_mcp_servers.contains(&server) {
+                continue;
+            }
+            if let Ok(schemas) = self.mcp.server_tool_schemas(&server).await {
+                let compact: Vec<Value> = schemas.iter().map(compact_tool_schema).collect();
+                let rendered =
+                    serde_json::to_string_pretty(&compact).unwrap_or_else(|_| "[]".to_owned());
+                rt.context.push_tail_disclosure(format!(
+                    "[Pinned MCP server '@mcp:{server}' tools]\n{rendered}"
+                ));
+                rt.disclosed_mcp_servers.insert(server);
+            }
+        }
+
+        // Small MCP servers (<= 3 tools) can have their compact schemas exposed directly
+        // without requiring a separate mcp_search_tools round trip.
+        for (server, schemas) in self.mcp.small_server_schemas(3).await {
+            if rt.disclosed_mcp_servers.contains(&server) {
+                continue;
+            }
+            let compact: Vec<Value> = schemas.iter().map(compact_tool_schema).collect();
+            let rendered =
+                serde_json::to_string_pretty(&compact).unwrap_or_else(|_| "[]".to_owned());
+            rt.context
+                .push_tail_disclosure(format!("[MCP server '{server}' compact tools]\n{rendered}"));
+            rt.disclosed_mcp_servers.insert(server);
+        }
     }
 
     async fn stream_model_step(
@@ -2466,6 +2539,17 @@ fn subagent_tool_result(
             is_error,
         }],
     }
+}
+
+fn extract_user_text(parts: &[ContentPart]) -> String {
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            ContentPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn content_parts_to_message(parts: &[ContentPart]) -> Message {
