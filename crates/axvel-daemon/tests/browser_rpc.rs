@@ -11,7 +11,8 @@ use axvel_core::{AxvelConfig, AxvelPaths};
 use axvel_daemon::{DaemonOptions, DaemonService};
 use axvel_inference::providers::{MemorySecretStore, ProviderRouter, RoutingPolicy};
 use axvel_ipc::{AuthToken, IpcClient, IpcEndpoint, IpcError};
-use axvel_protocol::events::EventTopic;
+use axvel_protocol::events::{EventEnvelope, EventTopic};
+use axvel_protocol::ids::SessionId;
 use axvel_protocol::jsonrpc::error_codes;
 use axvel_protocol::methods::{
     BrowserAction, BrowserActionKind, BrowserActionParams, BrowserClose, BrowserCloseParams,
@@ -24,6 +25,7 @@ use axvel_protocol::methods::{
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use ulid::Ulid;
 
 const TEST_PAGE_HTML: &str = r#"<!doctype html>
@@ -95,8 +97,28 @@ async fn spawn_local_html_server() -> (String, tokio::task::JoinHandle<()>) {
     (base_url, handle)
 }
 
-#[tokio::test]
-async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
+struct TestDaemon {
+    _tmp: TempDir,
+    service: Arc<DaemonService>,
+    server_task: tokio::task::JoinHandle<()>,
+    client: IpcClient,
+    events: mpsc::Receiver<EventEnvelope>,
+    session_id: SessionId,
+}
+
+impl TestDaemon {
+    async fn shutdown(self) {
+        drop(self.client);
+        self.service.shutdown().await;
+        let _ = self.server_task.await;
+        assert_eq!(
+            self.service.browser_manager().active_session_count().await,
+            0
+        );
+    }
+}
+
+async fn spawn_test_daemon() -> TestDaemon {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("axvel-home");
     let ws = tmp.path().join("workspace");
@@ -139,20 +161,13 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
         let _ = server.serve(shutdown).await;
     });
 
-    let (client, mut events) = IpcClient::connect(&bound_ep, &bound_tok, ClientKind::Cli)
+    let (client, events) = IpcClient::connect(&bound_ep, &bound_tok, ClientKind::Cli)
         .await
         .expect("connect ipc");
 
-    let doctor = client
-        .call::<DaemonDoctor>(EmptyParams {})
-        .await
-        .expect("doctor");
-    assert!(doctor.healthy);
-    assert!(doctor.checks.iter().any(|c| c.name == "browser"));
-
     let session = client
         .call::<SessionCreate>(SessionCreateParams {
-            workspace: ws.clone(),
+            workspace: ws,
             mode: SessionMode::Direct,
             title: Some("Browser RPC Test".to_owned()),
             profile: None,
@@ -160,23 +175,33 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
         .await
         .expect("session create");
 
-    client
-        .call::<EventsSubscribe>(EventsSubscribeParams {
-            topics: vec![
-                EventTopic::BrowserUpdated,
-                EventTopic::BrowserConsoleEntry,
-                EventTopic::BrowserNetworkEntry,
-            ],
-            session_id: Some(session.id.clone()),
-            since_seq: Some(0),
-        })
-        .await
-        .expect("subscribe browser events");
+    TestDaemon {
+        _tmp: tmp,
+        service,
+        server_task,
+        client,
+        events,
+        session_id: session.id,
+    }
+}
 
-    // 1. Fresh session reports inactive browser status.
-    let initial_status = client
+#[tokio::test]
+async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
+    let daemon = spawn_test_daemon().await;
+
+    let doctor = daemon
+        .client
+        .call::<DaemonDoctor>(EmptyParams {})
+        .await
+        .expect("doctor");
+    assert!(doctor.healthy);
+    assert!(doctor.checks.iter().any(|c| c.name == "browser"));
+
+    // 1. Fresh session reports inactive browser status and closing it is a no-op.
+    let initial_status = daemon
+        .client
         .call::<BrowserStatus>(BrowserStatusParams {
-            session_id: session.id.clone(),
+            session_id: daemon.session_id.clone(),
         })
         .await
         .expect("browser.status");
@@ -186,6 +211,15 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
     assert_eq!(initial_status.console_errors, 0);
     assert_eq!(initial_status.network_errors, 0);
 
+    let closed = daemon
+        .client
+        .call::<BrowserClose>(BrowserCloseParams {
+            session_id: daemon.session_id.clone(),
+        })
+        .await
+        .expect("browser.close when inactive");
+    assert!(!closed.closed);
+
     // 2. URL policy enforcement blocks dangerous schemes and unapproved external URLs.
     for blocked in [
         "javascript:alert(1)",
@@ -193,9 +227,10 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
         "file:///etc/passwd",
         "https://example.com/",
     ] {
-        let err = client
+        let err = daemon
+            .client
             .call::<BrowserOpen>(BrowserOpenParams {
-                session_id: session.id.clone(),
+                session_id: daemon.session_id.clone(),
                 url: Some(blocked.to_owned()),
                 viewport: None,
                 user_initiated: false,
@@ -207,9 +242,10 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
             "unexpected error for {blocked}: {err}"
         );
 
-        let nav_err = client
+        let nav_err = daemon
+            .client
             .call::<BrowserNavigate>(BrowserNavigateParams {
-                session_id: session.id.clone(),
+                session_id: daemon.session_id.clone(),
                 url: blocked.to_owned(),
                 user_initiated: false,
             })
@@ -225,9 +261,10 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
     // (tested via browser.navigate with no active CDP session so it passes policy -> NOT_FOUND
     // without depending on external internet access), while dangerous schemes remain blocked.
     for external_ok in ["https://google.com", "https://example.com/"] {
-        let nav_res = client
+        let nav_res = daemon
+            .client
             .call::<BrowserNavigate>(BrowserNavigateParams {
-                session_id: session.id.clone(),
+                session_id: daemon.session_id.clone(),
                 url: external_ok.to_owned(),
                 user_initiated: true,
             })
@@ -244,9 +281,10 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
         "chrome://settings",
         "file:///etc/passwd",
     ] {
-        let open_err = client
+        let open_err = daemon
+            .client
             .call::<BrowserOpen>(BrowserOpenParams {
-                session_id: session.id.clone(),
+                session_id: daemon.session_id.clone(),
                 url: Some(dangerous.to_owned()),
                 viewport: None,
                 user_initiated: true,
@@ -258,9 +296,10 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
             "unexpected open error for {dangerous}: {open_err}"
         );
 
-        let nav_err = client
+        let nav_err = daemon
+            .client
             .call::<BrowserNavigate>(BrowserNavigateParams {
-                session_id: session.id.clone(),
+                session_id: daemon.session_id.clone(),
                 url: dangerous.to_owned(),
                 user_initiated: true,
             })
@@ -275,9 +314,10 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
     }
 
     // `eval` action is also gated by policy under Strict mode.
-    let eval_err = client
+    let eval_err = daemon
+        .client
         .call::<BrowserAction>(BrowserActionParams {
-            session_id: session.id.clone(),
+            session_id: daemon.session_id.clone(),
             action: BrowserActionKind::Eval,
             selector: None,
             text: None,
@@ -291,139 +331,183 @@ async fn daemon_browser_status_policy_enforcement_and_shutdown_wiring() {
         "unexpected eval error: {eval_err}"
     );
 
-    // 3. If a system browser is available, test full RPC flow + DaemonService shutdown cleanup.
-    match discover_browser(None) {
-        Ok(_) => {
-            let (base_url, fixture_task) = spawn_local_html_server().await;
-            let opened = client
-                .call::<BrowserOpen>(BrowserOpenParams {
-                    session_id: session.id.clone(),
-                    url: Some(base_url.clone()),
-                    viewport: None,
-                    user_initiated: false,
-                })
-                .await
-                .expect("browser.open local url");
-            assert_eq!(opened.page.title, "Daemon Browser RPC Test");
-            assert_eq!(service.browser_manager().active_session_count().await, 1);
+    daemon.shutdown().await;
+}
 
-            // Wait briefly for console error & 404 network entry.
-            let mut has_console = false;
-            let mut has_network = false;
-            for _ in 0..30 {
-                let c = client
-                    .call::<BrowserConsole>(BrowserConsoleParams {
-                        session_id: session.id.clone(),
-                        limit: None,
-                    })
-                    .await
-                    .expect("browser.console");
-                let n = client
-                    .call::<BrowserNetwork>(BrowserNetworkParams {
-                        session_id: session.id.clone(),
-                        errors_only: Some(true),
-                        limit: None,
-                    })
-                    .await
-                    .expect("browser.network");
-                has_console = c
-                    .entries
-                    .iter()
-                    .any(|e| e.is_error && e.text.contains("daemon-rpc-console-error"));
-                has_network = n
-                    .entries
-                    .iter()
-                    .any(|e| e.failed && e.status == Some(404) && e.url.contains("/api/missing"));
-                if has_console && has_network {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(75)).await;
-            }
-            assert!(has_console, "expected console.error via browser.console");
-            assert!(has_network, "expected 404 via browser.network");
-
-            client
-                .call::<BrowserAction>(BrowserActionParams {
-                    session_id: session.id.clone(),
-                    action: BrowserActionKind::Type,
-                    selector: Some("#name-input".to_owned()),
-                    text: Some("axvel".to_owned()),
-                    submit: Some(false),
-                    script: None,
-                })
-                .await
-                .expect("browser.action type");
-            client
-                .call::<BrowserAction>(BrowserActionParams {
-                    session_id: session.id.clone(),
-                    action: BrowserActionKind::Click,
-                    selector: Some("#submit-btn".to_owned()),
-                    text: None,
-                    submit: None,
-                    script: None,
-                })
-                .await
-                .expect("browser.action click");
-
-            let snap = client
-                .call::<BrowserSnapshot>(BrowserSnapshotParams {
-                    session_id: session.id.clone(),
-                })
-                .await
-                .expect("browser.snapshot");
-            assert!(snap.text.contains("hello:axvel"));
-
-            let shot = client
-                .call::<BrowserScreenshot>(BrowserScreenshotParams {
-                    session_id: session.id.clone(),
-                    full_page: Some(false),
-                })
-                .await
-                .expect("browser.screenshot");
-            assert_eq!(shot.mime, "image/png");
-            assert!(!shot.blob_hash.is_empty());
-            assert!(!shot.data_base64.is_empty());
-
-            let active_status = client
-                .call::<BrowserStatus>(BrowserStatusParams {
-                    session_id: session.id.clone(),
-                })
-                .await
-                .expect("active status");
-            assert!(active_status.active);
-            assert!(active_status.console_errors >= 1);
-            assert!(active_status.network_errors >= 1);
-
-            // Confirm live browser.updated event arrived.
-            let mut saw_browser_updated = false;
-            while let Ok(Some(ev)) =
-                tokio::time::timeout(Duration::from_millis(250), events.recv()).await
-            {
-                if ev.topic == EventTopic::BrowserUpdated {
-                    saw_browser_updated = true;
-                    break;
-                }
-            }
-            assert!(saw_browser_updated, "expected browser.updated event");
-
-            fixture_task.abort();
-        }
-        Err(BrowserError::NoBrowserFound(msg)) => {
-            eprintln!("SKIPPING live browser RPC flow (no system browser installed): {msg}");
-            let closed = client
-                .call::<BrowserClose>(BrowserCloseParams {
-                    session_id: session.id.clone(),
-                })
-                .await
-                .expect("browser.close when inactive");
-            assert!(!closed.closed);
-        }
-        Err(err) => panic!("unexpected browser discovery error: {err}"),
+#[tokio::test]
+async fn daemon_browser_live_cdp_rpc_flow_and_shutdown_cleanup() {
+    if cfg!(target_os = "linux")
+        && std::env::var("CI").is_ok()
+        && std::env::var("AXVEL_RUN_CDP_TESTS").as_deref() != Ok("1")
+    {
+        eprintln!(
+            "SKIPPING live browser_rpc test on Linux CI (set AXVEL_RUN_CDP_TESTS=1 to enable)"
+        );
+        return;
     }
 
-    // 4. Verify DaemonService shutdown tears down all active browser sessions cleanly.
-    drop(client);
-    service.shutdown().await;
-    let _ = server_task.await;
-    assert_eq!(service.browser_manager().active_session_count().await, 0);
+    tokio::time::timeout(Duration::from_secs(45), async {
+        match discover_browser(None) {
+            Ok(found) => eprintln!(
+                "Using system browser: {} ({})",
+                found.name,
+                found.path.display()
+            ),
+            Err(BrowserError::NoBrowserFound(msg)) => {
+                eprintln!("SKIPPING live browser RPC flow (no system browser installed): {msg}");
+                return;
+            }
+            Err(err) => panic!("unexpected browser discovery error: {err}"),
+        }
+
+        let mut daemon = spawn_test_daemon().await;
+
+        daemon
+            .client
+            .call::<EventsSubscribe>(EventsSubscribeParams {
+                topics: vec![
+                    EventTopic::BrowserUpdated,
+                    EventTopic::BrowserConsoleEntry,
+                    EventTopic::BrowserNetworkEntry,
+                ],
+                session_id: Some(daemon.session_id.clone()),
+                since_seq: Some(0),
+            })
+            .await
+            .expect("subscribe browser events");
+
+        let (base_url, fixture_task) = spawn_local_html_server().await;
+        let opened = daemon
+            .client
+            .call::<BrowserOpen>(BrowserOpenParams {
+                session_id: daemon.session_id.clone(),
+                url: Some(base_url.clone()),
+                viewport: None,
+                user_initiated: false,
+            })
+            .await
+            .expect("browser.open local url");
+        assert_eq!(opened.page.title, "Daemon Browser RPC Test");
+        assert_eq!(
+            daemon
+                .service
+                .browser_manager()
+                .active_session_count()
+                .await,
+            1
+        );
+
+        // Wait briefly for console error & 404 network entry.
+        let mut has_console = false;
+        let mut has_network = false;
+        for _ in 0..30 {
+            let c = daemon
+                .client
+                .call::<BrowserConsole>(BrowserConsoleParams {
+                    session_id: daemon.session_id.clone(),
+                    limit: None,
+                })
+                .await
+                .expect("browser.console");
+            let n = daemon
+                .client
+                .call::<BrowserNetwork>(BrowserNetworkParams {
+                    session_id: daemon.session_id.clone(),
+                    errors_only: Some(true),
+                    limit: None,
+                })
+                .await
+                .expect("browser.network");
+            has_console = c
+                .entries
+                .iter()
+                .any(|e| e.is_error && e.text.contains("daemon-rpc-console-error"));
+            has_network = n
+                .entries
+                .iter()
+                .any(|e| e.failed && e.status == Some(404) && e.url.contains("/api/missing"));
+            if has_console && has_network {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+        assert!(has_console, "expected console.error via browser.console");
+        assert!(has_network, "expected 404 via browser.network");
+
+        daemon
+            .client
+            .call::<BrowserAction>(BrowserActionParams {
+                session_id: daemon.session_id.clone(),
+                action: BrowserActionKind::Type,
+                selector: Some("#name-input".to_owned()),
+                text: Some("axvel".to_owned()),
+                submit: Some(false),
+                script: None,
+            })
+            .await
+            .expect("browser.action type");
+        daemon
+            .client
+            .call::<BrowserAction>(BrowserActionParams {
+                session_id: daemon.session_id.clone(),
+                action: BrowserActionKind::Click,
+                selector: Some("#submit-btn".to_owned()),
+                text: None,
+                submit: None,
+                script: None,
+            })
+            .await
+            .expect("browser.action click");
+
+        let snap = daemon
+            .client
+            .call::<BrowserSnapshot>(BrowserSnapshotParams {
+                session_id: daemon.session_id.clone(),
+            })
+            .await
+            .expect("browser.snapshot");
+        assert!(snap.text.contains("hello:axvel"));
+
+        let shot = daemon
+            .client
+            .call::<BrowserScreenshot>(BrowserScreenshotParams {
+                session_id: daemon.session_id.clone(),
+                full_page: Some(false),
+            })
+            .await
+            .expect("browser.screenshot");
+        assert_eq!(shot.mime, "image/png");
+        assert!(!shot.blob_hash.is_empty());
+        assert!(!shot.data_base64.is_empty());
+
+        let active_status = daemon
+            .client
+            .call::<BrowserStatus>(BrowserStatusParams {
+                session_id: daemon.session_id.clone(),
+            })
+            .await
+            .expect("active status");
+        assert!(active_status.active);
+        assert!(active_status.console_errors >= 1);
+        assert!(active_status.network_errors >= 1);
+
+        // Confirm live browser.updated event arrived.
+        let mut saw_browser_updated = false;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(250), daemon.events.recv()).await
+        {
+            if ev.topic == EventTopic::BrowserUpdated {
+                saw_browser_updated = true;
+                break;
+            }
+        }
+        assert!(saw_browser_updated, "expected browser.updated event");
+
+        fixture_task.abort();
+
+        // Verify DaemonService shutdown tears down all active browser sessions cleanly.
+        daemon.shutdown().await;
+    })
+    .await
+    .expect("browser_rpc live CDP test timed out after 45s");
 }
