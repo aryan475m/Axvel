@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -147,10 +147,13 @@ struct PtySessionHandle {
     killer: StdMutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     guard: StdMutex<Option<ProcessGuard>>,
     exit_emitted: AtomicBool,
+    terminated: AtomicBool,
+    reaped: (StdMutex<bool>, Condvar),
 }
 
 impl PtySessionHandle {
     fn terminate_and_cleanup(&self) {
+        self.terminated.store(true, Ordering::SeqCst);
         if let Some(mut guard) = lock_unpoison(&self.guard).take() {
             guard.terminate();
         }
@@ -159,6 +162,13 @@ impl PtySessionHandle {
         }
         *lock_unpoison(&self.writer) = None;
         *lock_unpoison(&self.master) = None;
+
+        // Wait briefly for the waiter thread's `child.wait()` to reap the direct PTY child so
+        // zombies are cleared immediately before close()/drop() returns.
+        let (lock, cvar) = &self.reaped;
+        let guard = lock_unpoison(lock);
+        let _ = cvar.wait_timeout_while(guard, Duration::from_millis(200), |reaped| !*reaped);
+
         let mut st = lock_unpoison(&self.state);
         st.running = false;
         if st.exited_at.is_none() {
@@ -302,6 +312,8 @@ impl PtyManager {
             killer: StdMutex::new(Some(killer)),
             guard: StdMutex::new(guard),
             exit_emitted: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
+            reaped: (StdMutex::new(false), Condvar::new()),
         });
 
         {
@@ -530,9 +542,17 @@ fn spawn_waiter_thread(
                 }
             };
 
+            {
+                let (lock, cvar) = &handle.reaped;
+                *lock_unpoison(lock) = true;
+                cvar.notify_all();
+            }
+
             // Give ConPTY / OS pipe buffers a brief window to flush final output bytes before
             // dropping the master handle closes the pseudo-console.
-            std::thread::sleep(Duration::from_millis(40));
+            if !handle.terminated.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(40));
+            }
 
             *lock_unpoison(&handle.writer) = None;
             *lock_unpoison(&handle.master) = None;

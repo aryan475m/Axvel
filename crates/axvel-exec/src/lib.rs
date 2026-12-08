@@ -37,7 +37,14 @@ mod tests {
                 Err(_) => false,
             }
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(raw) => crate::sandbox::proc_stat_is_alive(&raw),
+                Err(_) => false,
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             std::process::Command::new("kill")
                 .args(["-0", &pid.to_string()])
