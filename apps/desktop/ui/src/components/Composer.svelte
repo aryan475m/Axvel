@@ -445,9 +445,30 @@
   }
 
   let daemonHostLabel = $derived.by(() => {
-    if (!store.connection.connected) return "Offline";
-    if (store.connection.mode === "embedded") return "Local · embedded";
+    const c = store.connection;
+    if (c.target_kind === "remote") {
+      const name = c.profile_name ?? "remote";
+      if (c.connected) {
+        return c.latency_ms != null ? `Remote · ${name} · ${c.latency_ms}ms` : `Remote · ${name}`;
+      }
+      if (c.connection_state === "reconnecting") {
+        return `Remote · ${name} · reconnecting`;
+      }
+      if (c.connection_state === "auth_failed") {
+        return `Remote · ${name} · auth failed`;
+      }
+      return `Remote · ${name} · offline`;
+    }
+    if (!c.connected) return store.connecting ? "Reconnecting…" : "Local · offline";
+    if (c.mode === "embedded") return "Local · embedded";
     return "Local · axveld";
+  });
+
+  let daemonDotState = $derived.by(() => {
+    const c = store.connection;
+    if (c.connected) return "ok";
+    if (c.connection_state === "reconnecting" || store.connecting) return "warn";
+    return "err";
   });
 
   let contextLabel = $derived.by(() => {
@@ -506,23 +527,25 @@
 
     <div class="context-bar">
       <div class="ctx-left">
-        {#if store.connection.connected}
-          <span class="host-pill">
-            <span class="host-dot ok"></span>
-            <span>{daemonHostLabel}</span>
-          </span>
-        {:else}
-          <button
-            type="button"
-            class="host-pill reconnect-pill"
-            disabled={store.connecting}
-            title="Click to reconnect to axveld daemon"
-            onclick={() => store.reconnect()}
-          >
-            <span class="host-dot"></span>
-            <span>{store.connecting ? "Reconnecting…" : "Offline · Reconnect"}</span>
-          </button>
-        {/if}
+        <button
+          type="button"
+          class="host-pill daemon-pill"
+          class:disconnected={!store.connection.connected && daemonDotState === "err"}
+          class:reconnecting={daemonDotState === "warn"}
+          title="Switch Local / Remote Daemon connection"
+          onclick={() => {
+            openMenu = null;
+            store.openDaemonModal();
+          }}
+        >
+          <span
+            class="host-dot"
+            class:ok={daemonDotState === "ok"}
+            class:warn={daemonDotState === "warn"}
+            class:pulsing={daemonDotState === "warn"}
+          ></span>
+          <span>{daemonHostLabel}</span>
+        </button>
 
         <span class="ctx-sep" aria-hidden="true">·</span>
 
@@ -1165,17 +1188,29 @@
     flex-shrink: 0;
   }
 
-  .reconnect-pill {
-    border: 1px solid rgba(248, 113, 113, 0.35);
+  .daemon-pill {
+    border: 1px solid transparent;
     border-radius: 5px;
-    background: var(--status-err-bg);
-    color: var(--status-err);
-    padding: 1px 7px;
-    font-size: 11px;
+    background: transparent;
+    padding: 2px 6px;
+    font-size: 11.5px;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
   }
 
-  .reconnect-pill:hover:not(:disabled) {
-    border-color: var(--status-err);
+  .daemon-pill:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .daemon-pill.reconnecting {
+    color: var(--status-warn);
+  }
+
+  .daemon-pill.disconnected {
+    border-color: rgba(248, 113, 113, 0.35);
+    background: var(--status-err-bg);
+    color: var(--status-err);
   }
 
   .host-dot {
@@ -1187,6 +1222,23 @@
 
   .host-dot.ok {
     background: var(--status-ok);
+  }
+
+  .host-dot.warn {
+    background: var(--status-warn);
+  }
+
+  .host-dot.pulsing {
+    animation: host-dot-pulse 1.3s ease-in-out infinite;
+  }
+
+  @keyframes host-dot-pulse {
+    0%, 100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
   }
 
   .ctx-sep {

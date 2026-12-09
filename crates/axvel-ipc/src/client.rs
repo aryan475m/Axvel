@@ -35,6 +35,21 @@ pub struct IpcClient {
 }
 
 impl IpcClient {
+    /// Construct an [`IpcClient`] from an already-authenticated transport task pair.
+    #[must_use]
+    pub(crate) fn from_parts(
+        hello: DaemonHelloResult,
+        outbound_tx: mpsc::Sender<JsonRpcRequest>,
+        pending: PendingMap,
+    ) -> Self {
+        Self {
+            hello,
+            next_id: Arc::new(AtomicI64::new(2)),
+            outbound_tx,
+            pending,
+        }
+    }
+
     /// Connect to `endpoint`, perform the `daemon.hello` handshake, and return the client
     /// alongside a receiver for server-pushed [`EventEnvelope`] notifications.
     pub async fn connect(

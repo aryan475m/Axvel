@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axvel_agent::{
     AgentRunner, ApprovalBroker, McpHost, PolicyConfig, PolicyEngine, SkillRegistry, ToolRegistry,
@@ -24,7 +24,10 @@ use axvel_inference::providers::{
     ProviderRouter, RoutingPolicy, SecretStore,
 };
 use axvel_inference::runtime::RuntimeSupervisor;
-use axvel_ipc::{AuthToken, ConnectionContext, IpcEndpoint, IpcServer, load_or_create_token};
+use axvel_ipc::{
+    AuthToken, ConnectionContext, IpcEndpoint, IpcServer, WsHealthSnapshot, WsServer,
+    load_or_create_token,
+};
 use axvel_lsp::LspPool;
 use axvel_orchestrator::{AgentNodeExecutor, OrchestratorEngine, OrchestratorStore};
 use axvel_protocol::events::{
@@ -96,6 +99,7 @@ pub struct DaemonService {
     shutdown_token: CancellationToken,
     socket_name: String,
     active_workspace: Arc<StdRwLock<Option<PathBuf>>>,
+    started_at: Instant,
 }
 
 impl DaemonService {
@@ -323,6 +327,7 @@ impl DaemonService {
             shutdown_token: CancellationToken::new(),
             socket_name,
             active_workspace: Arc::new(StdRwLock::new(initial_workspace)),
+            started_at: Instant::now(),
         })
     }
 
@@ -659,6 +664,12 @@ impl DaemonService {
         self.shutdown_token.cancel();
     }
 
+    /// Elapsed uptime in whole seconds since this [`DaemonService`] started.
+    #[must_use]
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
     /// Bind an [`IpcServer`] using the configured or overridden endpoint and auth token.
     pub fn bind_ipc(
         self: &Arc<Self>,
@@ -672,29 +683,45 @@ impl DaemonService {
             Some(t) => t,
             None => load_or_create_token(&self.paths.auth_token_file())?,
         };
-        let capabilities = vec![
-            "sessions".to_owned(),
-            "agent_loop".to_owned(),
-            "hw_probe".to_owned(),
-            "code_intel".to_owned(),
-            "skills".to_owned(),
-            "mcp".to_owned(),
-            "terminal".to_owned(),
-            "lsp".to_owned(),
-            "hooks".to_owned(),
-            "artifacts".to_owned(),
-            "orchestrator".to_owned(),
-            "browser".to_owned(),
-        ];
         let handler = Arc::new(DaemonRpcHandler::new(Arc::clone(self)));
         let server = IpcServer::bind(
             endpoint.clone(),
             token.clone(),
             env!("CARGO_PKG_VERSION"),
-            capabilities,
+            daemon_capabilities(),
             handler,
         )?;
         Ok((server, endpoint, token))
+    }
+
+    /// Bind an authenticated WebSocket [`WsServer`] using the same JSON-RPC router and event bus.
+    pub async fn bind_ws(
+        self: &Arc<Self>,
+        addr: std::net::SocketAddr,
+        token: AuthToken,
+        allow_remote: bool,
+    ) -> Result<(WsServer, std::net::SocketAddr), DaemonError> {
+        let handler = Arc::new(DaemonRpcHandler::new(Arc::clone(self)));
+        let svc = Arc::clone(self);
+        let health_provider = Arc::new(move || WsHealthSnapshot {
+            ok: true,
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            host_os: std::env::consts::OS.to_owned(),
+            host_arch: std::env::consts::ARCH.to_owned(),
+            uptime_secs: svc.uptime_secs(),
+        });
+        let server = WsServer::bind(
+            addr,
+            token,
+            allow_remote,
+            env!("CARGO_PKG_VERSION"),
+            daemon_capabilities(),
+            handler,
+            health_provider,
+        )
+        .await?;
+        let bound_addr = server.local_addr();
+        Ok((server, bound_addr))
     }
 
     /// Subscribe `ctx` to [`EventBus`] notifications, replaying from `since_seq` if provided.
@@ -786,6 +813,23 @@ impl DaemonService {
         self.browser_manager.close_all().await;
         self.store.shutdown().await;
     }
+}
+
+fn daemon_capabilities() -> Vec<String> {
+    vec![
+        "sessions".to_owned(),
+        "agent_loop".to_owned(),
+        "hw_probe".to_owned(),
+        "code_intel".to_owned(),
+        "skills".to_owned(),
+        "mcp".to_owned(),
+        "terminal".to_owned(),
+        "lsp".to_owned(),
+        "hooks".to_owned(),
+        "artifacts".to_owned(),
+        "orchestrator".to_owned(),
+        "browser".to_owned(),
+    ]
 }
 
 /// Compare two workspace paths after canonical normalization (case-insensitive on Windows).

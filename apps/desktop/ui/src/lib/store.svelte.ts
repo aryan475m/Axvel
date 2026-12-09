@@ -22,6 +22,7 @@ import {
   createSession,
   createTerminal,
   createWorktree,
+  deleteDaemonProfile,
   deleteSession,
   discoverLocalProviders,
   embeddedBrowserClose,
@@ -58,6 +59,7 @@ import {
   isConnectionError,
   isTauriRuntime,
   listArtifacts,
+  listDaemonProfiles,
   listOrchestrations,
   listSessions,
   listTerminals,
@@ -65,6 +67,7 @@ import {
   listWorkspaces,
   listWorktrees,
   onConnectionStatusChange,
+  onDaemonChanged,
   onEmbeddedBrowserState,
   openWorkspace,
   pickFileRef,
@@ -101,13 +104,17 @@ import {
   startRuntime,
   stopRuntime,
   submitTurn,
+  switchDaemonLocal,
+  switchDaemonRemote,
   switchWorkspace,
   syncProviderModels,
+  testDaemonConnection,
   testMcpServer,
   testProvider,
   toggleMcpServer,
   toggleSkill,
   updateSession,
+  upsertDaemonProfile,
   upsertMcpServer,
   upsertProvider,
   upsertSkill,
@@ -149,6 +156,7 @@ import type {
   ContentPart,
   ContextUsageData,
   DaemonDoctorResult,
+  DaemonTestResult,
   DiagnosticItem,
   DiagnosticsUpdatedData,
   DiscoveredLocalServerDto,
@@ -180,6 +188,8 @@ import type {
   ProviderEndpointDto,
   ProviderSyncModelsResult,
   ProviderTestResult,
+  RemoteDaemonProfileDto,
+  RemoteDaemonProfileUpsert,
   RewindScope,
   RoutingPolicyDto,
   RuntimeDescriptorDto,
@@ -312,14 +322,29 @@ function toUiMode(mode: SessionMode): "auto" | "plan" {
   return mode === "plan" ? "plan" : "auto";
 }
 
+function targetSignature(status: ConnectionStatus): string {
+  return `${status.target_kind}:${status.profile_id ?? ""}`;
+}
+
 class AxvelStore {
   connection = $state<ConnectionStatus>({
     connected: false,
     mode: "disconnected",
+    target_kind: "local",
+    connection_state: "disconnected",
+    profile_id: null,
+    profile_name: null,
+    url: null,
+    host_os: null,
+    latency_ms: null,
     capabilities: [],
     error: null,
   });
   connecting = $state(true);
+  daemonModalOpen = $state(false);
+  remoteProfiles = $state<RemoteDaemonProfileDto[]>([]);
+  remoteProfilesLoading = $state(false);
+  daemonSwitching = $state(false);
 
   /* Shell layout & overlays */
   sidebarOpen = $state(true);
@@ -446,7 +471,10 @@ class AxvelStore {
   private hasPrunedEmptySessions = false;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private unlistenStatus: (() => void) | null = null;
+  private unlistenDaemonChanged: (() => void) | null = null;
   private unlistenEmbeddedBrowser: (() => void) | null = null;
+  private hydratedTargetSig = "local:";
+  private handledDaemonChangedInListener = false;
   private visibilityHandler: (() => void) | null = null;
   private focusHandler: (() => void) | null = null;
   private recoverPromise: Promise<boolean> | null = null;
@@ -461,6 +489,7 @@ class AxvelStore {
   hasBlockingOverlay = $derived(
     this.commandPaletteOpen ||
       this.workspaceSwitcherOpen ||
+      this.daemonModalOpen ||
       this.settingsOpen ||
       this.quickOpenOpen ||
       this.activeOverlayCount > 0,
@@ -773,8 +802,13 @@ class AxvelStore {
         status = await reconnectDaemon().catch(() => status);
       }
       this.connection = status;
+      this.hydratedTargetSig = targetSignature(status);
 
       if (status.connected) {
+        if (status.target_kind === "remote") {
+          this.activeWorkspace = "";
+          this.workspaces = [];
+        }
         await this.attachStreamAndHydrate();
       }
     } catch (err) {
@@ -787,14 +821,26 @@ class AxvelStore {
       this.handleEmbeddedBrowserEvent(ev);
     });
 
+    this.unlistenDaemonChanged = await onDaemonChanged((status) => {
+      this.handledDaemonChangedInListener = true;
+      void this.handleDaemonChanged(status);
+    });
+
     this.unlistenStatus = await onConnectionStatusChange((status) => {
       const wasConnected = this.connection.connected;
       this.connection = status;
+      if (this.daemonSwitching) {
+        return;
+      }
       if (!wasConnected && status.connected) {
         if (isConnectionError(this.globalError)) {
           this.globalError = null;
         }
-        void this.attachStreamAndHydrate();
+        if (targetSignature(status) !== this.hydratedTargetSig) {
+          void this.handleDaemonChanged(status);
+        } else {
+          void this.attachStreamAndHydrate();
+        }
       }
     });
 
@@ -846,6 +892,10 @@ class AxvelStore {
     if (this.unlistenStatus) {
       this.unlistenStatus();
       this.unlistenStatus = null;
+    }
+    if (this.unlistenDaemonChanged) {
+      this.unlistenDaemonChanged();
+      this.unlistenDaemonChanged = null;
     }
     if (this.unlistenEmbeddedBrowser) {
       this.unlistenEmbeddedBrowser();
@@ -1304,8 +1354,10 @@ class AxvelStore {
     forceNew?: boolean;
   }): Promise<WorkbenchTab | null> {
     await this.ensureConnectedForAction();
-    const ws = this.activeWorkspace || (await getDefaultWorkspaceDir());
-    const cwd = opts?.cwd ?? ws;
+    const ws =
+      this.activeWorkspace ||
+      (this.connection.target_kind === "remote" ? "" : await getDefaultWorkspaceDir());
+    const cwd = opts?.cwd ?? (ws || undefined);
 
     const created = await createTerminal({
       workspace: ws,
@@ -1548,6 +1600,164 @@ class AxvelStore {
     await this.recoverConnection(true);
   }
 
+  openDaemonModal(): void {
+    this.daemonModalOpen = true;
+    void this.refreshRemoteProfiles();
+  }
+
+  closeDaemonModal(): void {
+    this.daemonModalOpen = false;
+  }
+
+  async refreshRemoteProfiles(): Promise<void> {
+    this.remoteProfilesLoading = true;
+    try {
+      this.remoteProfiles = await listDaemonProfiles();
+    } catch (err) {
+      this.globalError = formatErr(err);
+    } finally {
+      this.remoteProfilesLoading = false;
+    }
+  }
+
+  async saveRemoteProfile(profile: RemoteDaemonProfileUpsert): Promise<RemoteDaemonProfileDto> {
+    const saved = await upsertDaemonProfile(profile);
+    await this.refreshRemoteProfiles();
+    return saved;
+  }
+
+  async removeRemoteProfile(id: string): Promise<boolean> {
+    const ok = await deleteDaemonProfile(id);
+    await this.refreshRemoteProfiles();
+    return ok;
+  }
+
+  async testRemoteDaemon(params: {
+    url?: string;
+    token?: string;
+    profileId?: string;
+  }): Promise<DaemonTestResult> {
+    return testDaemonConnection(params);
+  }
+
+  async connectRemoteProfile(profileId: string): Promise<ConnectionStatus> {
+    this.daemonSwitching = true;
+    this.handledDaemonChangedInListener = false;
+    this.globalError = null;
+    try {
+      const status = await switchDaemonRemote(profileId);
+      if (!this.handledDaemonChangedInListener) {
+        await this.handleDaemonChanged(status);
+      }
+      await this.refreshRemoteProfiles();
+      return status;
+    } catch (err) {
+      const msg = formatErr(err);
+      this.globalError = msg;
+      throw err;
+    } finally {
+      this.daemonSwitching = false;
+    }
+  }
+
+  async switchToLocalDaemon(): Promise<ConnectionStatus> {
+    this.daemonSwitching = true;
+    this.handledDaemonChangedInListener = false;
+    this.globalError = null;
+    try {
+      const status = await switchDaemonLocal();
+      if (!this.handledDaemonChangedInListener) {
+        await this.handleDaemonChanged(status);
+      }
+      return status;
+    } catch (err) {
+      const msg = formatErr(err);
+      this.globalError = msg;
+      throw err;
+    } finally {
+      this.daemonSwitching = false;
+    }
+  }
+
+  private async handleDaemonChanged(status: ConnectionStatus): Promise<void> {
+    this.hydratedTargetSig = targetSignature(status);
+    this.resetDaemonBoundState();
+    this.connection = status;
+    if (status.connected) {
+      this.globalError = null;
+      await this.attachStreamAndHydrate();
+    } else if (status.error) {
+      this.globalError = status.error;
+    }
+  }
+
+  private resetDaemonBoundState(): void {
+    this.hasHydratedSessions = false;
+    this.hasPrunedEmptySessions = false;
+    this.draftExplicit = false;
+    this.lastSeq = 0;
+    this.globalError = null;
+
+    this.workspaces = [];
+    this.registeredWorkspaces = [];
+    this.activeWorkspace = "";
+    this.gitBranch = null;
+    this.gitStatus = null;
+    this.gitDiff = null;
+    this.worktrees = [];
+    this.worktreeItems = [];
+    this.isGitRepo = false;
+    this.workspaceFiles = [];
+    this.workspaceFilesTruncated = false;
+    this.workspaceFilesLoading = false;
+
+    this.sessions = [];
+    this.activeSessionId = null;
+    this.draftWorktreePath = null;
+    this.attachedFiles = [];
+    this.timelines = {};
+    this.activeTurns = {};
+    this.agentTasks = {};
+    this.contextUsage = {};
+    this.usageSummary = null;
+    this.sessionUsage = {};
+    this.turnUsage = {};
+    this.sessionDiffs = {};
+    this.sessionCheckpoints = {};
+
+    this.terminals = [];
+    this.sideQuestions = {};
+    this.orchestrationRuns = [];
+    this.orchestrationDetails = {};
+    this.selectedRunId = null;
+    this.artifacts = [];
+    this.artifactDocs = {};
+    this.browserStates = {};
+    this.embeddedLiveUrl = "";
+    this.workbenchTabs = [{ id: "tab_launcher", kind: "launcher", title: "Workbench" }];
+    this.activeWorkbenchTabId = "tab_launcher";
+    this.activeView = "session";
+
+    this.hwSnapshot = null;
+    this.hwTelemetry = null;
+    this.runtimeStatus = null;
+    this.runtimeLogs = [];
+    this.runtimes = [];
+    this.installedModels = [];
+    this.recommendedModels = [];
+    this.downloads = {};
+    this.providers = [];
+    this.discoveredLocalServers = [];
+    this.skills = [];
+    this.mcpServers = [];
+    this.lspServers = [];
+    this.hooks = [];
+    this.diagnostics = [];
+    this.diagnosticsErrors = 0;
+    this.diagnosticsWarnings = 0;
+    this.doctorResult = null;
+  }
+
   private async attachStreamAndHydrate(): Promise<void> {
     if (!this.eventStreamAttached) {
       await connectEventStream((ev) => this.handleEvent(ev));
@@ -1560,7 +1770,7 @@ class AxvelStore {
       if (wsList.active_root_path) {
         this.activeWorkspace = wsList.active_root_path;
         this.addWorkspace(wsList.active_root_path);
-      } else if (this.activeWorkspace) {
+      } else if (this.activeWorkspace && this.connection.target_kind !== "remote") {
         const opened = await openWorkspace({ path: this.activeWorkspace }).catch(() => null);
         if (opened) {
           this.activeWorkspace = opened.workspace.root_path;
@@ -1574,6 +1784,8 @@ class AxvelStore {
             this.activeWorkspace = switched.workspace.root_path;
           }
         }
+      } else if (this.connection.target_kind === "remote") {
+        this.activeWorkspace = "";
       }
       for (const w of this.registeredWorkspaces) {
         this.addWorkspace(w.root_path);
@@ -2105,6 +2317,10 @@ class AxvelStore {
       } catch {
         // Fallback to local branch read
       }
+    }
+    if (this.connection.target_kind === "remote") {
+      this.gitBranch = null;
+      return;
     }
     this.gitBranch = await getWorkspaceGitBranch(path).catch(() => null);
   }
@@ -3010,7 +3226,9 @@ class AxvelStore {
     try {
       if (!session) {
         const ws =
-          this.draftWorktreePath || this.activeWorkspace || (await getDefaultWorkspaceDir());
+          this.draftWorktreePath ||
+          this.activeWorkspace ||
+          (this.connection.target_kind === "remote" ? "" : await getDefaultWorkspaceDir());
         const initialTitle = deriveSessionTitle(text, files);
         const created = await createSession({
           workspace: ws,
@@ -3109,7 +3327,9 @@ class AxvelStore {
   private async ensureBrowserSessionId(): Promise<string> {
     if (this.activeSessionId) return this.activeSessionId;
     const ws =
-      this.draftWorktreePath || this.activeWorkspace || (await getDefaultWorkspaceDir());
+      this.draftWorktreePath ||
+      this.activeWorkspace ||
+      (this.connection.target_kind === "remote" ? "" : await getDefaultWorkspaceDir());
     const created = await createSession({
       workspace: ws,
       mode: this.draftMode,

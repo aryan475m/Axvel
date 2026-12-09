@@ -12,17 +12,24 @@
   }
 
   let healthTone = $derived.by(() => {
-    if (!store.connection.connected) return "err";
+    if (!store.connection.connected) {
+      return store.connection.connection_state === "reconnecting" ? "warn" : "err";
+    }
     if (store.connection.mode === "embedded") return "warn";
     return "ok";
   });
 
   let healthTooltip = $derived.by(() => {
-    if (!store.connection.connected) {
-      return store.connection.error ?? "Daemon disconnected — click to reconnect";
+    const c = store.connection;
+    if (!c.connected) {
+      return c.error ?? "Daemon disconnected — click to manage connection";
     }
-    const ver = store.connection.daemon_version ?? "0.3.0";
-    return `axveld v${ver} (${store.connection.mode}) · seq ${store.lastSeq}`;
+    const ver = c.daemon_version ?? "0.4.0";
+    if (c.target_kind === "remote") {
+      const rtt = c.latency_ms != null ? ` · ${c.latency_ms}ms` : "";
+      return `Remote ${c.profile_name ?? "daemon"} v${ver}${rtt} · seq ${store.lastSeq}`;
+    }
+    return `axveld v${ver} (${c.mode}) · seq ${store.lastSeq}`;
   });
 </script>
 

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axvel_agent::{ApprovePolicy, PolicyConfig};
 use axvel_core::{AxvelConfig, AxvelPaths};
@@ -14,11 +14,13 @@ use axvel_inference::providers::{
     EndpointConfig, EndpointKind, MemorySecretStore, OpenAiCompatConfig, OpenAiCompatProvider,
     ProviderCaps, ProviderRouter, RoutingPolicy, SecretStore,
 };
-use axvel_ipc::{AuthToken, IpcClient, IpcEndpoint, read_token};
+use axvel_ipc::{AuthToken, IpcClient, IpcEndpoint, IpcError, read_token};
 use axvel_protocol::events::EventEnvelope;
-use axvel_protocol::methods::{ClientKind, EventsSubscribe, EventsSubscribeParams};
+use axvel_protocol::methods::{
+    ClientKind, DaemonPing, DaemonPingResult, EmptyParams, EventsSubscribe, EventsSubscribeParams,
+};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tauri::async_runtime::JoinHandle;
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -35,12 +37,26 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct ConnectionStatusDto {
     /// Whether an authenticated `IpcClient` is connected.
     pub connected: bool,
-    /// Connection mode (`"attached"`, `"spawned"`, `"embedded"`, `"disconnected"`).
+    /// Connection mode (`"attached"`, `"spawned"`, `"embedded"`, `"remote"`, `"disconnected"`).
     pub mode: String,
-    /// Socket/pipe endpoint display name.
+    /// Active target kind (`"local"` or `"remote"`).
+    pub target_kind: String,
+    /// Connection lifecycle state (`"connected"`, `"reconnecting"`, `"disconnected"`, `"auth_failed"`).
+    pub connection_state: String,
+    /// Active remote profile ID when `target_kind == "remote"`.
+    pub profile_id: Option<String>,
+    /// Active remote profile name when `target_kind == "remote"`.
+    pub profile_name: Option<String>,
+    /// Active remote WebSocket URL when `target_kind == "remote"`.
+    pub url: Option<String>,
+    /// Socket/pipe/WebSocket endpoint display name.
     pub endpoint: Option<String>,
     /// Daemon version from `daemon.hello`.
     pub daemon_version: Option<String>,
+    /// Host OS reported by `daemon.ping`.
+    pub host_os: Option<String>,
+    /// Measured `daemon.ping` round-trip latency in milliseconds.
+    pub latency_ms: Option<u64>,
     /// Daemon capability flags from `daemon.hello`.
     pub capabilities: Vec<String>,
     /// Last connection error if disconnected.
@@ -52,12 +68,38 @@ impl Default for ConnectionStatusDto {
         Self {
             connected: false,
             mode: "disconnected".to_owned(),
+            target_kind: "local".to_owned(),
+            connection_state: "disconnected".to_owned(),
+            profile_id: None,
+            profile_name: None,
+            url: None,
             endpoint: None,
             daemon_version: None,
+            host_os: None,
+            latency_ms: None,
             capabilities: Vec::new(),
             error: None,
         }
     }
+}
+
+/// Result of testing a remote WebSocket daemon connection (`daemon_test_connection`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DaemonTestResult {
+    /// Whether handshake + `daemon.ping` succeeded within 5 seconds.
+    pub ok: bool,
+    /// Remote daemon version.
+    pub daemon_version: Option<String>,
+    /// Remote host OS (`std::env::consts::OS`).
+    pub host_os: Option<String>,
+    /// Remote host CPU architecture (`std::env::consts::ARCH`).
+    pub host_arch: Option<String>,
+    /// Remote daemon uptime in seconds.
+    pub uptime_secs: Option<u64>,
+    /// Measured `daemon.ping` round-trip latency in milliseconds.
+    pub latency_ms: Option<u64>,
+    /// Actionable failure message when `ok == false`.
+    pub error: Option<String>,
 }
 
 struct EmbeddedHandle {
@@ -83,6 +125,37 @@ enum ConnectTarget {
         endpoint: IpcEndpoint,
         token: AuthToken,
     },
+    Remote {
+        profile_id: String,
+        profile_name: String,
+        url: String,
+        token: AuthToken,
+    },
+}
+
+impl ConnectTarget {
+    fn target_kind(&self) -> &'static str {
+        match self {
+            Self::Remote { .. } => "remote",
+            Self::Default | Self::Embedded { .. } | Self::Fixed { .. } => "local",
+        }
+    }
+
+    fn remote_meta(&self) -> (Option<String>, Option<String>, Option<String>) {
+        match self {
+            Self::Remote {
+                profile_id,
+                profile_name,
+                url,
+                ..
+            } => (
+                Some(profile_id.clone()),
+                Some(profile_name.clone()),
+                Some(url.clone()),
+            ),
+            Self::Default | Self::Embedded { .. } | Self::Fixed { .. } => (None, None, None),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -102,6 +175,7 @@ pub struct DaemonBridge {
     connect_lock: Arc<AsyncMutex<()>>,
     event_tx: broadcast::Sender<EventEnvelope>,
     status_tx: watch::Sender<ConnectionStatusDto>,
+    daemon_changed_tx: broadcast::Sender<ConnectionStatusDto>,
     last_seq: Arc<AtomicU64>,
     watchdog_wake: Arc<Notify>,
     shutdown_flag: Arc<AtomicBool>,
@@ -120,11 +194,13 @@ impl DaemonBridge {
     pub fn new() -> Self {
         let (event_tx, _) = broadcast::channel(1024);
         let (status_tx, _) = watch::channel(ConnectionStatusDto::default());
+        let (daemon_changed_tx, _) = broadcast::channel(32);
         Self {
             inner: Arc::new(RwLock::new(BridgeState::default())),
             connect_lock: Arc::new(AsyncMutex::new(())),
             event_tx,
             status_tx,
+            daemon_changed_tx,
             last_seq: Arc::new(AtomicU64::new(0)),
             watchdog_wake: Arc::new(Notify::new()),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
@@ -155,11 +231,122 @@ impl DaemonBridge {
         self.event_tx.subscribe()
     }
 
+    /// Subscribe to `daemon.changed` target-switch broadcasts.
+    #[must_use]
+    pub fn subscribe_daemon_changed(&self) -> broadcast::Receiver<ConnectionStatusDto> {
+        self.daemon_changed_tx.subscribe()
+    }
+
     /// Connect to a running `axveld`, spawn `axveld` if available, or fall back to an
     /// in-process `DaemonService` wired over `axvel-ipc` (or reconnect using the configured target).
     pub async fn connect_or_reconnect(&self) -> Result<ConnectionStatusDto, String> {
         let _lock = self.connect_lock.lock().await;
         self.reconnect_locked().await
+    }
+
+    /// Switch the active target to an authenticated remote WebSocket daemon profile.
+    pub async fn switch_to_remote(
+        &self,
+        profile_id: String,
+        profile_name: String,
+        url: String,
+        token: AuthToken,
+    ) -> Result<ConnectionStatusDto, String> {
+        let _lock = self.connect_lock.lock().await;
+        self.last_seq.store(0, Ordering::SeqCst);
+        {
+            let mut guard = self.inner.write().await;
+            guard.target = ConnectTarget::Remote {
+                profile_id,
+                profile_name,
+                url,
+                token,
+            };
+        }
+        let res = self.reconnect_locked().await;
+        let snapshot = self.inner.read().await.status.clone();
+        let _ = self.daemon_changed_tx.send(snapshot);
+        self.watchdog_wake.notify_one();
+        res
+    }
+
+    /// Switch the active target back to the local embedded/attached daemon.
+    pub async fn switch_to_local(&self) -> Result<ConnectionStatusDto, String> {
+        self.switch_target_locked(ConnectTarget::Default).await
+    }
+
+    #[cfg(test)]
+    async fn switch_to_local_embedded(&self, root: &Path) -> Result<ConnectionStatusDto, String> {
+        self.switch_target_locked(ConnectTarget::Embedded {
+            root: root.to_path_buf(),
+        })
+        .await
+    }
+
+    async fn switch_target_locked(
+        &self,
+        target: ConnectTarget,
+    ) -> Result<ConnectionStatusDto, String> {
+        let _lock = self.connect_lock.lock().await;
+        self.last_seq.store(0, Ordering::SeqCst);
+        {
+            let mut guard = self.inner.write().await;
+            guard.target = target;
+        }
+        let res = self.reconnect_locked().await;
+        let snapshot = self.inner.read().await.status.clone();
+        let _ = self.daemon_changed_tx.send(snapshot);
+        self.watchdog_wake.notify_one();
+        res
+    }
+
+    /// Verify WebSocket handshake + `daemon.ping` within 5 seconds without mutating active bridge state.
+    pub async fn test_connection(url: &str, token: &AuthToken) -> DaemonTestResult {
+        let fut = async {
+            let (client, _rx) = IpcClient::connect_ws(url, token, ClientKind::Desktop)
+                .await
+                .map_err(format_ws_error)?;
+            let started = Instant::now();
+            let ping = client
+                .call::<DaemonPing>(EmptyParams {})
+                .await
+                .map_err(|err| format!("daemon.ping failed: {err}"))?;
+            let latency_ms = started.elapsed().as_millis() as u64;
+            Ok::<_, String>((ping, latency_ms))
+        };
+
+        match tokio::time::timeout(Duration::from_secs(5), fut).await {
+            Ok(Ok((ping, latency_ms))) => DaemonTestResult {
+                ok: true,
+                daemon_version: Some(ping.daemon_version),
+                host_os: Some(ping.host_os),
+                host_arch: Some(ping.host_arch),
+                uptime_secs: Some(ping.uptime_secs),
+                latency_ms: Some(latency_ms),
+                error: None,
+            },
+            Ok(Err(err)) => DaemonTestResult {
+                ok: false,
+                daemon_version: None,
+                host_os: None,
+                host_arch: None,
+                uptime_secs: None,
+                latency_ms: None,
+                error: Some(err),
+            },
+            Err(_) => DaemonTestResult {
+                ok: false,
+                daemon_version: None,
+                host_os: None,
+                host_arch: None,
+                uptime_secs: None,
+                latency_ms: None,
+                error: Some(
+                    "connection timed out after 5s — check URL, firewall, or ssh -L tunnel"
+                        .to_owned(),
+                ),
+            },
+        }
     }
 
     /// Connect to an explicit IPC endpoint + auth token (used by tests and custom attach flows).
@@ -227,13 +414,17 @@ impl DaemonBridge {
             return;
         };
 
+        let started = Instant::now();
         let probe = tokio::time::timeout(
             Duration::from_secs(2),
-            client.call_raw("hw.snapshot", Some(json!({}))),
+            client.call::<DaemonPing>(EmptyParams {}),
         )
         .await;
         match probe {
-            Ok(Ok(_)) => {}
+            Ok(Ok(ping)) => {
+                let rtt = started.elapsed().as_millis() as u64;
+                self.update_ping_telemetry(ping, rtt).await;
+            }
             Ok(Err(err)) if !err.is_transport_error() => {}
             Ok(Err(err)) => {
                 warn!("focus recovery probe hit transport error ({err}); reconnecting");
@@ -312,24 +503,33 @@ impl DaemonBridge {
                 break;
             }
 
-            let (client_opt, conn_gen, connected) = {
+            let (client_opt, conn_gen, connected, connection_state) = {
                 let guard = self.inner.read().await;
                 (
                     guard.client.clone(),
                     guard.generation,
                     guard.status.connected,
+                    guard.status.connection_state.clone(),
                 )
             };
 
+            if connection_state == "auth_failed" {
+                backoff_ms = 250;
+                continue;
+            }
+
             let needs_reconnect = match client_opt {
                 Some(client) if connected && !client.is_closed() => {
+                    let started = Instant::now();
                     let ping = tokio::time::timeout(
                         Duration::from_secs(3),
-                        client.call_raw("hw.snapshot", Some(json!({}))),
+                        client.call::<DaemonPing>(EmptyParams {}),
                     )
                     .await;
                     match ping {
-                        Ok(Ok(_)) => {
+                        Ok(Ok(ping_res)) => {
+                            let rtt = started.elapsed().as_millis() as u64;
+                            self.update_ping_telemetry(ping_res, rtt).await;
                             backoff_ms = 250;
                             false
                         }
@@ -355,6 +555,10 @@ impl DaemonBridge {
                     Ok(_) => backoff_ms = 250,
                     Err(err) => {
                         debug!("watchdog reconnect attempt failed: {err}");
+                        if self.inner.read().await.status.connection_state == "auth_failed" {
+                            backoff_ms = 250;
+                            continue;
+                        }
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(5000);
                     }
@@ -434,6 +638,38 @@ impl DaemonBridge {
                     .await;
                 Err(last_err)
             }
+            ConnectTarget::Remote {
+                profile_id,
+                profile_name,
+                url,
+                token,
+            } => {
+                self.record_reconnecting_remote_locked(&profile_id, &profile_name, &url, None)
+                    .await;
+                match IpcClient::connect_ws(&url, &token, ClientKind::Desktop).await {
+                    Ok((client, event_rx)) => {
+                        self.finish_connect_locked("remote", url, client, event_rx, None)
+                            .await
+                    }
+                    Err(err) => {
+                        let state = if matches!(err, IpcError::AuthFailed(_)) {
+                            "auth_failed"
+                        } else {
+                            "reconnecting"
+                        };
+                        let msg = format_ws_error(err);
+                        self.record_remote_failure_locked(
+                            profile_id,
+                            profile_name,
+                            url,
+                            state,
+                            msg.clone(),
+                        )
+                        .await;
+                        Err(msg)
+                    }
+                }
+            }
         }
     }
 
@@ -499,12 +735,36 @@ impl DaemonBridge {
         }
     }
 
-    async fn record_disconnected_locked(&self, endpoint: Option<String>, error: Option<String>) {
+    async fn update_ping_telemetry(&self, ping: DaemonPingResult, rtt_ms: u64) {
+        let mut guard = self.inner.write().await;
+        let changed = guard.status.host_os.as_deref() != Some(ping.host_os.as_str())
+            || guard.status.latency_ms != Some(rtt_ms);
+        guard.status.host_os = Some(ping.host_os);
+        guard.status.latency_ms = Some(rtt_ms);
+        if changed {
+            let _ = self.status_tx.send(guard.status.clone());
+        }
+    }
+
+    async fn record_reconnecting_remote_locked(
+        &self,
+        profile_id: &str,
+        profile_name: &str,
+        url: &str,
+        error: Option<String>,
+    ) {
         let status = ConnectionStatusDto {
             connected: false,
             mode: "disconnected".to_owned(),
-            endpoint,
+            target_kind: "remote".to_owned(),
+            connection_state: "reconnecting".to_owned(),
+            profile_id: Some(profile_id.to_owned()),
+            profile_name: Some(profile_name.to_owned()),
+            url: Some(url.to_owned()),
+            endpoint: Some(url.to_owned()),
             daemon_version: None,
+            host_os: None,
+            latency_ms: None,
             capabilities: Vec::new(),
             error,
         };
@@ -514,11 +774,79 @@ impl DaemonBridge {
         let _ = self.status_tx.send(status);
     }
 
+    async fn record_remote_failure_locked(
+        &self,
+        profile_id: String,
+        profile_name: String,
+        url: String,
+        connection_state: &str,
+        error: String,
+    ) {
+        let status = ConnectionStatusDto {
+            connected: false,
+            mode: "disconnected".to_owned(),
+            target_kind: "remote".to_owned(),
+            connection_state: connection_state.to_owned(),
+            profile_id: Some(profile_id),
+            profile_name: Some(profile_name),
+            url: Some(url.clone()),
+            endpoint: Some(url),
+            daemon_version: None,
+            host_os: None,
+            latency_ms: None,
+            capabilities: Vec::new(),
+            error: Some(error),
+        };
+        let mut state = self.inner.write().await;
+        state.client = None;
+        state.status = status.clone();
+        let _ = self.status_tx.send(status);
+    }
+
+    async fn record_disconnected_locked(&self, endpoint: Option<String>, error: Option<String>) {
+        let mut state = self.inner.write().await;
+        let target_kind = state.target.target_kind().to_owned();
+        let (profile_id, profile_name, url) = state.target.remote_meta();
+        let status = ConnectionStatusDto {
+            connected: false,
+            mode: "disconnected".to_owned(),
+            target_kind,
+            connection_state: "disconnected".to_owned(),
+            profile_id,
+            profile_name,
+            url,
+            endpoint,
+            daemon_version: None,
+            host_os: None,
+            latency_ms: None,
+            capabilities: Vec::new(),
+            error,
+        };
+        state.client = None;
+        state.status = status.clone();
+        let _ = self.status_tx.send(status);
+    }
+
     async fn disconnect_existing_locked(&self) {
         let (relay_task, embedded) = {
             let mut guard = self.inner.write().await;
+            let target_kind = guard.target.target_kind().to_owned();
+            let (profile_id, profile_name, url) = guard.target.remote_meta();
+            let connection_state = if target_kind == "remote" {
+                "reconnecting".to_owned()
+            } else {
+                "disconnected".to_owned()
+            };
             guard.client = None;
-            guard.status = ConnectionStatusDto::default();
+            guard.status = ConnectionStatusDto {
+                target_kind,
+                connection_state,
+                profile_id,
+                profile_name,
+                url: url.clone(),
+                endpoint: url,
+                ..ConnectionStatusDto::default()
+            };
             let _ = self.status_tx.send(guard.status.clone());
             (guard.relay_task.take(), guard.embedded.take())
         };
@@ -557,17 +885,40 @@ impl DaemonBridge {
             sub.subscription_id, since_seq, sub.latest_seq
         );
 
+        let ping_start = Instant::now();
+        let (host_os, latency_ms) = match tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call::<DaemonPing>(EmptyParams {}),
+        )
+        .await
+        {
+            Ok(Ok(ping)) => (
+                Some(ping.host_os),
+                Some(ping_start.elapsed().as_millis() as u64),
+            ),
+            _ => (None, None),
+        };
+
         let hello = client.hello_result().clone();
+        let mut guard = self.inner.write().await;
+        let target_kind = guard.target.target_kind().to_owned();
+        let (profile_id, profile_name, url) = guard.target.remote_meta();
         let status = ConnectionStatusDto {
             connected: true,
             mode: mode.to_owned(),
+            target_kind,
+            connection_state: "connected".to_owned(),
+            profile_id,
+            profile_name,
+            url,
             endpoint: Some(endpoint_display),
             daemon_version: Some(hello.daemon_version),
+            host_os,
+            latency_ms,
             capabilities: hello.capabilities,
             error: None,
         };
 
-        let mut guard = self.inner.write().await;
         guard.generation = guard.generation.saturating_add(1);
         let my_gen = guard.generation;
 
@@ -583,9 +934,19 @@ impl DaemonBridge {
             }
             let mut guard = inner_ref.write().await;
             if guard.generation == my_gen && guard.status.connected {
+                let is_remote = guard.status.target_kind == "remote";
                 guard.status.connected = false;
                 guard.status.mode = "disconnected".to_owned();
-                guard.status.error = Some("IPC event stream closed".to_owned());
+                guard.status.connection_state = if is_remote {
+                    "reconnecting".to_owned()
+                } else {
+                    "disconnected".to_owned()
+                };
+                guard.status.error = Some(if is_remote {
+                    "Remote WebSocket connection dropped; reconnecting…".to_owned()
+                } else {
+                    "IPC event stream closed".to_owned()
+                });
                 guard.client = None;
                 let _ = status_tx.send(guard.status.clone());
                 watchdog_wake.notify_one();
@@ -603,6 +964,13 @@ impl DaemonBridge {
             status.endpoint.as_deref().unwrap_or("unknown")
         );
         Ok(status)
+    }
+}
+
+fn format_ws_error(err: IpcError) -> String {
+    match err {
+        IpcError::AuthFailed(msg) => format!("authentication failed: {msg}"),
+        other => other.to_string(),
     }
 }
 
@@ -630,6 +998,7 @@ fn is_idempotent_read(method: &str) -> bool {
             | "checkpoint.list"
             | "checkpoint.diff"
             | "daemon.doctor"
+            | "daemon.ping"
             | "terminal.list"
             | "terminal.history"
     )
@@ -798,6 +1167,7 @@ mod tests {
     use super::*;
     use axvel_protocol::hw::HardwareSnapshot;
     use axvel_protocol::methods::{SessionCreateParams, SessionMode, SessionSummary};
+    use serde_json::json;
 
     #[test]
     fn sync_startup_watchdog_and_shutdown_do_not_require_tokio_context() {
@@ -1014,5 +1384,113 @@ mod tests {
         cancel2.cancel();
         let _ = server2_task.await;
         service.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bridge_switches_between_local_and_remote_ws_and_broadcasts_daemon_changed() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let local_tmp = tempfile::tempdir().expect("local tempdir");
+        let remote_tmp = tempfile::tempdir().expect("remote tempdir");
+        let remote_paths = AxvelPaths::from_root(remote_tmp.path().to_path_buf());
+        remote_paths.ensure_dirs().expect("ensure remote dirs");
+        let remote_config = AxvelConfig::load(&remote_paths, None, None).unwrap_or_default();
+
+        let remote_service = Arc::new(
+            DaemonService::new(
+                remote_paths,
+                remote_config,
+                DaemonOptions {
+                    router: Some(Arc::new(ProviderRouter::new(RoutingPolicy::PreferLocal))),
+                    secrets: Some(Arc::new(MemorySecretStore::new())),
+                    policy: PolicyConfig {
+                        approve_policy: ApprovePolicy::Strict,
+                        rules: Vec::new(),
+                    },
+                    workspace: None,
+                    socket_name: None,
+                    in_memory_store: true,
+                },
+            )
+            .await
+            .expect("remote service"),
+        );
+
+        let remote_token = AuthToken::generate();
+        let (ws_server, ws_addr) = remote_service
+            .bind_ws(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                remote_token.clone(),
+                false,
+            )
+            .await
+            .expect("bind remote ws");
+        let ws_cancel = tokio_util::sync::CancellationToken::new();
+        let ws_srv_cancel = ws_cancel.clone();
+        let ws_task = tokio::spawn(async move { ws_server.serve(ws_srv_cancel).await });
+        let ws_url = format!("ws://{ws_addr}");
+
+        let bridge = DaemonBridge::new();
+        let mut changed_rx = bridge.subscribe_daemon_changed();
+
+        let local_status = bridge
+            .connect_embedded(local_tmp.path())
+            .await
+            .expect("connect local embedded");
+        assert_eq!(local_status.target_kind, "local");
+        assert_eq!(local_status.mode, "embedded");
+
+        let remote_status = bridge
+            .switch_to_remote(
+                "rem_test_1".to_owned(),
+                "Lab Box".to_owned(),
+                ws_url.clone(),
+                remote_token.clone(),
+            )
+            .await
+            .expect("switch to remote");
+        assert!(remote_status.connected);
+        assert_eq!(remote_status.target_kind, "remote");
+        assert_eq!(remote_status.mode, "remote");
+        assert_eq!(remote_status.connection_state, "connected");
+        assert_eq!(remote_status.profile_id.as_deref(), Some("rem_test_1"));
+        assert_eq!(remote_status.profile_name.as_deref(), Some("Lab Box"));
+        assert_eq!(remote_status.url.as_deref(), Some(ws_url.as_str()));
+        assert_eq!(remote_status.host_os.as_deref(), Some(std::env::consts::OS));
+        assert!(remote_status.latency_ms.is_some());
+
+        let changed_ev = tokio::time::timeout(Duration::from_secs(2), changed_rx.recv())
+            .await
+            .expect("daemon.changed timeout")
+            .expect("daemon.changed payload");
+        assert_eq!(changed_ev.target_kind, "remote");
+        assert_eq!(changed_ev.profile_name.as_deref(), Some("Lab Box"));
+
+        // Verify RPC executes against the remote daemon.
+        let ping_val = bridge
+            .call_raw("daemon.ping", Some(serde_json::json!({})))
+            .await
+            .expect("remote daemon.ping");
+        let ping: DaemonPingResult = serde_json::from_value(ping_val).expect("parse ping");
+        assert_eq!(ping.host_os, std::env::consts::OS);
+
+        // Switch back to local embedded and verify daemon.changed broadcasts local target.
+        let switched_local = bridge
+            .switch_to_local_embedded(local_tmp.path())
+            .await
+            .expect("switch_to_local_embedded");
+        assert!(switched_local.connected);
+        assert_eq!(switched_local.target_kind, "local");
+        assert_eq!(switched_local.mode, "embedded");
+        let changed_ev2 = tokio::time::timeout(Duration::from_secs(2), changed_rx.recv())
+            .await
+            .expect("daemon.changed local timeout")
+            .expect("daemon.changed local payload");
+        assert_eq!(changed_ev2.target_kind, "local");
+
+        bridge.shutdown().await;
+        ws_cancel.cancel();
+        let _ = ws_task.await;
+        remote_service.shutdown().await;
     }
 }

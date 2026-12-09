@@ -58,12 +58,23 @@ pub enum IpcError {
         /// Optional structured error payload.
         data: Option<serde_json::Value>,
     },
+
+    /// WebSocket transport or handshake failure.
+    #[error("ipc WebSocket transport error: {0}")]
+    Transport(String),
+
+    /// Attempted to bind WebSocket listener on a non-loopback address without `--allow-remote`.
+    #[error("remote bind forbidden: {0}")]
+    RemoteBindForbidden(String),
 }
 
 impl IpcError {
     /// Return `true` when this error indicates a dropped or broken local transport.
     #[must_use]
     pub fn is_transport_error(&self) -> bool {
-        matches!(self, Self::ConnectionClosed | Self::Io(_))
+        matches!(
+            self,
+            Self::ConnectionClosed | Self::Io(_) | Self::Transport(_)
+        )
     }
 }

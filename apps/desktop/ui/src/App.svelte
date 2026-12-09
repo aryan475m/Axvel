@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
   import Composer from "./components/Composer.svelte";
+  import DaemonConnectionModal from "./components/DaemonConnectionModal.svelte";
   import ModelsRuntimeView from "./components/ModelsRuntimeView.svelte";
   import QuickOpenModal from "./components/QuickOpenModal.svelte";
   import SettingsModal from "./components/SettingsModal.svelte";
@@ -54,7 +55,9 @@
       e.preventDefault();
       store.startNewSession();
     } else if (e.key === "Escape") {
-      if (store.workspaceSwitcherOpen) {
+      if (store.daemonModalOpen) {
+        store.closeDaemonModal();
+      } else if (store.workspaceSwitcherOpen) {
         store.closeWorkspaceSwitcher();
       } else if (store.quickOpenOpen) {
         store.closeQuickOpen();
@@ -268,6 +271,10 @@
 
   {#if store.workspaceSwitcherOpen}
     <WorkspaceSwitcherModal />
+  {/if}
+
+  {#if store.daemonModalOpen}
+    <DaemonConnectionModal />
   {/if}
 </div>
 

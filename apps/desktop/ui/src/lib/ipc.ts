@@ -25,6 +25,7 @@ import type {
   ConnectionStatus,
   ContentPart,
   DaemonDoctorResult,
+  DaemonTestResult,
   DiscoveredLocalServerDto,
   DownloadStatusDto,
   EmbeddedBrowserEventDto,
@@ -51,6 +52,8 @@ import type {
   ProviderEndpointDto,
   ProviderSyncModelsResult,
   ProviderTestResult,
+  RemoteDaemonProfileDto,
+  RemoteDaemonProfileUpsert,
   RewindScope,
   RoutingPolicyDto,
   RuntimeDescriptorDto,
@@ -117,6 +120,8 @@ export async function getDaemonStatus(): Promise<ConnectionStatus> {
     return {
       connected: false,
       mode: "disconnected",
+      target_kind: "local",
+      connection_state: "disconnected",
       capabilities: [],
       error: "Running outside Tauri desktop shell (UI preview only).",
     };
@@ -129,6 +134,70 @@ export async function reconnectDaemon(): Promise<ConnectionStatus> {
     throw new Error("Tauri desktop runtime is not active.");
   }
   return invoke<ConnectionStatus>("daemon_reconnect");
+}
+
+export async function listDaemonProfiles(): Promise<RemoteDaemonProfileDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<RemoteDaemonProfileDto[]>("daemon_profiles_list");
+}
+
+export async function upsertDaemonProfile(
+  profile: RemoteDaemonProfileUpsert,
+): Promise<RemoteDaemonProfileDto> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is not active.");
+  }
+  return invoke<RemoteDaemonProfileDto>("daemon_profile_upsert", { profile });
+}
+
+export async function deleteDaemonProfile(id: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is not active.");
+  }
+  return invoke<boolean>("daemon_profile_delete", { id });
+}
+
+export async function testDaemonConnection(params: {
+  url?: string;
+  token?: string;
+  profileId?: string;
+}): Promise<DaemonTestResult> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      error: "Tauri desktop runtime is not active.",
+    };
+  }
+  return invoke<DaemonTestResult>("daemon_test_connection", {
+    url: params.url ?? null,
+    token: params.token ?? null,
+    profileId: params.profileId ?? null,
+  });
+}
+
+export async function switchDaemonRemote(profileId: string): Promise<ConnectionStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is not active.");
+  }
+  return invoke<ConnectionStatus>("daemon_switch_remote", { profileId });
+}
+
+export async function switchDaemonLocal(): Promise<ConnectionStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is not active.");
+  }
+  return invoke<ConnectionStatus>("daemon_switch_local");
+}
+
+export async function onDaemonChanged(
+  onChanged: (status: ConnectionStatus) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<ConnectionStatus>("daemon.changed", (event) => {
+    onChanged(event.payload);
+  });
 }
 
 export async function getDefaultWorkspaceDir(): Promise<string> {
@@ -235,6 +304,8 @@ export function isConnectionError(err: unknown): boolean {
     msg.includes("ipc event stream closed") ||
     msg.includes("could not reach axveld") ||
     msg.includes("ipc i/o error") ||
+    msg.includes("websocket") ||
+    msg.includes("reconnecting") ||
     msg.includes("pipe")
   );
 }

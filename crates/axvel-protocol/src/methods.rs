@@ -224,6 +224,28 @@ impl RpcMethod for DaemonDoctor {
     type Result = DaemonDoctorResult;
 }
 
+/// `daemon.ping` RPC method.
+pub struct DaemonPing;
+
+/// Result of `daemon.ping`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonPingResult {
+    /// Running daemon version.
+    pub daemon_version: String,
+    /// Host operating system (`std::env::consts::OS`).
+    pub host_os: String,
+    /// Host CPU architecture (`std::env::consts::ARCH`).
+    pub host_arch: String,
+    /// Daemon process/service uptime in seconds.
+    pub uptime_secs: u64,
+}
+
+impl RpcMethod for DaemonPing {
+    const METHOD: &'static str = "daemon.ping";
+    type Params = EmptyParams;
+    type Result = DaemonPingResult;
+}
+
 // ---------------------------------------------------------------------------
 // events.*
 // ---------------------------------------------------------------------------

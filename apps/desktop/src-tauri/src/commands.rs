@@ -2,14 +2,16 @@
 
 use std::path::{Path, PathBuf};
 
+use axvel_ipc::AuthToken;
 use axvel_protocol::events::EventEnvelope;
 use serde_json::Value;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State, Window};
 use tracing::debug;
 
-use crate::bridge::{ConnectionStatusDto, DaemonBridge};
+use crate::bridge::{ConnectionStatusDto, DaemonBridge, DaemonTestResult};
 use crate::embedded_browser::{self, EmbeddedBrowserEventDto, EmbeddedBrowserState};
+use crate::profiles::{RemoteDaemonProfileDto, RemoteDaemonProfileUpsert, RemoteProfileStore};
 
 /// Return the current daemon connection status.
 #[tauri::command]
@@ -23,6 +25,105 @@ pub async fn daemon_reconnect(
     bridge: State<'_, DaemonBridge>,
 ) -> Result<ConnectionStatusDto, String> {
     bridge.connect_or_reconnect().await
+}
+
+/// List saved remote daemon profiles (tokens remain in OS keyring and are never returned).
+#[tauri::command]
+pub fn daemon_profiles_list(
+    profiles: State<'_, RemoteProfileStore>,
+) -> Result<Vec<RemoteDaemonProfileDto>, String> {
+    profiles.list()
+}
+
+/// Create or update a remote daemon profile, storing any bearer token in the OS keyring.
+#[tauri::command]
+pub fn daemon_profile_upsert(
+    profiles: State<'_, RemoteProfileStore>,
+    profile: RemoteDaemonProfileUpsert,
+) -> Result<RemoteDaemonProfileDto, String> {
+    profiles.upsert(profile)
+}
+
+/// Delete a remote daemon profile and remove its OS keyring token; switches back to local if active.
+#[tauri::command]
+pub async fn daemon_profile_delete(
+    profiles: State<'_, RemoteProfileStore>,
+    bridge: State<'_, DaemonBridge>,
+    id: String,
+) -> Result<bool, String> {
+    let status = bridge.status().await;
+    let deleted = profiles.delete(&id)?;
+    if deleted && status.profile_id.as_deref() == Some(id.as_str()) {
+        let _ = bridge.switch_to_local().await;
+    }
+    Ok(deleted)
+}
+
+/// Test a remote WebSocket daemon connection (handshake + `daemon.ping` within 5s).
+#[tauri::command]
+pub async fn daemon_test_connection(
+    profiles: State<'_, RemoteProfileStore>,
+    url: Option<String>,
+    token: Option<String>,
+    profile_id: Option<String>,
+) -> Result<DaemonTestResult, String> {
+    let (target_url, target_token) = if let Some(pid) = profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (prof, saved_tok) = profiles.load_for_connect(pid)?;
+        let override_url = url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(prof.url);
+        let override_tok = match token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => AuthToken::from_raw(raw).map_err(|e| e.to_string())?,
+            None => saved_tok,
+        };
+        (override_url, override_tok)
+    } else {
+        let raw_url = url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "WebSocket URL is required".to_owned())?
+            .to_owned();
+        let raw_tok = token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "bearer token is required".to_owned())?;
+        let parsed_tok = AuthToken::from_raw(raw_tok).map_err(|e| e.to_string())?;
+        (raw_url, parsed_tok)
+    };
+
+    Ok(DaemonBridge::test_connection(&target_url, &target_token).await)
+}
+
+/// Switch the desktop bridge to an authenticated saved remote daemon profile.
+#[tauri::command]
+pub async fn daemon_switch_remote(
+    profiles: State<'_, RemoteProfileStore>,
+    bridge: State<'_, DaemonBridge>,
+    profile_id: String,
+) -> Result<ConnectionStatusDto, String> {
+    let (profile, token) = profiles.load_for_connect(&profile_id)?;
+    let status = bridge
+        .switch_to_remote(profile.id.clone(), profile.name, profile.url, token)
+        .await?;
+    let _ = profiles.touch_last_connected(&profile.id);
+    Ok(status)
+}
+
+/// Switch the desktop bridge back to the local embedded/attached daemon.
+#[tauri::command]
+pub async fn daemon_switch_local(
+    bridge: State<'_, DaemonBridge>,
+) -> Result<ConnectionStatusDto, String> {
+    bridge.switch_to_local().await
 }
 
 /// Forward a JSON-RPC 2.0 call to `axveld` over `axvel-ipc`.

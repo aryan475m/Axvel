@@ -59,6 +59,7 @@ sysinfo = "0.40"
 tempfile = "3.27"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "io-util", "net", "time", "fs", "process", "signal"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"

@@ -34,6 +34,12 @@ pub struct ConnectionContext {
 }
 
 impl ConnectionContext {
+    /// Construct a new per-connection context (shared between local IPC and WebSocket servers).
+    #[must_use]
+    pub(crate) fn new(client: ClientKind, notify_tx: mpsc::Sender<JsonRpcNotification>) -> Self {
+        Self { client, notify_tx }
+    }
+
     /// Enqueue a JSON-RPC notification (such as `"event"`) to be pushed to this client.
     pub async fn notify(&self, notification: JsonRpcNotification) -> Result<(), IpcError> {
         self.notify_tx

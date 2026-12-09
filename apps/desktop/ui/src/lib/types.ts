@@ -753,10 +753,42 @@ export interface DaemonDoctorResult {
 
 export interface ConnectionStatus {
   connected: boolean;
-  mode: "attached" | "spawned" | "embedded" | "disconnected";
+  mode: "attached" | "spawned" | "embedded" | "remote" | "disconnected";
+  target_kind: "local" | "remote";
+  connection_state: "connected" | "reconnecting" | "disconnected" | "auth_failed";
+  profile_id?: string | null;
+  profile_name?: string | null;
+  url?: string | null;
   endpoint?: string | null;
   daemon_version?: string | null;
+  host_os?: string | null;
+  latency_ms?: number | null;
   capabilities: string[];
+  error?: string | null;
+}
+
+export interface RemoteDaemonProfileDto {
+  id: string;
+  name: string;
+  url: string;
+  has_token: boolean;
+  last_connected_at?: string | null;
+}
+
+export interface RemoteDaemonProfileUpsert {
+  id?: string | null;
+  name: string;
+  url: string;
+  token?: string | null;
+}
+
+export interface DaemonTestResult {
+  ok: boolean;
+  daemon_version?: string | null;
+  host_os?: string | null;
+  host_arch?: string | null;
+  uptime_secs?: number | null;
+  latency_ms?: number | null;
   error?: string | null;
 }
 

@@ -1,5 +1,6 @@
 //! `axveld` — persistent Axvel daemon binary.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,8 +12,9 @@ use axvel_inference::providers::{
     EndpointConfig, EndpointKind, OpenAiCompatConfig, OpenAiCompatProvider, ProviderCaps,
     ProviderRouter, RoutingPolicy,
 };
+use axvel_ipc::AuthToken;
 use clap::{Parser, ValueEnum};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ApproveModeArg {
@@ -65,6 +67,18 @@ struct Args {
     /// Default approval policy (`strict`, `ci`, or `auto`).
     #[arg(long, value_enum, default_value_t = ApproveModeArg::Strict)]
     approve_policy: ApproveModeArg,
+
+    /// Expose an authenticated WebSocket JSON-RPC listener (defaults to 127.0.0.1:7744 when passed without a value).
+    #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:7744")]
+    listen: Option<SocketAddr>,
+
+    /// Bearer token required by remote WebSocket clients (generated randomly and printed once to stderr if omitted).
+    #[arg(long, env = "AXVEL_DAEMON_TOKEN")]
+    token: Option<String>,
+
+    /// Allow binding --listen to non-loopback addresses such as 0.0.0.0 (tunnel over ssh -L or Tailscale instead of exposing publicly).
+    #[arg(long, default_value_t = false)]
+    allow_remote: bool,
 }
 
 #[tokio::main]
@@ -141,6 +155,37 @@ async fn main() -> anyhow::Result<()> {
         .context("bind daemon IPC server")?;
     info!("axveld listening on {}", endpoint.display_name());
 
+    let ws_server = if let Some(addr) = args.listen {
+        let (ws_token, generated) = match args.token {
+            Some(raw) => (
+                AuthToken::from_raw(raw).context("invalid --token / AXVEL_DAEMON_TOKEN")?,
+                false,
+            ),
+            None => (AuthToken::generate(), true),
+        };
+        let (ws_server, bound_addr) = service
+            .bind_ws(addr, ws_token.clone(), args.allow_remote)
+            .await
+            .context("bind daemon WebSocket server")?;
+        if generated {
+            eprintln!("axveld remote WebSocket listening on ws://{bound_addr}");
+            eprintln!(
+                "axveld remote bearer token (shown once): {}",
+                ws_token.as_str()
+            );
+        }
+        if !bound_addr.ip().is_loopback() {
+            warn!(
+                addr = %bound_addr,
+                "WebSocket daemon bound to non-loopback address; keep axveld behind Tailscale or an ssh -L tunnel rather than exposing unencrypted ws:// on a public network"
+            );
+        }
+        info!("axveld WebSocket listening on ws://{bound_addr}");
+        Some(ws_server)
+    } else {
+        None
+    };
+
     let shutdown_token = service.shutdown_token().clone();
     let signal_token = shutdown_token.clone();
     tokio::spawn(async move {
@@ -152,10 +197,27 @@ async fn main() -> anyhow::Result<()> {
         signal_token.cancel();
     });
 
-    server
-        .serve(shutdown_token)
-        .await
-        .context("IPC server failed")?;
+    if let Some(ws_server) = ws_server {
+        tokio::try_join!(
+            async {
+                server
+                    .serve(shutdown_token.clone())
+                    .await
+                    .context("IPC server failed")
+            },
+            async {
+                ws_server
+                    .serve(shutdown_token.clone())
+                    .await
+                    .context("WebSocket server failed")
+            },
+        )?;
+    } else {
+        server
+            .serve(shutdown_token)
+            .await
+            .context("IPC server failed")?;
+    }
     service.shutdown().await;
     Ok(())
 }
