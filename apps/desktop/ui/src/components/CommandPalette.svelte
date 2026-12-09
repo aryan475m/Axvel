@@ -49,13 +49,13 @@
       {
         id: "open-folder",
         label: "+ Open Folder…",
-        group: "Action",
+        group: "Actions",
         run: () => void store.browseWorkspace(),
       },
       {
         id: "workspace-switcher",
         label: "Open Workspace Switcher…",
-        group: "Action",
+        group: "Actions",
         run: () => store.openWorkspaceSwitcher(),
       },
       {

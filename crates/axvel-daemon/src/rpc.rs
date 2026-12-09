@@ -3924,11 +3924,15 @@ fn truncate_title_cleanly(input: &str, max_chars: usize) -> String {
 fn is_inside_temp_dir(path: &Path) -> bool {
     let norm_temp = normalize_workspace_path(&std::env::temp_dir());
     let norm_path = normalize_workspace_path(path);
-    if norm_path.starts_with(&norm_temp) {
-        return true;
+    #[cfg(not(windows))]
+    {
+        norm_path.starts_with(&norm_temp)
     }
     #[cfg(windows)]
     {
+        if norm_path.starts_with(&norm_temp) {
+            return true;
+        }
         let temp_s = norm_temp
             .to_string_lossy()
             .replace('\\', "/")
@@ -3939,14 +3943,11 @@ fn is_inside_temp_dir(path: &Path) -> bool {
             .replace('\\', "/")
             .trim_end_matches('/')
             .to_ascii_lowercase();
-        if path_s == temp_s {
-            return true;
-        }
-        if let Some(rest) = path_s.strip_prefix(&temp_s) {
-            return rest.starts_with('/');
-        }
+        path_s == temp_s
+            || path_s
+                .strip_prefix(&temp_s)
+                .is_some_and(|rest| rest.starts_with('/'))
     }
-    false
 }
 
 #[cfg(test)]
