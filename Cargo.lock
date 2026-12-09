@@ -329,7 +329,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "axvel"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axvel-agent",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-agent"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "axvel-browser",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-artifacts"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "axvel-core",
  "axvel-protocol",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-browser"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "axvel-core",
  "axvel-exec",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-code"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "grep-regex",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-core"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "axvel-protocol",
  "blake3",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-daemon"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "axvel-agent",
  "axvel-artifacts",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-desktop"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axvel-agent",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-exec"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "axvel-protocol",
  "chrono",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-hooks"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "axvel-core",
  "axvel-protocol",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-inference"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "axvel-protocol",
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-ipc"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "axvel-protocol",
  "chrono",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-lsp"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "axvel-core",
  "axvel-protocol",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-orchestrator"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "axvel-agent",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "axvel-protocol"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "schemars 1.2.3",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "axveld"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axvel-agent",

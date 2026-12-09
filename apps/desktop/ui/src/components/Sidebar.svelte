@@ -24,7 +24,7 @@
     if (!c.connected) {
       return c.error ?? "Daemon disconnected — click to manage connection";
     }
-    const ver = c.daemon_version ?? "0.4.0";
+    const ver = c.daemon_version ?? store.appVersion;
     if (c.target_kind === "remote") {
       const rtt = c.latency_ms != null ? ` · ${c.latency_ms}ms` : "";
       return `Remote ${c.profile_name ?? "daemon"} v${ver}${rtt} · seq ${store.lastSeq}`;

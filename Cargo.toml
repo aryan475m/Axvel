@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/axveld", "apps/axvel", "apps/desktop/src-tauri"]
 
 [workspace.package]
-version = "0.4.0"
+version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 rust-version = "1.100"

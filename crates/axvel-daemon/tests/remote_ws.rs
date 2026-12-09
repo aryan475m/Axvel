@@ -100,7 +100,11 @@ async fn unauthenticated_health_endpoint_returns_metadata_without_secrets_or_pat
     let json_body: serde_json::Value = serde_json::from_str(body).expect("parse health json");
     assert_eq!(json_body["ok"], serde_json::Value::Bool(true));
     assert_eq!(json_body["host_os"].as_str(), Some(std::env::consts::OS));
-    assert!(json_body["daemon_version"].is_string());
+    assert_eq!(
+        json_body["daemon_version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.0");
     assert!(json_body["uptime_secs"].is_u64());
 
     cancel.cancel();
