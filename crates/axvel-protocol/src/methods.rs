@@ -1835,6 +1835,269 @@ impl RpcMethod for WorkspaceReadFile {
     type Result = WorkspaceReadFileResult;
 }
 
+/// Registered workspace metadata returned by `workspace.*` RPCs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceSummaryDto {
+    /// Workspace identifier.
+    pub id: WorkspaceId,
+    /// Display name (folder name or custom alias).
+    pub name: String,
+    /// Canonicalized workspace root path.
+    pub root_path: PathBuf,
+    /// Timestamp when the workspace was last opened or activated.
+    pub last_opened_at: DateTime<Utc>,
+    /// Whether this workspace is a linked Git worktree.
+    pub is_worktree: bool,
+    /// Main repository root path when `is_worktree` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_repo_path: Option<PathBuf>,
+    /// Whether this workspace is pinned in the workspace switcher.
+    pub pinned: bool,
+    /// Whether this workspace is currently active in the daemon.
+    pub active: bool,
+    /// Whether the directory currently lies inside a Git repository.
+    pub is_git_repo: bool,
+    /// Current Git branch (or short commit if detached), if inside a Git repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Total count of dirty files (staged + modified + untracked) in the Git working tree.
+    pub dirty_count: usize,
+    /// Whether `root_path` currently exists as a directory on disk.
+    pub exists: bool,
+}
+
+/// `workspace.list` RPC method.
+pub struct WorkspaceList;
+
+/// Result of `workspace.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceListResult {
+    /// Registered workspaces sorted by `pinned DESC`, then `last_opened_at DESC`.
+    pub workspaces: Vec<WorkspaceSummaryDto>,
+    /// Active workspace identifier, if one is currently active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_workspace_id: Option<WorkspaceId>,
+    /// Active workspace canonical root path, if one is currently active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_root_path: Option<PathBuf>,
+}
+
+impl RpcMethod for WorkspaceList {
+    const METHOD: &'static str = "workspace.list";
+    type Params = EmptyParams;
+    type Result = WorkspaceListResult;
+}
+
+/// `workspace.open` RPC method.
+pub struct WorkspaceOpen;
+
+/// Parameters for `workspace.open`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceOpenParams {
+    /// Target directory path to open and activate.
+    pub path: PathBuf,
+    /// Optional explicit display name override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional initial pin flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+}
+
+/// Result of `workspace.open` and `workspace.switch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceSwitchResult {
+    /// Activated workspace summary.
+    pub workspace: WorkspaceSummaryDto,
+    /// Whether the active workspace actually changed from a different path.
+    pub switched: bool,
+}
+
+impl RpcMethod for WorkspaceOpen {
+    const METHOD: &'static str = "workspace.open";
+    type Params = WorkspaceOpenParams;
+    type Result = WorkspaceSwitchResult;
+}
+
+/// `workspace.switch` RPC method.
+pub struct WorkspaceSwitch;
+
+/// Parameters for `workspace.switch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceSwitchParams {
+    /// Registered workspace identifier to switch to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Target workspace directory path (used when `workspace_id` is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+impl RpcMethod for WorkspaceSwitch {
+    const METHOD: &'static str = "workspace.switch";
+    type Params = WorkspaceSwitchParams;
+    type Result = WorkspaceSwitchResult;
+}
+
+/// `workspace.remove` RPC method.
+pub struct WorkspaceRemove;
+
+/// Parameters for `workspace.remove`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceRemoveParams {
+    /// Registered workspace identifier to remove from recents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Registered workspace root path (used when `workspace_id` is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+impl RpcMethod for WorkspaceRemove {
+    const METHOD: &'static str = "workspace.remove";
+    type Params = WorkspaceRemoveParams;
+    type Result = AckResult;
+}
+
+/// `workspace.pin` RPC method.
+pub struct WorkspacePin;
+
+/// Parameters for `workspace.pin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspacePinParams {
+    /// Registered workspace identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Registered workspace root path (used when `workspace_id` is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// Desired pinned state.
+    pub pinned: bool,
+}
+
+impl RpcMethod for WorkspacePin {
+    const METHOD: &'static str = "workspace.pin";
+    type Params = WorkspacePinParams;
+    type Result = WorkspaceSummaryDto;
+}
+
+// ---------------------------------------------------------------------------
+// worktree.*
+// ---------------------------------------------------------------------------
+
+/// Enriched Git worktree item returned by `worktree.*` RPCs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeItemDto {
+    /// Canonicalized worktree filesystem path.
+    pub path: PathBuf,
+    /// Checked-out branch name (`refs/heads/...` stripped), if on a branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Short HEAD commit hash (7 chars), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_short: Option<String>,
+    /// Whether this is the primary repository worktree.
+    pub is_main: bool,
+    /// Whether this worktree matches the daemon's active workspace.
+    pub is_active: bool,
+    /// Whether the worktree has uncommitted staged, modified, or untracked files.
+    pub dirty: bool,
+    /// Total dirty file count in this worktree.
+    pub dirty_count: usize,
+    /// Whether Git marked this worktree prunable.
+    pub prunable: bool,
+}
+
+/// `worktree.list` RPC method.
+pub struct WorktreeList;
+
+/// Parameters for `worktree.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeListParams {
+    /// Optional workspace path; defaults to the daemon's active workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+}
+
+/// Result of `worktree.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeListResult {
+    /// Whether the target workspace lies inside a Git repository.
+    pub is_git_repo: bool,
+    /// Main repository root directory, when `is_git_repo` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<PathBuf>,
+    /// Discovered worktrees with active & dirty status (empty if not a Git repo).
+    pub worktrees: Vec<WorktreeItemDto>,
+}
+
+impl RpcMethod for WorktreeList {
+    const METHOD: &'static str = "worktree.list";
+    type Params = WorktreeListParams;
+    type Result = WorktreeListResult;
+}
+
+/// `worktree.create` RPC method.
+pub struct WorktreeCreate;
+
+/// Parameters for `worktree.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeCreateParams {
+    /// Optional repository workspace path; defaults to the daemon's active workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+    /// Branch name to create or check out in the new worktree.
+    pub branch: String,
+    /// Optional base ref/commit when creating a new branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    /// Whether to switch the active workspace to the new worktree immediately.
+    #[serde(default = "default_true")]
+    pub switch: bool,
+}
+
+/// Result of `worktree.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeCreateResult {
+    /// Newly created worktree metadata.
+    pub worktree: WorktreeItemDto,
+    /// Registered workspace summary for the new worktree.
+    pub workspace: WorkspaceSummaryDto,
+    /// Whether the daemon switched active workspace to the new worktree.
+    pub switched: bool,
+}
+
+impl RpcMethod for WorktreeCreate {
+    const METHOD: &'static str = "worktree.create";
+    type Params = WorktreeCreateParams;
+    type Result = WorktreeCreateResult;
+}
+
+/// `worktree.remove` RPC method.
+pub struct WorktreeRemove;
+
+/// Parameters for `worktree.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeRemoveParams {
+    /// Optional repository workspace path; defaults to the daemon's active workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+    /// Worktree filesystem path to remove.
+    pub path: PathBuf,
+    /// Force removal even if uncommitted modifications exist.
+    #[serde(default)]
+    pub force: bool,
+    /// Also delete the associated non-protected branch (`git branch -D`) after removal.
+    #[serde(default)]
+    pub delete_branch: bool,
+}
+
+impl RpcMethod for WorktreeRemove {
+    const METHOD: &'static str = "worktree.remove";
+    type Params = WorktreeRemoveParams;
+    type Result = AckResult;
+}
+
 // ---------------------------------------------------------------------------
 // side_question.*
 // ---------------------------------------------------------------------------
@@ -2522,6 +2785,12 @@ mod tests {
                 .parse::<EventTopic>()
                 .expect("parse browser.network_entry"),
             EventTopic::BrowserNetworkEntry
+        );
+        assert_eq!(
+            "workspace.changed"
+                .parse::<EventTopic>()
+                .expect("parse workspace.changed"),
+            EventTopic::WorkspaceChanged
         );
         assert!("nonexistent.topic".parse::<EventTopic>().is_err());
     }

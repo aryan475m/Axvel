@@ -1,7 +1,6 @@
 import {
   approveOrchestrationPlan,
   askSideQuestion,
-  attachGitWorktree,
   base64ToBytes,
   browserAction,
   browserClose,
@@ -20,9 +19,9 @@ import {
   commitGitChanges,
   connectEventStream,
   createCheckpoint,
-  createGitWorktree,
   createSession,
   createTerminal,
+  createWorktree,
   deleteSession,
   discoverLocalProviders,
   embeddedBrowserClose,
@@ -63,21 +62,26 @@ import {
   listSessions,
   listTerminals,
   listWorkspaceFiles,
+  listWorkspaces,
+  listWorktrees,
   onConnectionStatusChange,
   onEmbeddedBrowserState,
+  openWorkspace,
   pickFileRef,
   pickGgufFiles,
   pickModelFolder,
   pickRuntimeBinary,
   pickWorkspaceDir,
+  pinWorkspace,
   pruneEmptySessions,
   reconnectDaemon,
   reloadMcpServers,
   reloadSkills,
-  removeGitWorktree,
   removeMcpServer,
   removeProvider,
   removeSkill,
+  removeWorkspace,
+  removeWorktree,
   renameSession,
   requestOrchestrationPlanChanges,
   resolveArtifactComment,
@@ -97,6 +101,7 @@ import {
   startRuntime,
   stopRuntime,
   submitTurn,
+  switchWorkspace,
   syncProviderModels,
   testMcpServer,
   testProvider,
@@ -206,7 +211,10 @@ import type {
   SessionUsageSummaryDto,
   WorkbenchTab,
   WorkbenchTabKind,
+  WorkspaceChangedData,
   WorkspaceFileEntry,
+  WorkspaceSummaryDto,
+  WorktreeItemDto,
 } from "./types";
 
 const PINNED_STORAGE_KEY = "axvel.pinned_sessions.v1";
@@ -327,15 +335,19 @@ class AxvelStore {
   settingsOpen = $state(false);
   settingsTab = $state<SettingsTab>("general");
   commandPaletteOpen = $state(false);
+  workspaceSwitcherOpen = $state(false);
   density = $state<"comfortable" | "compact">(loadDensity());
 
   /* Workspace, Git & sessions */
   workspaces = $state<string[]>([]);
+  registeredWorkspaces = $state<WorkspaceSummaryDto[]>([]);
   activeWorkspace = $state<string>("");
   gitBranch = $state<string | null>(null);
   gitStatus = $state<GitStatusResult | null>(null);
   gitDiff = $state<SessionDiffResult | null>(null);
   worktrees = $state<GitWorktreeDto[]>([]);
+  worktreeItems = $state<WorktreeItemDto[]>([]);
+  isGitRepo = $state(false);
   workspaceFiles = $state<WorkspaceFileEntry[]>([]);
   workspaceFilesTruncated = $state(false);
   workspaceFilesLoading = $state(false);
@@ -448,6 +460,7 @@ class AxvelStore {
 
   hasBlockingOverlay = $derived(
     this.commandPaletteOpen ||
+      this.workspaceSwitcherOpen ||
       this.settingsOpen ||
       this.quickOpenOpen ||
       this.activeOverlayCount > 0,
@@ -491,14 +504,8 @@ class AxvelStore {
 
   workspaceSessions = $derived.by(() => {
     if (!this.activeWorkspace) return this.sessions;
-    const validRoots = new Set<string>([normalizePath(this.activeWorkspace)]);
-    if (this.gitStatus?.repo_root) {
-      validRoots.add(normalizePath(this.gitStatus.repo_root));
-    }
-    for (const wt of this.worktrees) {
-      validRoots.add(normalizePath(wt.path));
-    }
-    return this.sessions.filter((s) => validRoots.has(normalizePath(s.workspace_root)));
+    const activeNorm = normalizePath(this.activeWorkspace);
+    return this.sessions.filter((s) => normalizePath(s.workspace_root) === activeNorm);
   });
 
   activeSessions = $derived.by(() => {
@@ -1546,6 +1553,35 @@ class AxvelStore {
       await connectEventStream((ev) => this.handleEvent(ev));
       this.eventStreamAttached = true;
     }
+
+    try {
+      const wsList = await listWorkspaces();
+      this.registeredWorkspaces = wsList.workspaces;
+      if (wsList.active_root_path) {
+        this.activeWorkspace = wsList.active_root_path;
+        this.addWorkspace(wsList.active_root_path);
+      } else if (this.activeWorkspace) {
+        const opened = await openWorkspace({ path: this.activeWorkspace }).catch(() => null);
+        if (opened) {
+          this.activeWorkspace = opened.workspace.root_path;
+          await this.refreshWorkspaces();
+        }
+      } else if (wsList.workspaces.length > 0) {
+        const first = wsList.workspaces.find((w) => w.exists);
+        if (first) {
+          const switched = await switchWorkspace({ workspaceId: first.id }).catch(() => null);
+          if (switched) {
+            this.activeWorkspace = switched.workspace.root_path;
+          }
+        }
+      }
+      for (const w of this.registeredWorkspaces) {
+        this.addWorkspace(w.root_path);
+      }
+    } catch {
+      // Fall back to existing default workspace behavior
+    }
+
     await Promise.all([
       this.pruneAndLoadSessions(),
       this.refreshTelemetry(),
@@ -2048,9 +2084,18 @@ class AxvelStore {
     if (!path) return;
     if (this.connection.connected) {
       try {
-        const status = await fetchGitStatus(path);
+        const [status, wtRes] = await Promise.all([
+          fetchGitStatus(path),
+          listWorktrees(path).catch(() => null),
+        ]);
         this.gitStatus = status;
         this.gitBranch = status.branch ?? null;
+        this.isGitRepo = wtRes ? wtRes.is_git_repo : status.is_repo;
+        if (wtRes) {
+          this.worktreeItems = wtRes.worktrees;
+        } else if (!status.is_repo) {
+          this.worktreeItems = [];
+        }
         if (status.is_repo) {
           this.worktrees = await fetchGitWorktrees(path).catch(() => []);
         } else {
@@ -2062,6 +2107,22 @@ class AxvelStore {
       }
     }
     this.gitBranch = await getWorkspaceGitBranch(path).catch(() => null);
+  }
+
+  async refreshWorktrees(workspace?: string): Promise<void> {
+    const ws = workspace ?? this.activeWorkspace;
+    if (!ws || !this.connection.connected) {
+      this.worktreeItems = [];
+      this.isGitRepo = false;
+      return;
+    }
+    try {
+      const res = await listWorktrees(ws);
+      this.isGitRepo = res.is_git_repo;
+      this.worktreeItems = res.worktrees;
+    } catch {
+      // Ignore transient worktree list errors
+    }
   }
 
   async refreshGitDiff(workspace?: string): Promise<void> {
@@ -2249,54 +2310,50 @@ class AxvelStore {
     }
   }
 
-  async createAndAttachWorktree(branch: string, baseRef?: string): Promise<void> {
+  async createNewWorktree(
+    branch: string,
+    baseRef?: string,
+    switchNow = true,
+  ): Promise<void> {
     if (!this.connection.connected || !this.activeWorkspace) return;
-    const res = await createGitWorktree({
+    const res = await createWorktree({
       workspace: this.activeWorkspace,
       branch,
       baseRef,
-      sessionId: this.activeSessionId ?? undefined,
+      switchNow,
     });
-    if (res.session) {
-      this.sessions = this.sessions.map((s) => (s.id === res.session?.id ? res.session : s));
-    } else if (!this.activeSessionId) {
-      this.draftWorktreePath = res.worktree.path;
+    await this.refreshWorkspaces();
+    await this.refreshWorktrees(this.activeWorkspace);
+    if (res.switched) {
+      await this.applyWorkspaceSwitch(res.workspace.root_path);
     }
-    this.addWorkspace(res.worktree.path);
-    this.activeWorkspace = res.worktree.path;
-    await this.refreshGitState(res.worktree.path);
   }
 
-  async attachExistingWorktree(worktreePath: string): Promise<void> {
-    this.addWorkspace(worktreePath);
-    if (this.activeSessionId && this.connection.connected) {
-      const updated = await attachGitWorktree(this.activeSessionId, worktreePath);
-      this.sessions = this.sessions.map((s) => (s.id === updated.id ? updated : s));
-    } else if (!this.activeSessionId) {
-      this.draftWorktreePath = worktreePath;
-    }
-    this.activeWorkspace = worktreePath;
-    await this.refreshGitState(worktreePath);
-  }
-
-  async cleanWorktree(
+  async removeExistingWorktree(
     worktreePath: string,
     force = false,
     deleteBranch = false,
   ): Promise<void> {
     if (!this.connection.connected || !this.activeWorkspace) return;
     const base = this.gitStatus?.repo_root ?? this.activeWorkspace;
-    await removeGitWorktree(base, worktreePath, force, deleteBranch);
+    const wasActive = normalizePath(this.activeWorkspace) === normalizePath(worktreePath);
+    await removeWorktree({
+      workspace: base,
+      path: worktreePath,
+      force,
+      deleteBranch,
+    });
     if (
       this.draftWorktreePath &&
       normalizePath(this.draftWorktreePath) === normalizePath(worktreePath)
     ) {
       this.draftWorktreePath = null;
     }
-    if (normalizePath(this.activeWorkspace) === normalizePath(worktreePath)) {
-      this.activeWorkspace = base;
+    if (wasActive && base) {
+      await this.applyWorkspaceSwitch(base);
+    } else {
+      await Promise.all([this.refreshWorkspaces(), this.refreshWorktrees(this.activeWorkspace)]);
     }
-    await this.refreshGitState(this.activeWorkspace);
   }
 
   async refreshSessionDiff(sessionId?: string): Promise<void> {
@@ -2427,7 +2484,127 @@ class AxvelStore {
     }
   }
 
+  openWorkspaceSwitcher(): void {
+    this.workspaceSwitcherOpen = true;
+    void this.refreshWorkspaces();
+  }
+
+  closeWorkspaceSwitcher(): void {
+    this.workspaceSwitcherOpen = false;
+  }
+
+  async refreshWorkspaces(): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      const res = await listWorkspaces();
+      this.registeredWorkspaces = res.workspaces;
+      for (const w of res.workspaces) {
+        this.addWorkspace(w.root_path);
+      }
+      if (res.active_root_path && !this.activeWorkspace) {
+        this.activeWorkspace = res.active_root_path;
+      }
+    } catch {
+      // Ignore transient errors
+    }
+  }
+
+  async openWorkspacePath(path: string): Promise<void> {
+    const clean = path.trim();
+    if (!clean) return;
+    if (!this.connection.connected) {
+      this.setActiveWorkspace(clean);
+      return;
+    }
+    try {
+      const res = await openWorkspace({ path: clean });
+      await this.applyWorkspaceSwitch(res.workspace.root_path);
+    } catch (err) {
+      this.globalError = formatErr(err);
+    }
+  }
+
+  async switchToWorkspace(target: { workspaceId?: string; path?: string }): Promise<void> {
+    if (!this.connection.connected) {
+      if (target.path) this.setActiveWorkspace(target.path);
+      return;
+    }
+    try {
+      const res = await switchWorkspace(target);
+      await this.applyWorkspaceSwitch(res.workspace.root_path);
+    } catch (err) {
+      this.globalError = formatErr(err);
+    }
+  }
+
+  async togglePinWorkspace(ws: WorkspaceSummaryDto): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      await pinWorkspace({ workspaceId: ws.id, pinned: !ws.pinned });
+      await this.refreshWorkspaces();
+    } catch (err) {
+      this.globalError = formatErr(err);
+    }
+  }
+
+  async removeRecentWorkspace(ws: WorkspaceSummaryDto): Promise<void> {
+    if (!this.connection.connected) return;
+    try {
+      await removeWorkspace({ workspaceId: ws.id });
+      const norm = normalizePath(ws.root_path);
+      this.workspaces = this.workspaces.filter((p) => normalizePath(p) !== norm);
+      await this.refreshWorkspaces();
+    } catch (err) {
+      this.globalError = formatErr(err);
+    }
+  }
+
+  private async applyWorkspaceSwitch(rootPath: string, preserveSessionId?: string): Promise<void> {
+    this.addWorkspace(rootPath);
+    this.activeWorkspace = rootPath;
+    this.draftWorktreePath = null;
+    this.workspaceFiles = [];
+    this.gitDiff = null;
+    this.attachedFiles = [];
+
+    await Promise.all([
+      this.refreshWorkspaces(),
+      this.loadSessions(),
+      this.refreshWorkspaceFiles(),
+      this.refreshGitState(rootPath),
+      this.refreshGitDiff(rootPath),
+      this.refreshLspAndHooks(rootPath),
+      this.refreshSkillsAndMcp(rootPath),
+    ]);
+
+    const scoped = this.workspaceSessions;
+    const kept =
+      preserveSessionId && scoped.some((s) => s.id === preserveSessionId)
+        ? scoped.find((s) => s.id === preserveSessionId) ?? null
+        : (scoped[0] ?? null);
+
+    this.activeSessionId = kept ? kept.id : null;
+    if (kept) {
+      this.draftMode = toUiMode(kept.mode);
+      await Promise.all([
+        this.loadSessionMessages(kept.id),
+        this.refreshSessionDiff(kept.id),
+        this.refreshCheckpoints(kept.id),
+        this.refreshUsageSummary(kept.id),
+        this.refreshArtifacts(),
+        this.refreshBrowserState(kept.id),
+      ]);
+    } else {
+      this.draftMode = "auto";
+      await Promise.all([this.refreshUsageSummary(null), this.refreshArtifacts()]);
+    }
+  }
+
   setActiveWorkspace(path: string): void {
+    if (this.connection.connected) {
+      void this.openWorkspacePath(path);
+      return;
+    }
     this.addWorkspace(path);
     this.activeWorkspace = path;
     this.draftWorktreePath = null;
@@ -2454,7 +2631,7 @@ class AxvelStore {
   async browseWorkspace(): Promise<void> {
     const picked = await pickWorkspaceDir(this.activeWorkspace || undefined);
     if (picked) {
-      this.setActiveWorkspace(picked);
+      await this.openWorkspacePath(picked);
     }
   }
 
@@ -2483,6 +2660,15 @@ class AxvelStore {
     this.activeView = "session";
     const found = this.sessions.find((s) => s.id === sessionId);
     if (found) {
+      const sameWs =
+        this.activeWorkspace &&
+        normalizePath(this.activeWorkspace) === normalizePath(found.workspace_root);
+      if (!sameWs && this.connection.connected) {
+        void switchWorkspace({ path: found.workspace_root })
+          .then((res) => this.applyWorkspaceSwitch(res.workspace.root_path, sessionId))
+          .catch(() => {});
+        return;
+      }
       this.activeWorkspace = found.workspace_root;
       void this.refreshGitState(found.workspace_root);
       this.draftMode = toUiMode(found.mode);
@@ -3525,6 +3711,18 @@ class AxvelStore {
             }
           : t,
       );
+      return;
+    }
+
+    if (ev.topic === "workspace.changed") {
+      const data = ev.data as WorkspaceChangedData;
+      const alreadyActive =
+        this.activeWorkspace && normalizePath(this.activeWorkspace) === normalizePath(data.root_path);
+      if (!alreadyActive) {
+        void this.applyWorkspaceSwitch(data.root_path, this.activeSessionId ?? undefined);
+      } else {
+        void this.refreshWorkspaces();
+      }
       return;
     }
 

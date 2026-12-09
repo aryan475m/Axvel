@@ -50,7 +50,8 @@ export type EventTopic =
   | "session.updated"
   | "browser.updated"
   | "browser.console_entry"
-  | "browser.network_entry";
+  | "browser.network_entry"
+  | "workspace.changed";
 
 export interface EventEnvelope {
   seq: number;
@@ -1204,4 +1205,65 @@ export interface BrowserSessionState {
   networkErrorCount: number;
   loading: boolean;
   error: string | null;
+}
+
+export interface WorkspaceSummaryDto {
+  id: string;
+  name: string;
+  root_path: string;
+  last_opened_at: string;
+  is_worktree: boolean;
+  parent_repo_path?: string | null;
+  pinned: boolean;
+  active: boolean;
+  is_git_repo: boolean;
+  branch?: string | null;
+  dirty_count: number;
+  exists: boolean;
+}
+
+export interface WorkspaceListResult {
+  workspaces: WorkspaceSummaryDto[];
+  active_workspace_id?: string | null;
+  active_root_path?: string | null;
+}
+
+export interface WorkspaceSwitchResult {
+  workspace: WorkspaceSummaryDto;
+  switched: boolean;
+}
+
+export interface WorkspaceChangedData {
+  id: string;
+  name: string;
+  root_path: string;
+  is_worktree: boolean;
+  parent_repo_path?: string | null;
+  pinned: boolean;
+  branch?: string | null;
+  dirty_count: number;
+  previous_root_path?: string | null;
+}
+
+export interface WorktreeItemDto {
+  path: string;
+  branch?: string | null;
+  head_short?: string | null;
+  is_main: boolean;
+  is_active: boolean;
+  dirty: boolean;
+  dirty_count: number;
+  prunable: boolean;
+}
+
+export interface WorktreeListResult {
+  is_git_repo: boolean;
+  repo_root?: string | null;
+  worktrees: WorktreeItemDto[];
+}
+
+export interface WorktreeCreateResult {
+  worktree: WorktreeItemDto;
+  workspace: WorkspaceSummaryDto;
+  switched: boolean;
 }

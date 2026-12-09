@@ -209,6 +209,7 @@ impl PolicyEngine {
 
     /// Load project-scoped approvals from `<workspace>/.axvel/policy.local.toml` if present.
     pub fn load_project_rules(&mut self, workspace_root: &Path) -> Result<(), AgentError> {
+        self.project_rules.clear();
         let path = project_policy_path(workspace_root);
         if !path.exists() {
             return Ok(());

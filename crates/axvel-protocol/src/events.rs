@@ -1,6 +1,7 @@
 //! Event topics, lossless event envelope, and typed event payloads.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
@@ -10,7 +11,7 @@ use serde_json::Value;
 
 use crate::browser::{BrowserConsoleEntryDto, BrowserNetworkEntryDto};
 use crate::error::ProtocolError;
-use crate::ids::{ApprovalId, CheckpointId, SessionId, ToolCallId, TurnId};
+use crate::ids::{ApprovalId, CheckpointId, SessionId, ToolCallId, TurnId, WorkspaceId};
 use crate::orchestrator::{
     ArtifactStatusDto, ArtifactSummaryDto, OrchestrationRunDto, SlotUtilizationDto, TaskNodeDto,
 };
@@ -99,6 +100,9 @@ pub enum EventTopic {
     /// A browser network response or failure entry was captured.
     #[serde(rename = "browser.network_entry")]
     BrowserNetworkEntry,
+    /// Active workspace context changed.
+    #[serde(rename = "workspace.changed")]
+    WorkspaceChanged,
 }
 
 impl EventTopic {
@@ -133,6 +137,7 @@ impl EventTopic {
             Self::BrowserUpdated => "browser.updated",
             Self::BrowserConsoleEntry => "browser.console_entry",
             Self::BrowserNetworkEntry => "browser.network_entry",
+            Self::WorkspaceChanged => "workspace.changed",
         }
     }
 }
@@ -175,6 +180,7 @@ impl FromStr for EventTopic {
             "browser.updated" => Ok(Self::BrowserUpdated),
             "browser.console_entry" => Ok(Self::BrowserConsoleEntry),
             "browser.network_entry" => Ok(Self::BrowserNetworkEntry),
+            "workspace.changed" => Ok(Self::WorkspaceChanged),
             _ => Err(ProtocolError::UnknownEventTopic(s.to_owned())),
         }
     }
@@ -582,4 +588,30 @@ pub struct BrowserNetworkEntryData {
     pub session_id: SessionId,
     /// Captured network response or failure entry.
     pub entry: BrowserNetworkEntryDto,
+}
+
+/// Payload for `workspace.changed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceChangedData {
+    /// Active workspace identifier.
+    pub id: WorkspaceId,
+    /// Display name of the workspace.
+    pub name: String,
+    /// Canonicalized workspace root path.
+    pub root_path: PathBuf,
+    /// Whether the workspace is a linked Git worktree.
+    pub is_worktree: bool,
+    /// Main repository root path when `is_worktree` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_repo_path: Option<PathBuf>,
+    /// Whether the workspace is pinned in the switcher.
+    pub pinned: bool,
+    /// Active Git branch name, if inside a Git repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Total dirty file count (staged + unstaged + untracked), if inside a Git repo.
+    pub dirty_count: usize,
+    /// Previous active workspace root path, if one was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_root_path: Option<PathBuf>,
 }

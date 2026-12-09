@@ -1,12 +1,15 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { store } from "../lib/store.svelte";
+  import type { WorkspaceSummaryDto } from "../lib/types";
 
   interface PaletteItem {
     id: string;
     label: string;
     group: string;
     hint?: string;
+    sublabel?: string;
+    workspace?: WorkspaceSummaryDto;
     run: () => void;
   }
 
@@ -15,6 +18,7 @@
   let inputEl: HTMLInputElement | undefined = $state();
 
   onMount(() => {
+    void store.refreshWorkspaces();
     inputEl?.focus();
   });
 
@@ -23,7 +27,37 @@
   }
 
   let items = $derived.by<PaletteItem[]>(() => {
+    const workspaceItems: PaletteItem[] = store.registeredWorkspaces.map((ws) => {
+      const parts: string[] = [];
+      if (ws.pinned) parts.push("★");
+      if (ws.is_worktree) parts.push("WT");
+      if (ws.branch) parts.push(ws.branch);
+      if (ws.dirty_count > 0) parts.push(`${ws.dirty_count}M`);
+      if (ws.active) parts.push("ACTIVE");
+      return {
+        id: `ws-${ws.id}`,
+        label: ws.name,
+        sublabel: ws.root_path,
+        group: ws.is_worktree ? "Worktree" : "Workspace",
+        hint: parts.join(" · ") || undefined,
+        workspace: ws,
+        run: () => void store.switchToWorkspace({ workspaceId: ws.id }),
+      };
+    });
+
     const base: PaletteItem[] = [
+      {
+        id: "open-folder",
+        label: "+ Open Folder…",
+        group: "Action",
+        run: () => void store.browseWorkspace(),
+      },
+      {
+        id: "workspace-switcher",
+        label: "Open Workspace Switcher…",
+        group: "Action",
+        run: () => store.openWorkspaceSwitcher(),
+      },
       {
         id: "new-session",
         label: "New Session",
@@ -134,7 +168,7 @@
       },
     ];
 
-    const sessionItems: PaletteItem[] = store.sessions.map((s) => ({
+    const sessionItems: PaletteItem[] = store.workspaceSessions.map((s) => ({
       id: `sess-${s.id}`,
       label: s.title,
       group: "Sessions",
@@ -142,11 +176,15 @@
       run: () => store.selectSession(s.id),
     }));
 
-    const all = [...base, ...sessionItems];
+    const all = [...workspaceItems, ...base, ...sessionItems];
     const q = query.trim().toLowerCase();
     if (!q) return all;
     return all.filter(
-      (i) => i.label.toLowerCase().includes(q) || i.group.toLowerCase().includes(q),
+      (i) =>
+        i.label.toLowerCase().includes(q) ||
+        i.group.toLowerCase().includes(q) ||
+        (i.hint && i.hint.toLowerCase().includes(q)) ||
+        (i.sublabel && i.sublabel.toLowerCase().includes(q)),
     );
   });
 
@@ -210,19 +248,53 @@
         <div class="empty">No matching commands or sessions.</div>
       {:else}
         {#each items as item, idx (item.id)}
-          <button
-            type="button"
-            class="palette-row"
+          <div
+            class="palette-row-wrap"
             class:selected={idx === selectedIdx}
             onmouseenter={() => (selectedIdx = idx)}
-            onclick={() => runItem(item)}
           >
-            <span class="row-group mono">{item.group}</span>
-            <span class="row-label">{item.label}</span>
-            {#if item.hint}
-              <span class="row-hint mono">{item.hint}</span>
+            <button
+              type="button"
+              class="palette-row"
+              onclick={() => runItem(item)}
+            >
+              <span class="row-group mono">{item.group}</span>
+              <span class="row-label" title={item.sublabel ?? item.label}>{item.label}</span>
+              {#if item.hint}
+                <span class="row-hint mono">{item.hint}</span>
+              {/if}
+            </button>
+            {#if item.workspace}
+              {@const ws = item.workspace}
+              <div class="row-ws-actions">
+                <button
+                  type="button"
+                  class="row-ws-btn"
+                  class:pinned={ws.pinned}
+                  title={ws.pinned ? "Unpin workspace" : "Pin workspace"}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    void store.togglePinWorkspace(ws);
+                  }}
+                >
+                  {ws.pinned ? "★" : "☆"}
+                </button>
+                {#if !ws.active}
+                  <button
+                    type="button"
+                    class="row-ws-btn del"
+                    title="Remove from recents"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void store.removeRecentWorkspace(ws);
+                    }}
+                  >
+                    ×
+                  </button>
+                {/if}
+              </div>
             {/if}
-          </button>
+          </div>
         {/each}
       {/if}
     </div>
@@ -297,7 +369,21 @@
     text-align: center;
   }
 
+  .palette-row-wrap {
+    border-radius: var(--radius-sm);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding-right: 4px;
+  }
+
+  .palette-row-wrap.selected {
+    background: var(--bg-hover);
+  }
+
   .palette-row {
+    flex: 1;
+    min-width: 0;
     height: 34px;
     padding: 0 10px;
     border: none;
@@ -309,8 +395,36 @@
     text-align: left;
   }
 
-  .palette-row.selected {
-    background: var(--bg-hover);
+  .row-ws-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .row-ws-btn {
+    width: 22px;
+    height: 22px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    display: grid;
+    place-items: center;
+  }
+
+  .row-ws-btn:hover {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  .row-ws-btn.pinned {
+    color: var(--text-primary);
+  }
+
+  .row-ws-btn.del:hover {
+    color: var(--status-err);
   }
 
   .row-group {

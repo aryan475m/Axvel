@@ -22,4 +22,5 @@ pub use rusqlite;
 pub use store::{
     ApprovalRecord, BlobRecord, CheckpointRecord, CompactionRecord, InstalledModelRecord,
     MessageRecord, Store, StoredEndpointRecord, ToolCallRecord, TurnRecord, WorkspaceRecord,
+    WorkspaceUpsertInput, normalize_workspace_path,
 };

@@ -1,4 +1,4 @@
-//! SQLite schema migrations (`v1` covering all tables from Blueprint §8.5).
+//! SQLite schema migrations (`v1` Blueprint §8.5 + `v2` workspace registry metadata).
 
 use std::sync::LazyLock;
 
@@ -179,6 +179,18 @@ CREATE TABLE blobs (
 );
 "#;
 
+/// v2 migration: extend `workspaces` with name, last_opened_at, worktree metadata, pinned, and hidden flags.
+const V2_WORKSPACES_METADATA: &str = r#"
+ALTER TABLE workspaces ADD COLUMN name TEXT NOT NULL DEFAULT '';
+ALTER TABLE workspaces ADD COLUMN last_opened_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE workspaces ADD COLUMN is_worktree INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workspaces ADD COLUMN parent_repo_path TEXT;
+ALTER TABLE workspaces ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workspaces ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+UPDATE workspaces SET last_opened_at = created_at WHERE last_opened_at = '';
+CREATE INDEX IF NOT EXISTS idx_workspaces_sort ON workspaces(hidden, pinned DESC, last_opened_at DESC);
+"#;
+
 /// Compiled workspace SQLite migrations.
 pub static MIGRATIONS: LazyLock<Migrations<'static>> =
-    LazyLock::new(|| Migrations::new(vec![M::up(V1_SCHEMA)]));
+    LazyLock::new(|| Migrations::new(vec![M::up(V1_SCHEMA), M::up(V2_WORKSPACES_METADATA)]));

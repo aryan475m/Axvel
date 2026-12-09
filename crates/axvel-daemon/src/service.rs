@@ -2,7 +2,8 @@
 //! and `axvel-agent`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use axvel_agent::{
@@ -10,7 +11,10 @@ use axvel_agent::{
 };
 use axvel_artifacts::ArtifactStore;
 use axvel_browser::BrowserManager;
-use axvel_core::{AxvelConfig, AxvelPaths, BlobStore, EventBus, Store, StoredEndpointRecord};
+use axvel_core::{
+    AxvelConfig, AxvelPaths, BlobStore, EventBus, Store, StoredEndpointRecord, WorkspaceRecord,
+    WorkspaceUpsertInput, normalize_workspace_path,
+};
 use axvel_exec::{PtyEvent, PtyManager};
 use axvel_hooks::HookRunner;
 use axvel_inference::hw::HardwareProbeCache;
@@ -23,10 +27,12 @@ use axvel_inference::runtime::RuntimeSupervisor;
 use axvel_ipc::{AuthToken, ConnectionContext, IpcEndpoint, IpcServer, load_or_create_token};
 use axvel_lsp::LspPool;
 use axvel_orchestrator::{AgentNodeExecutor, OrchestratorEngine, OrchestratorStore};
-use axvel_protocol::events::{EventTopic, RuntimeLogData, TerminalExitData, TerminalOutputData};
+use axvel_protocol::events::{
+    EventTopic, RuntimeLogData, TerminalExitData, TerminalOutputData, WorkspaceChangedData,
+};
 use axvel_protocol::ids::SessionId;
 use axvel_protocol::jsonrpc::JsonRpcNotification;
-use axvel_protocol::methods::DownloadStatusDto;
+use axvel_protocol::methods::{DownloadStatusDto, WorkspaceSummaryDto};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -35,6 +41,7 @@ use tracing::{debug, warn};
 use ulid::Ulid;
 
 use crate::error::DaemonError;
+use crate::git::git_status;
 use crate::rpc::DaemonRpcHandler;
 
 /// Tracked model download job state held by [`DaemonService`].
@@ -66,7 +73,7 @@ pub struct DaemonOptions {
 /// Embeddable Axvel daemon owning all runtime state, storage, inference, and agent loops.
 pub struct DaemonService {
     paths: AxvelPaths,
-    config: AxvelConfig,
+    active_config: Arc<StdRwLock<AxvelConfig>>,
     store: Store,
     blobs: BlobStore,
     event_bus: EventBus,
@@ -88,7 +95,7 @@ pub struct DaemonService {
     pty_forwarder: Mutex<Option<JoinHandle<()>>>,
     shutdown_token: CancellationToken,
     socket_name: String,
-    default_workspace: Option<std::path::PathBuf>,
+    active_workspace: Arc<StdRwLock<Option<PathBuf>>>,
 }
 
 impl DaemonService {
@@ -168,19 +175,49 @@ impl DaemonService {
             }
         });
 
+        let initial_workspace = opts
+            .workspace
+            .as_deref()
+            .filter(|ws| ws.is_dir())
+            .map(normalize_workspace_path);
+
+        if let Some(ref ws) = initial_workspace {
+            let status = git_status(ws).await;
+            let is_wt = status.is_repo && status.is_worktree;
+            let parent_repo = if is_wt {
+                status.repo_root.as_deref().map(normalize_workspace_path)
+            } else {
+                None
+            };
+            if let Err(err) = store
+                .register_workspace(WorkspaceUpsertInput {
+                    root: ws.clone(),
+                    is_worktree: Some(is_wt),
+                    parent_repo_path: Some(parent_repo),
+                    touch_last_opened: true,
+                    ..WorkspaceUpsertInput::default()
+                })
+                .await
+            {
+                warn!(
+                    "failed registering initial workspace '{}': {err}",
+                    ws.display()
+                );
+            }
+        }
+
         let mut policy_engine = PolicyEngine::new(opts.policy);
-        if let Some(ref ws) = opts.workspace {
+        if let Some(ref ws) = initial_workspace {
             let _ = policy_engine.load_project_rules(ws);
         }
         let policy = Arc::new(std::sync::RwLock::new(policy_engine));
         let approvals = Arc::new(ApprovalBroker::new());
         let mut skill_registry =
-            SkillRegistry::discover(Some(paths.root()), opts.workspace.as_deref())?;
+            SkillRegistry::discover(Some(paths.root()), initial_workspace.as_deref())?;
         let global_disabled =
             crate::extensions::load_disabled_skills_from_file(&paths.config_file())
                 .unwrap_or_default();
-        let ws_disabled = opts
-            .workspace
+        let ws_disabled = initial_workspace
             .as_deref()
             .and_then(|ws| {
                 crate::extensions::load_disabled_skills_from_file(
@@ -196,7 +233,7 @@ impl DaemonService {
         let mcp = Arc::new(McpHost::new());
         if let Err(err) = crate::extensions::sync_mcp_host(
             &paths,
-            opts.workspace.as_deref(),
+            initial_workspace.as_deref(),
             secrets.as_ref(),
             &mcp,
         )
@@ -263,7 +300,7 @@ impl DaemonService {
 
         Ok(Self {
             paths,
-            config,
+            active_config: Arc::new(StdRwLock::new(config)),
             store,
             blobs,
             event_bus,
@@ -285,14 +322,23 @@ impl DaemonService {
             pty_forwarder: Mutex::new(Some(pty_forwarder)),
             shutdown_token: CancellationToken::new(),
             socket_name,
-            default_workspace: opts.workspace,
+            active_workspace: Arc::new(StdRwLock::new(initial_workspace)),
         })
     }
 
-    /// Borrow optional default workspace root configured on startup.
+    /// Return the currently active workspace root path, if set.
     #[must_use]
-    pub fn default_workspace(&self) -> Option<&std::path::Path> {
-        self.default_workspace.as_deref()
+    pub fn active_workspace(&self) -> Option<PathBuf> {
+        self.active_workspace
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Alias for [`Self::active_workspace`] for callers checking startup/default workspace.
+    #[must_use]
+    pub fn default_workspace(&self) -> Option<PathBuf> {
+        self.active_workspace()
     }
 
     /// Borrow resolved filesystem paths.
@@ -301,10 +347,209 @@ impl DaemonService {
         &self.paths
     }
 
-    /// Borrow active configuration.
+    /// Snapshot the active layered configuration (global + active workspace overlay).
     #[must_use]
-    pub fn config(&self) -> &AxvelConfig {
-        &self.config
+    pub fn config(&self) -> AxvelConfig {
+        self.active_config
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Build a live [`WorkspaceSummaryDto`] with active flag and Git metadata for a stored record.
+    pub async fn build_workspace_summary(&self, rec: &WorkspaceRecord) -> WorkspaceSummaryDto {
+        let active_ws = self.active_workspace();
+        let active = active_ws
+            .as_deref()
+            .is_some_and(|act| workspace_paths_equal(act, &rec.root));
+        let exists = rec.root.is_dir();
+
+        if !exists {
+            return WorkspaceSummaryDto {
+                id: rec.id.clone(),
+                name: rec.name.clone(),
+                root_path: rec.root.clone(),
+                last_opened_at: rec.last_opened_at,
+                is_worktree: rec.is_worktree,
+                parent_repo_path: rec.parent_repo_path.clone(),
+                pinned: rec.pinned,
+                active,
+                is_git_repo: false,
+                branch: None,
+                dirty_count: 0,
+                exists: false,
+            };
+        }
+
+        let status = git_status(&rec.root).await;
+        let dirty_count = status.staged_count + status.modified_count + status.untracked_count;
+        let is_worktree = if status.is_repo {
+            status.is_worktree
+        } else {
+            rec.is_worktree
+        };
+        let parent_repo_path = if is_worktree {
+            status
+                .repo_root
+                .as_deref()
+                .map(normalize_workspace_path)
+                .or_else(|| rec.parent_repo_path.clone())
+        } else {
+            None
+        };
+
+        WorkspaceSummaryDto {
+            id: rec.id.clone(),
+            name: rec.name.clone(),
+            root_path: rec.root.clone(),
+            last_opened_at: rec.last_opened_at,
+            is_worktree,
+            parent_repo_path,
+            pinned: rec.pinned,
+            active,
+            is_git_repo: status.is_repo,
+            branch: status.branch,
+            dirty_count,
+            exists: true,
+        }
+    }
+
+    /// Validate `target`, register/touch it in SQLite, switch the daemon's active workspace,
+    /// reload workspace-scoped config/policy/skills/MCP servers, and emit `workspace.changed`.
+    pub async fn switch_active_workspace(
+        &self,
+        target: &Path,
+        name_override: Option<String>,
+        pinned_override: Option<bool>,
+    ) -> Result<(WorkspaceSummaryDto, bool), DaemonError> {
+        if !target.is_dir() {
+            return Err(DaemonError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("workspace directory does not exist: {}", target.display()),
+            )));
+        }
+
+        let norm_root = normalize_workspace_path(target);
+        let status = git_status(&norm_root).await;
+        let is_worktree = status.is_repo && status.is_worktree;
+        let parent_repo_path = if is_worktree {
+            status.repo_root.as_deref().map(normalize_workspace_path)
+        } else {
+            None
+        };
+        let dirty_count = status.staged_count + status.modified_count + status.untracked_count;
+
+        let rec = self
+            .store
+            .register_workspace(WorkspaceUpsertInput {
+                root: norm_root.clone(),
+                name: name_override,
+                is_worktree: Some(is_worktree),
+                parent_repo_path: Some(parent_repo_path.clone()),
+                pinned: pinned_override,
+                touch_last_opened: true,
+            })
+            .await?;
+
+        let previous_root = {
+            let mut guard = self.active_workspace.write().map_err(|_| {
+                DaemonError::Io(std::io::Error::other("active workspace lock poisoned"))
+            })?;
+            let prev = guard.clone();
+            *guard = Some(norm_root.clone());
+            prev
+        };
+
+        let switched = previous_root
+            .as_deref()
+            .is_none_or(|prev| !workspace_paths_equal(prev, &norm_root));
+
+        match AxvelConfig::load(&self.paths, Some(&norm_root), None) {
+            Ok(next_cfg) => {
+                if let Ok(mut guard) = self.active_config.write() {
+                    *guard = next_cfg;
+                }
+            }
+            Err(err) => {
+                warn!(
+                    workspace = %norm_root.display(),
+                    error = %err,
+                    "failed reloading workspace config on switch"
+                );
+            }
+        }
+
+        if let Ok(mut policy_guard) = self.agent.policy().write()
+            && let Err(err) = policy_guard.load_project_rules(&norm_root)
+        {
+            warn!(
+                workspace = %norm_root.display(),
+                error = %err,
+                "failed reloading workspace policy rules on switch"
+            );
+        }
+
+        if let Err(err) = crate::extensions::refresh_skill_registry(
+            &self.paths,
+            Some(&norm_root),
+            self.agent.skills(),
+        ) {
+            warn!(
+                workspace = %norm_root.display(),
+                error = %err.message,
+                "failed reloading workspace skills on switch"
+            );
+        }
+
+        if let Err(err) = crate::extensions::sync_mcp_host(
+            &self.paths,
+            Some(&norm_root),
+            self.secrets.as_ref(),
+            self.agent.mcp(),
+        )
+        .await
+        {
+            warn!(
+                workspace = %norm_root.display(),
+                error = %err.message,
+                "failed synchronizing workspace MCP servers on switch"
+            );
+        }
+
+        let summary = WorkspaceSummaryDto {
+            id: rec.id.clone(),
+            name: rec.name.clone(),
+            root_path: rec.root.clone(),
+            last_opened_at: rec.last_opened_at,
+            is_worktree,
+            parent_repo_path: parent_repo_path.clone(),
+            pinned: rec.pinned,
+            active: true,
+            is_git_repo: status.is_repo,
+            branch: status.branch.clone(),
+            dirty_count,
+            exists: true,
+        };
+
+        if let Ok(payload) = serde_json::to_value(WorkspaceChangedData {
+            id: rec.id,
+            name: rec.name,
+            root_path: rec.root,
+            is_worktree,
+            parent_repo_path,
+            pinned: rec.pinned,
+            branch: status.branch,
+            dirty_count,
+            previous_root_path: previous_root,
+        }) && let Err(err) = self
+            .event_bus
+            .publish(None, EventTopic::WorkspaceChanged, payload)
+            .await
+        {
+            warn!("failed publishing workspace.changed event: {err}");
+        }
+
+        Ok((summary, switched))
     }
 
     /// Borrow SQLite store handle.
@@ -541,6 +786,23 @@ impl DaemonService {
         self.browser_manager.close_all().await;
         self.store.shutdown().await;
     }
+}
+
+/// Compare two workspace paths after canonical normalization (case-insensitive on Windows).
+#[must_use]
+pub fn workspace_paths_equal(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = normalize_workspace_path(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let trimmed = s.trim_end_matches('/');
+        if cfg!(windows) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    norm(a) == norm(b)
 }
 
 /// Construct a [`Provider`] and [`EndpointConfig`] from a stored endpoint record + keychain secret.

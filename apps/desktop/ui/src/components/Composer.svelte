@@ -8,11 +8,15 @@
   let draft = $state("");
   let textareaEl: HTMLTextAreaElement | undefined = $state();
 
-  let openMenu = $state<"workspace" | "branch" | "model" | "usage" | null>(null);
+  let openMenu = $state<"branch" | "model" | "usage" | null>(null);
   let newWtBranch = $state("");
+  let newWtBaseRef = $state("");
+  let newWtSwitch = $state(true);
+  let newWtFormOpen = $state(false);
   let wtBusy = $state(false);
   let wtError = $state<string | null>(null);
   let confirmForceWtPath = $state<string | null>(null);
+  let confirmDeleteBranch = $state(false);
 
   /* Slash-skill & @-MCP/file autocomplete state */
   type AutocompleteItem =
@@ -326,11 +330,14 @@
     }
   }
 
-  function toggleMenu(name: "workspace" | "branch" | "model" | "usage"): void {
+  function toggleMenu(name: "branch" | "model" | "usage"): void {
     openMenu = openMenu === name ? null : name;
     wtError = null;
     confirmForceWtPath = null;
-    if (openMenu === "usage") {
+    confirmDeleteBranch = false;
+    if (openMenu === "branch") {
+      void store.refreshWorktrees();
+    } else if (openMenu === "usage") {
       void store.refreshUsageSummary();
     }
   }
@@ -354,8 +361,32 @@
     wtError = null;
     confirmForceWtPath = null;
     try {
-      await store.createAndAttachWorktree(branch);
+      const baseRef = newWtBaseRef.trim() || undefined;
+      await store.createNewWorktree(branch, baseRef, newWtSwitch);
       newWtBranch = "";
+      newWtBaseRef = "";
+      newWtFormOpen = false;
+      if (newWtSwitch) {
+        openMenu = null;
+      }
+    } catch (err) {
+      wtError = err instanceof Error ? err.message : String(err);
+    } finally {
+      wtBusy = false;
+    }
+  }
+
+  async function handleSwitchWorktree(path: string, isActive: boolean): Promise<void> {
+    if (wtBusy) return;
+    if (isActive) {
+      openMenu = null;
+      return;
+    }
+    wtBusy = true;
+    wtError = null;
+    confirmForceWtPath = null;
+    try {
+      await store.switchToWorkspace({ path });
       openMenu = null;
     } catch (err) {
       wtError = err instanceof Error ? err.message : String(err);
@@ -364,32 +395,24 @@
     }
   }
 
-  async function handleAttachWorktree(path: string): Promise<void> {
+  async function handleRemoveWorktree(path: string, dirty: boolean): Promise<void> {
     if (wtBusy) return;
-    wtBusy = true;
-    wtError = null;
-    confirmForceWtPath = null;
-    try {
-      await store.attachExistingWorktree(path);
-      openMenu = null;
-    } catch (err) {
-      wtError = err instanceof Error ? err.message : String(err);
-    } finally {
-      wtBusy = false;
+    if (dirty) {
+      confirmForceWtPath = path;
+      confirmDeleteBranch = false;
+      wtError = null;
+      return;
     }
-  }
-
-  async function handleCleanWorktree(path: string): Promise<void> {
-    if (wtBusy) return;
     wtBusy = true;
     wtError = null;
     confirmForceWtPath = null;
     try {
-      await store.cleanWorktree(path, false, false);
+      await store.removeExistingWorktree(path, false, false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (isDirtyWorktreeError(msg)) {
         confirmForceWtPath = path;
+        confirmDeleteBranch = false;
       } else {
         wtError = msg;
       }
@@ -398,13 +421,14 @@
     }
   }
 
-  async function handleForceCleanWorktree(path: string): Promise<void> {
+  async function handleForceRemoveWorktree(path: string): Promise<void> {
     if (wtBusy) return;
     wtBusy = true;
     wtError = null;
     try {
-      await store.cleanWorktree(path, true, true);
+      await store.removeExistingWorktree(path, true, confirmDeleteBranch);
       confirmForceWtPath = null;
+      confirmDeleteBranch = false;
     } catch (err) {
       wtError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -506,8 +530,11 @@
           <button
             type="button"
             class="ctx-btn"
-            title={store.activeWorkspace || "Choose workspace folder"}
-            onclick={() => toggleMenu("workspace")}
+            title={store.activeWorkspace ? `${store.activeWorkspace} — Switch workspace` : "Choose workspace folder"}
+            onclick={() => {
+              openMenu = null;
+              store.openWorkspaceSwitcher();
+            }}
           >
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path
@@ -519,38 +546,6 @@
             <span class="mono">{shortWorkspaceName(store.activeWorkspace)}</span>
             <span class="chevron">▾</span>
           </button>
-
-          {#if openMenu === "workspace"}
-            <div class="popover-menu top">
-              <div class="pop-head">Workspaces</div>
-              {#each store.workspaces as ws (ws)}
-                <button
-                  type="button"
-                  class="pop-item mono"
-                  class:active={ws === store.activeWorkspace}
-                  title={ws}
-                  onclick={() => {
-                    store.setActiveWorkspace(ws);
-                    openMenu = null;
-                  }}
-                >
-                  <span class="pop-label">{shortWorkspaceName(ws)}</span>
-                  <span class="pop-sub">{ws}</span>
-                </button>
-              {/each}
-              <div class="pop-divider"></div>
-              <button
-                type="button"
-                class="pop-item"
-                onclick={() => {
-                  openMenu = null;
-                  void store.browseWorkspace();
-                }}
-              >
-                Open folder…
-              </button>
-            </div>
-          {/if}
         </div>
 
         {#if store.gitBranch || store.gitStatus?.is_repo}
@@ -597,28 +592,42 @@
                 {/if}
 
                 <div class="wt-list">
-                  {#each store.worktrees as wt (wt.path)}
+                  {#each store.worktreeItems as wt (wt.path)}
                     <div class="wt-entry">
                       <div class="wt-row">
                         <button
                           type="button"
                           class="wt-attach mono"
+                          class:active={wt.is_active}
                           disabled={wtBusy}
-                          onclick={() => handleAttachWorktree(wt.path)}
+                          onclick={() => void handleSwitchWorktree(wt.path, wt.is_active)}
                           title={wt.path}
                         >
-                          <span class="wt-branch">{wt.branch ?? "detached"}</span>
-                          <span class="wt-tag">
-                            {wt.path === store.activeWorkspace ? "active" : wt.is_main ? "main" : "worktree"}
+                          <span class="wt-left">
+                            <span class="wt-dot" class:active={wt.is_active}></span>
+                            <span class="wt-branch">
+                              {wt.branch ?? wt.head_short ?? "detached"}
+                            </span>
+                          </span>
+                          <span class="wt-meta">
+                            {#if wt.dirty}
+                              <span class="wt-dirty mono" title="{wt.dirty_count} uncommitted change(s)">
+                                {wt.dirty_count}M
+                              </span>
+                            {/if}
+                            <span class="wt-tag">
+                              {wt.is_active ? "active" : wt.is_main ? "main" : "WT"}
+                            </span>
                           </span>
                         </button>
                         {#if !wt.is_main}
                           <button
                             type="button"
                             class="wt-del"
-                            title="Clean worktree"
+                            title="Remove worktree"
+                            aria-label="Remove worktree"
                             disabled={wtBusy}
-                            onclick={() => handleCleanWorktree(wt.path)}
+                            onclick={() => void handleRemoveWorktree(wt.path, wt.dirty)}
                           >
                             ×
                           </button>
@@ -628,8 +637,14 @@
                       {#if confirmForceWtPath === wt.path}
                         <div class="wt-force-box">
                           <span class="wt-force-msg">
-                            Contains modified or untracked files. Force delete worktree &amp; scratch branch?
+                            {wt.dirty
+                              ? "Uncommitted changes exist in this worktree. Force remove?"
+                              : "Contains modified or untracked files. Force remove?"}
                           </span>
+                          <label class="wt-check-row">
+                            <input type="checkbox" bind:checked={confirmDeleteBranch} />
+                            <span>Also delete branch</span>
+                          </label>
                           <div class="wt-force-actions">
                             <button
                               type="button"
@@ -637,6 +652,7 @@
                               disabled={wtBusy}
                               onclick={() => {
                                 confirmForceWtPath = null;
+                                confirmDeleteBranch = false;
                                 wtError = null;
                               }}
                             >
@@ -646,9 +662,9 @@
                               type="button"
                               class="wt-force-btn"
                               disabled={wtBusy}
-                              onclick={() => handleForceCleanWorktree(wt.path)}
+                              onclick={() => void handleForceRemoveWorktree(wt.path)}
                             >
-                              {wtBusy ? "Deleting…" : "Force Delete"}
+                              {wtBusy ? "Removing…" : "Force Remove"}
                             </button>
                           </div>
                         </div>
@@ -658,28 +674,71 @@
                 </div>
 
                 <div class="pop-divider"></div>
-                <div class="wt-create">
-                  <input
-                    type="text"
-                    class="wt-input mono"
-                    bind:value={newWtBranch}
-                    placeholder="new-worktree-branch"
-                    onkeydown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void handleCreateWorktree();
-                      }
-                    }}
-                  />
+                {#if !newWtFormOpen}
                   <button
                     type="button"
-                    class="wt-create-btn"
-                    disabled={wtBusy || !newWtBranch.trim() || !store.connection.connected}
-                    onclick={() => handleCreateWorktree()}
+                    class="pop-item wt-new-trigger"
+                    onclick={() => {
+                      newWtFormOpen = true;
+                      wtError = null;
+                    }}
                   >
-                    {wtBusy ? "…" : "Isolate"}
+                    <span>+ New Worktree</span>
                   </button>
-                </div>
+                {:else}
+                  <div class="wt-create-col">
+                    <div class="wt-create">
+                      <input
+                        type="text"
+                        class="wt-input mono"
+                        bind:value={newWtBranch}
+                        placeholder="branch-name"
+                        onkeydown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleCreateWorktree();
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class="wt-create-btn"
+                        disabled={wtBusy || !newWtBranch.trim() || !store.connection.connected}
+                        onclick={() => void handleCreateWorktree()}
+                      >
+                        {wtBusy ? "…" : "Create"}
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      class="wt-input mono wt-base-input"
+                      bind:value={newWtBaseRef}
+                      placeholder="Base ref (optional, e.g. main)"
+                      onkeydown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleCreateWorktree();
+                        }
+                      }}
+                    />
+                    <div class="wt-create-opts">
+                      <label class="wt-check-row">
+                        <input type="checkbox" bind:checked={newWtSwitch} />
+                        <span>Switch now</span>
+                      </label>
+                      <button
+                        type="button"
+                        class="wt-cancel-link"
+                        onclick={() => {
+                          newWtFormOpen = false;
+                          wtError = null;
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                {/if}
               </div>
             {/if}
           </div>
@@ -1234,22 +1293,12 @@
     text-align: left;
   }
 
-  .pop-item:hover,
-  .pop-item.active {
+  .pop-item:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
   }
 
   .pop-label {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .pop-sub {
-    font-size: 10.5px;
-    color: var(--text-muted);
-    max-width: 120px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1359,9 +1408,44 @@
     font-size: 11.5px;
   }
 
-  .wt-attach:hover:not(:disabled) {
+  .wt-attach:hover:not(:disabled),
+  .wt-attach.active {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  .wt-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .wt-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--border-strong);
+    flex-shrink: 0;
+  }
+
+  .wt-dot.active {
+    background: var(--status-ok);
+  }
+
+  .wt-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .wt-dirty {
+    font-size: 9.5px;
+    padding: 0 4px;
+    border-radius: 3px;
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    color: var(--status-warn);
   }
 
   .wt-branch {
@@ -1389,10 +1473,55 @@
     color: var(--status-err);
   }
 
+  .wt-new-trigger {
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .wt-create-col {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 4px 2px 2px;
+  }
+
   .wt-create {
     display: flex;
     gap: 6px;
-    padding: 4px 2px 2px;
+  }
+
+  .wt-base-input {
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .wt-create-opts {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 2px;
+  }
+
+  .wt-check-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .wt-cancel-link {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    padding: 2px 4px;
+  }
+
+  .wt-cancel-link:hover {
+    color: var(--text-primary);
   }
 
   .wt-input {

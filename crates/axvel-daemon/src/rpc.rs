@@ -12,7 +12,10 @@ use axvel_agent::{AgentError, ApprovePolicy, Effects, PolicyDecision};
 use axvel_artifacts::{AddCommentRequest, ArtifactError};
 use axvel_browser::{BrowserError, UrlClassification, classify_url, discover_browser};
 use axvel_code::{CodeError, RepoMapIndex, SearchOptions, search_workspace};
-use axvel_core::{InstalledModelRecord, StoredEndpointRecord};
+use axvel_core::{
+    InstalledModelRecord, StoredEndpointRecord, WorkspaceRecord, WorkspaceUpsertInput,
+    normalize_workspace_path,
+};
 use axvel_exec::{ExecError, PtySpawnSpec};
 use axvel_inference::models::{
     DownloadProgress, DownloadRequest, FitVerdict, GgufMetadata, ModelCandidate, ModelRole,
@@ -32,7 +35,7 @@ use axvel_protocol::events::{
     SessionUpdatedData, TurnFailedData,
 };
 use axvel_protocol::hw::HardwareSnapshot;
-use axvel_protocol::ids::{ModelId, SessionId};
+use axvel_protocol::ids::{ModelId, SessionId, WorkspaceId};
 use axvel_protocol::jsonrpc::RpcMethod;
 use axvel_protocol::jsonrpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, error_codes};
 use axvel_protocol::methods::{
@@ -88,8 +91,13 @@ use axvel_protocol::methods::{
     TerminalHistory, TerminalHistoryParams, TerminalHistoryResult, TerminalList,
     TerminalListResult, TerminalResize, TerminalResizeParams, TerminalSessionDto, TerminalWrite,
     TerminalWriteParams, TurnCancel, TurnCancelParams, TurnRewind, TurnRewindParams, TurnSubmit,
-    TurnSubmitParams, TurnSubmitResult, UsageSummary, UsageSummaryParams, WorkspaceListFiles,
-    WorkspaceListFilesParams, WorkspaceReadFile, WorkspaceReadFileParams,
+    TurnSubmitParams, TurnSubmitResult, UsageSummary, UsageSummaryParams, WorkspaceList,
+    WorkspaceListFiles, WorkspaceListFilesParams, WorkspaceListResult, WorkspaceOpen,
+    WorkspaceOpenParams, WorkspacePin, WorkspacePinParams, WorkspaceReadFile,
+    WorkspaceReadFileParams, WorkspaceRemove, WorkspaceRemoveParams, WorkspaceSwitch,
+    WorkspaceSwitchParams, WorkspaceSwitchResult, WorktreeCreate, WorktreeCreateParams,
+    WorktreeCreateResult, WorktreeList, WorktreeListParams, WorktreeListResult, WorktreeRemove,
+    WorktreeRemoveParams,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures_util::{FutureExt, StreamExt};
@@ -105,9 +113,12 @@ use crate::catalog::{load_runtime_catalog, recommend_models};
 use crate::error::DaemonError;
 use crate::git::{
     git_commit, git_revert, git_stage, git_status, git_working_tree_diff, git_worktree_create,
-    git_worktree_list, git_worktree_remove,
+    git_worktree_create_managed, git_worktree_list, git_worktree_list_enriched,
+    git_worktree_remove,
 };
-use crate::service::{DaemonService, TrackedDownload, build_provider_from_record};
+use crate::service::{
+    DaemonService, TrackedDownload, build_provider_from_record, workspace_paths_equal,
+};
 use crate::workspace::{list_workspace_files, read_workspace_file};
 
 /// JSON-RPC handler wired to a [`DaemonService`].
@@ -308,6 +319,35 @@ impl DaemonRpcHandler {
             },
             GitCommit::METHOD => match parse_params::<GitCommitParams>(params) {
                 Ok(p) => self.handle_git_commit(p).await,
+                Err(e) => Err(e),
+            },
+            WorkspaceList::METHOD => self.handle_workspace_list().await,
+            WorkspaceOpen::METHOD => match parse_params::<WorkspaceOpenParams>(params) {
+                Ok(p) => self.handle_workspace_open(p).await,
+                Err(e) => Err(e),
+            },
+            WorkspaceSwitch::METHOD => match parse_params::<WorkspaceSwitchParams>(params) {
+                Ok(p) => self.handle_workspace_switch(p).await,
+                Err(e) => Err(e),
+            },
+            WorkspaceRemove::METHOD => match parse_params::<WorkspaceRemoveParams>(params) {
+                Ok(p) => self.handle_workspace_remove(p).await,
+                Err(e) => Err(e),
+            },
+            WorkspacePin::METHOD => match parse_params::<WorkspacePinParams>(params) {
+                Ok(p) => self.handle_workspace_pin(p).await,
+                Err(e) => Err(e),
+            },
+            WorktreeList::METHOD => match parse_params_default::<WorktreeListParams>(params) {
+                Ok(p) => self.handle_worktree_list(p).await,
+                Err(e) => Err(e),
+            },
+            WorktreeCreate::METHOD => match parse_params::<WorktreeCreateParams>(params) {
+                Ok(p) => self.handle_worktree_create(p).await,
+                Err(e) => Err(e),
+            },
+            WorktreeRemove::METHOD => match parse_params::<WorktreeRemoveParams>(params) {
+                Ok(p) => self.handle_worktree_remove(p).await,
                 Err(e) => Err(e),
             },
             WorkspaceListFiles::METHOD => match parse_params::<WorkspaceListFilesParams>(params) {
@@ -583,15 +623,15 @@ impl DaemonRpcHandler {
         });
 
         let active_browsers = self.service.browser_manager().active_session_count().await;
-        let browser_msg =
-            match discover_browser(self.service.config().browser.executable_path.as_deref()) {
-                Ok(found) => format!(
-                    "{} ({}) · {active_browsers} active session(s)",
-                    found.name,
-                    found.path.display()
-                ),
-                Err(err) => format!("not detected ({err}) · {active_browsers} active session(s)"),
-            };
+        let cfg = self.service.config();
+        let browser_msg = match discover_browser(cfg.browser.executable_path.as_deref()) {
+            Ok(found) => format!(
+                "{} ({}) · {active_browsers} active session(s)",
+                found.name,
+                found.path.display()
+            ),
+            Err(err) => format!("not detected ({err}) · {active_browsers} active session(s)"),
+        };
         checks.push(DoctorCheck {
             name: "browser".to_owned(),
             ok: true,
@@ -2025,6 +2065,331 @@ impl DaemonRpcHandler {
         })
     }
 
+    async fn resolve_workspace_record(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        path: Option<&Path>,
+    ) -> Result<WorkspaceRecord, JsonRpcError> {
+        if let Some(id) = workspace_id {
+            return self
+                .service
+                .store()
+                .get_workspace(id)
+                .await
+                .map_err(core_to_rpc);
+        }
+        if let Some(p) = path {
+            let norm = normalize_workspace_path(p);
+            return self
+                .service
+                .store()
+                .get_workspace_by_root(&norm)
+                .await
+                .map_err(core_to_rpc)?
+                .ok_or_else(|| {
+                    JsonRpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!("workspace not registered: {}", norm.display()),
+                        None,
+                    )
+                });
+        }
+        Err(JsonRpcError::new(
+            error_codes::INVALID_PARAMS,
+            "either workspace_id or path must be provided".to_owned(),
+            None,
+        ))
+    }
+
+    async fn handle_workspace_list(&self) -> Result<Value, JsonRpcError> {
+        let records = self
+            .service
+            .store()
+            .list_workspaces()
+            .await
+            .map_err(core_to_rpc)?;
+
+        let mut workspaces = Vec::with_capacity(records.len());
+        let mut active_workspace_id = None;
+        let mut active_root_path = self.service.active_workspace();
+        let active_ws = active_root_path.clone();
+
+        for rec in &records {
+            let is_active = active_ws
+                .as_deref()
+                .is_some_and(|act| workspace_paths_equal(act, &rec.root));
+            if !rec.pinned && !is_active && (!rec.root.is_dir() || is_inside_temp_dir(&rec.root)) {
+                let _ = self.service.store().remove_workspace(&rec.id).await;
+                continue;
+            }
+            let summary = self.service.build_workspace_summary(rec).await;
+            if summary.active {
+                active_workspace_id = Some(summary.id.clone());
+                active_root_path = Some(summary.root_path.clone());
+            }
+            workspaces.push(summary);
+        }
+
+        ok_json(WorkspaceListResult {
+            workspaces,
+            active_workspace_id,
+            active_root_path,
+        })
+    }
+
+    async fn handle_workspace_open(
+        &self,
+        params: WorkspaceOpenParams,
+    ) -> Result<Value, JsonRpcError> {
+        if !params.path.is_dir() {
+            return Err(JsonRpcError::new(
+                error_codes::INVALID_PARAMS,
+                format!(
+                    "workspace directory does not exist: {}",
+                    params.path.display()
+                ),
+                None,
+            ));
+        }
+        let (workspace, switched) = self
+            .service
+            .switch_active_workspace(&params.path, params.name, params.pinned)
+            .await
+            .map_err(daemon_to_rpc)?;
+        ok_json(WorkspaceSwitchResult {
+            workspace,
+            switched,
+        })
+    }
+
+    async fn handle_workspace_switch(
+        &self,
+        params: WorkspaceSwitchParams,
+    ) -> Result<Value, JsonRpcError> {
+        let target_path = if let Some(ref id) = params.workspace_id {
+            self.service
+                .store()
+                .get_workspace(id)
+                .await
+                .map_err(core_to_rpc)?
+                .root
+        } else if let Some(p) = params.path {
+            p
+        } else {
+            return Err(JsonRpcError::new(
+                error_codes::INVALID_PARAMS,
+                "workspace.switch requires either workspace_id or path".to_owned(),
+                None,
+            ));
+        };
+
+        if !target_path.is_dir() {
+            return Err(JsonRpcError::new(
+                error_codes::INVALID_PARAMS,
+                format!(
+                    "workspace directory does not exist: {}",
+                    target_path.display()
+                ),
+                None,
+            ));
+        }
+
+        let (workspace, switched) = self
+            .service
+            .switch_active_workspace(&target_path, None, None)
+            .await
+            .map_err(daemon_to_rpc)?;
+        ok_json(WorkspaceSwitchResult {
+            workspace,
+            switched,
+        })
+    }
+
+    async fn handle_workspace_remove(
+        &self,
+        params: WorkspaceRemoveParams,
+    ) -> Result<Value, JsonRpcError> {
+        let rec = self
+            .resolve_workspace_record(params.workspace_id.as_ref(), params.path.as_deref())
+            .await?;
+
+        if self
+            .service
+            .active_workspace()
+            .as_deref()
+            .is_some_and(|act| workspace_paths_equal(act, &rec.root))
+        {
+            return Err(JsonRpcError::new(
+                error_codes::INVALID_PARAMS,
+                "cannot remove the currently active workspace; switch to another workspace first"
+                    .to_owned(),
+                None,
+            ));
+        }
+
+        let removed = self
+            .service
+            .store()
+            .remove_workspace(&rec.id)
+            .await
+            .map_err(core_to_rpc)?;
+        ok_json(AckResult { ok: removed })
+    }
+
+    async fn handle_workspace_pin(
+        &self,
+        params: WorkspacePinParams,
+    ) -> Result<Value, JsonRpcError> {
+        let rec = self
+            .resolve_workspace_record(params.workspace_id.as_ref(), params.path.as_deref())
+            .await?;
+        let updated = self
+            .service
+            .store()
+            .set_workspace_pinned(&rec.id, params.pinned)
+            .await
+            .map_err(core_to_rpc)?;
+        let summary = self.service.build_workspace_summary(&updated).await;
+        ok_json(summary)
+    }
+
+    async fn handle_worktree_list(
+        &self,
+        params: WorktreeListParams,
+    ) -> Result<Value, JsonRpcError> {
+        let Some(ws) = self.resolve_workspace_opt(params.workspace) else {
+            return ok_json(WorktreeListResult {
+                is_git_repo: false,
+                repo_root: None,
+                worktrees: Vec::new(),
+            });
+        };
+        let active_ws = self.service.active_workspace();
+        let (is_git_repo, repo_root, worktrees) =
+            git_worktree_list_enriched(&ws, active_ws.as_deref())
+                .await
+                .map_err(daemon_to_rpc)?;
+        ok_json(WorktreeListResult {
+            is_git_repo,
+            repo_root,
+            worktrees,
+        })
+    }
+
+    async fn handle_worktree_create(
+        &self,
+        params: WorktreeCreateParams,
+    ) -> Result<Value, JsonRpcError> {
+        let ws = self
+            .resolve_workspace_opt(params.workspace)
+            .ok_or_else(|| {
+                JsonRpcError::new(
+                    error_codes::INVALID_PARAMS,
+                    "worktree.create requires a workspace path or an active workspace".to_owned(),
+                    None,
+                )
+            })?;
+
+        let (wt, repo_root) = git_worktree_create_managed(
+            self.service.paths(),
+            &ws,
+            &params.branch,
+            params.base_ref.as_deref(),
+        )
+        .await
+        .map_err(daemon_to_rpc)?;
+
+        let (workspace, switched) = if params.switch {
+            self.service
+                .switch_active_workspace(&wt.path, None, None)
+                .await
+                .map_err(daemon_to_rpc)?
+        } else {
+            let rec = self
+                .service
+                .store()
+                .register_workspace(WorkspaceUpsertInput {
+                    root: wt.path.clone(),
+                    is_worktree: Some(true),
+                    parent_repo_path: Some(Some(repo_root)),
+                    touch_last_opened: false,
+                    ..WorkspaceUpsertInput::default()
+                })
+                .await
+                .map_err(core_to_rpc)?;
+            (self.service.build_workspace_summary(&rec).await, false)
+        };
+
+        let head_short = wt
+            .head
+            .as_deref()
+            .map(|h| h.chars().take(7).collect::<String>())
+            .filter(|s| !s.is_empty());
+
+        let worktree = axvel_protocol::methods::WorktreeItemDto {
+            path: wt.path,
+            branch: wt.branch,
+            head_short,
+            is_main: wt.is_main,
+            is_active: workspace.active,
+            dirty: workspace.dirty_count > 0,
+            dirty_count: workspace.dirty_count,
+            prunable: wt.prunable,
+        };
+
+        ok_json(WorktreeCreateResult {
+            worktree,
+            workspace,
+            switched,
+        })
+    }
+
+    async fn handle_worktree_remove(
+        &self,
+        params: WorktreeRemoveParams,
+    ) -> Result<Value, JsonRpcError> {
+        let ws = self
+            .resolve_workspace_opt(params.workspace)
+            .ok_or_else(|| {
+                JsonRpcError::new(
+                    error_codes::INVALID_PARAMS,
+                    "worktree.remove requires a workspace path or an active workspace".to_owned(),
+                    None,
+                )
+            })?;
+        let status = git_status(&ws).await;
+        let repo_root = status
+            .repo_root
+            .as_deref()
+            .map(normalize_workspace_path)
+            .unwrap_or_else(|| normalize_workspace_path(&ws));
+
+        let removing_active = self
+            .service
+            .active_workspace()
+            .as_deref()
+            .is_some_and(|act| workspace_paths_equal(act, &params.path));
+
+        git_worktree_remove(&repo_root, &params.path, params.force, params.delete_branch)
+            .await
+            .map_err(daemon_to_rpc)?;
+
+        let _ = self
+            .service
+            .store()
+            .remove_workspace_by_root(&params.path)
+            .await;
+
+        if removing_active && repo_root.is_dir() {
+            let _ = self
+                .service
+                .switch_active_workspace(&repo_root, None, None)
+                .await;
+        }
+
+        ok_json(AckResult { ok: true })
+    }
+
     async fn handle_workspace_list_files(
         &self,
         params: WorkspaceListFilesParams,
@@ -2171,7 +2536,7 @@ impl DaemonRpcHandler {
     }
 
     fn resolve_workspace_opt(&self, workspace: Option<PathBuf>) -> Option<PathBuf> {
-        workspace.or_else(|| self.service.default_workspace().map(Path::to_path_buf))
+        workspace.or_else(|| self.service.active_workspace())
     }
 
     fn handle_skills_list(&self, mut params: SkillsListParams) -> Result<Value, JsonRpcError> {
@@ -3554,6 +3919,34 @@ fn truncate_title_cleanly(input: &str, max_chars: usize) -> String {
         trimmed
     };
     format!("{base}…")
+}
+
+fn is_inside_temp_dir(path: &Path) -> bool {
+    let norm_temp = normalize_workspace_path(&std::env::temp_dir());
+    let norm_path = normalize_workspace_path(path);
+    if norm_path.starts_with(&norm_temp) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let temp_s = norm_temp
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let path_s = norm_path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if path_s == temp_s {
+            return true;
+        }
+        if let Some(rest) = path_s.strip_prefix(&temp_s) {
+            return rest.starts_with('/');
+        }
+    }
+    false
 }
 
 #[cfg(test)]

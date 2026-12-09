@@ -22,15 +22,85 @@ use tokio::sync::{mpsc, oneshot};
 use crate::error::CoreError;
 use crate::store::migrations::MIGRATIONS;
 
+/// Normalize a workspace path for stable SQLite keys and cross-platform comparisons.
+///
+/// Canonicalizes existing directories/files, strips Windows `\\?\` verbatim prefixes
+/// (converting `\\?\UNC\` to `\\`), and uppercases Windows drive letters (`c:\...` -> `C:\...`).
+#[must_use]
+pub fn normalize_workspace_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let upper = char::from(bytes[0].to_ascii_uppercase());
+        let mut out = stripped;
+        out.replace_range(0..1, &upper.to_string());
+        return PathBuf::from(out);
+    }
+
+    PathBuf::from(stripped)
+}
+
+fn default_workspace_name(root: &Path) -> String {
+    root.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| root.to_string_lossy().into_owned())
+}
+
 /// Stored workspace record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRecord {
     /// Workspace identifier.
     pub id: WorkspaceId,
-    /// Canonicalized or user-supplied workspace root path.
+    /// Display name (folder basename or custom label).
+    pub name: String,
+    /// Canonicalized or normalized workspace root path.
     pub root: PathBuf,
     /// UTC creation timestamp.
     pub created_at: DateTime<Utc>,
+    /// UTC timestamp when the workspace was last opened/switched to.
+    pub last_opened_at: DateTime<Utc>,
+    /// Whether this workspace is a linked Git worktree.
+    pub is_worktree: bool,
+    /// Main repository root path when `is_worktree` is true.
+    pub parent_repo_path: Option<PathBuf>,
+    /// Whether this workspace is pinned in the workspace switcher.
+    pub pinned: bool,
+}
+
+/// Parameters for inserting or updating a workspace registry entry.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceUpsertInput {
+    /// Target workspace directory path (normalized before persistence).
+    pub root: PathBuf,
+    /// Optional explicit display name override.
+    pub name: Option<String>,
+    /// Optional worktree flag update.
+    pub is_worktree: Option<bool>,
+    /// Optional parent repository path update (`Some(None)` clears it).
+    pub parent_repo_path: Option<Option<PathBuf>>,
+    /// Optional pin flag update.
+    pub pinned: Option<bool>,
+    /// Whether to update `last_opened_at` to `Utc::now()` when the row already exists.
+    pub touch_last_opened: bool,
 }
 
 /// Stored blob index row.
@@ -213,6 +283,34 @@ enum DbCmd {
     UpsertWorkspace {
         root: PathBuf,
         reply: oneshot::Sender<Result<WorkspaceRecord, CoreError>>,
+    },
+    RegisterWorkspace {
+        input: WorkspaceUpsertInput,
+        reply: oneshot::Sender<Result<WorkspaceRecord, CoreError>>,
+    },
+    ListWorkspaces {
+        reply: oneshot::Sender<Result<Vec<WorkspaceRecord>, CoreError>>,
+    },
+    GetWorkspace {
+        id: WorkspaceId,
+        reply: oneshot::Sender<Result<WorkspaceRecord, CoreError>>,
+    },
+    GetWorkspaceByRoot {
+        root: PathBuf,
+        reply: oneshot::Sender<Result<Option<WorkspaceRecord>, CoreError>>,
+    },
+    SetWorkspacePinned {
+        id: WorkspaceId,
+        pinned: bool,
+        reply: oneshot::Sender<Result<WorkspaceRecord, CoreError>>,
+    },
+    RemoveWorkspace {
+        id: WorkspaceId,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
+    },
+    RemoveWorkspaceByRoot {
+        root: PathBuf,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
     },
     CreateSession {
         workspace: PathBuf,
@@ -454,6 +552,27 @@ impl Store {
                         }
                         DbCmd::UpsertWorkspace { root, reply } => {
                             let _ = reply.send(upsert_workspace(&conn, &root));
+                        }
+                        DbCmd::RegisterWorkspace { input, reply } => {
+                            let _ = reply.send(register_workspace(&conn, input));
+                        }
+                        DbCmd::ListWorkspaces { reply } => {
+                            let _ = reply.send(list_workspaces(&conn));
+                        }
+                        DbCmd::GetWorkspace { id, reply } => {
+                            let _ = reply.send(get_workspace(&conn, &id));
+                        }
+                        DbCmd::GetWorkspaceByRoot { root, reply } => {
+                            let _ = reply.send(get_workspace_by_root(&conn, &root));
+                        }
+                        DbCmd::SetWorkspacePinned { id, pinned, reply } => {
+                            let _ = reply.send(set_workspace_pinned(&conn, &id, pinned));
+                        }
+                        DbCmd::RemoveWorkspace { id, reply } => {
+                            let _ = reply.send(remove_workspace(&conn, &id));
+                        }
+                        DbCmd::RemoveWorkspaceByRoot { root, reply } => {
+                            let _ = reply.send(remove_workspace_by_root(&conn, &root));
                         }
                         DbCmd::CreateSession {
                             workspace,
@@ -766,6 +885,67 @@ impl Store {
     pub async fn upsert_workspace(&self, root: &Path) -> Result<WorkspaceRecord, CoreError> {
         let root_owned = root.to_path_buf();
         self.call(|reply| DbCmd::UpsertWorkspace {
+            root: root_owned,
+            reply,
+        })
+        .await
+    }
+
+    /// Insert or update a workspace registry entry with metadata and optional `last_opened_at` touch.
+    pub async fn register_workspace(
+        &self,
+        input: WorkspaceUpsertInput,
+    ) -> Result<WorkspaceRecord, CoreError> {
+        self.call(|reply| DbCmd::RegisterWorkspace { input, reply })
+            .await
+    }
+
+    /// List visible registered workspaces ordered by `pinned DESC`, then `last_opened_at DESC`.
+    pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, CoreError> {
+        self.call(|reply| DbCmd::ListWorkspaces { reply }).await
+    }
+
+    /// Retrieve a workspace record by identifier.
+    pub async fn get_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceRecord, CoreError> {
+        let id = id.clone();
+        self.call(|reply| DbCmd::GetWorkspace { id, reply }).await
+    }
+
+    /// Look up a workspace record by its root path (normalized before query).
+    pub async fn get_workspace_by_root(
+        &self,
+        root: &Path,
+    ) -> Result<Option<WorkspaceRecord>, CoreError> {
+        let root_owned = root.to_path_buf();
+        self.call(|reply| DbCmd::GetWorkspaceByRoot {
+            root: root_owned,
+            reply,
+        })
+        .await
+    }
+
+    /// Toggle the pinned state of a registered workspace.
+    pub async fn set_workspace_pinned(
+        &self,
+        id: &WorkspaceId,
+        pinned: bool,
+    ) -> Result<WorkspaceRecord, CoreError> {
+        let id = id.clone();
+        self.call(|reply| DbCmd::SetWorkspacePinned { id, pinned, reply })
+            .await
+    }
+
+    /// Remove a workspace from the recents registry (preserving sessions if any exist).
+    pub async fn remove_workspace(&self, id: &WorkspaceId) -> Result<bool, CoreError> {
+        let id = id.clone();
+        self.call(|reply| DbCmd::RemoveWorkspace { id, reply })
+            .await
+    }
+
+    /// Remove a workspace from the recents registry by root path.
+    pub async fn remove_workspace_by_root(&self, root: &Path) -> Result<bool, CoreError> {
+        let root_owned = root.to_path_buf();
+        self.call(|reply| DbCmd::RemoveWorkspaceByRoot {
             root: root_owned,
             reply,
         })
@@ -1252,6 +1432,7 @@ fn open_file_connection(path: &Path) -> Result<Connection, CoreError> {
          PRAGMA busy_timeout=5000;",
     )?;
     MIGRATIONS.to_latest(&mut conn)?;
+    deduplicate_workspaces(&mut conn)?;
     Ok(conn)
 }
 
@@ -1259,7 +1440,179 @@ fn open_memory_connection() -> Result<Connection, CoreError> {
     let mut conn = Connection::open_in_memory()?;
     conn.execute_batch("PRAGMA foreign_keys=ON;")?;
     MIGRATIONS.to_latest(&mut conn)?;
+    deduplicate_workspaces(&mut conn)?;
     Ok(conn)
+}
+
+struct RawWorkspaceRow {
+    id: String,
+    root: String,
+    name: String,
+    last_opened_at: String,
+    is_worktree: i64,
+    parent_repo_path: Option<String>,
+    pinned: i64,
+    hidden: i64,
+}
+
+fn deduplicate_workspaces(conn: &mut Connection) -> Result<(), CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, root, name, last_opened_at, is_worktree, parent_repo_path, pinned, hidden
+         FROM workspaces",
+    )?;
+    let rows_iter = stmt.query_map([], |row| {
+        Ok(RawWorkspaceRow {
+            id: row.get(0)?,
+            root: row.get(1)?,
+            name: row.get(2)?,
+            last_opened_at: row.get(3)?,
+            is_worktree: row.get(4)?,
+            parent_repo_path: row.get(5)?,
+            pinned: row.get(6)?,
+            hidden: row.get(7)?,
+        })
+    })?;
+
+    let mut groups: BTreeMap<String, Vec<RawWorkspaceRow>> = BTreeMap::new();
+    for item in rows_iter {
+        let row = item?;
+        let key = normalize_workspace_path(Path::new(&row.root))
+            .to_string_lossy()
+            .into_owned();
+        groups.entry(key).or_default().push(row);
+    }
+    drop(stmt);
+
+    let needs_work = groups.iter().any(|(norm_root, rows)| {
+        if rows.len() > 1 || rows[0].root != *norm_root {
+            return true;
+        }
+        if let Some(parent) = rows[0]
+            .parent_repo_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let norm_parent = normalize_workspace_path(Path::new(parent))
+                .to_string_lossy()
+                .into_owned();
+            return norm_parent != parent;
+        }
+        false
+    });
+
+    if !needs_work {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    for (norm_root, rows) in groups {
+        let single_needs_norm = rows.len() == 1
+            && (rows[0].root != norm_root
+                || rows[0]
+                    .parent_repo_path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .is_some_and(|p| {
+                        normalize_workspace_path(Path::new(p))
+                            .to_string_lossy()
+                            .as_ref()
+                            != p
+                    }));
+        if rows.len() <= 1 && !single_needs_norm {
+            continue;
+        }
+
+        let Some((survivor_idx, _)) = rows.iter().enumerate().max_by(|(_, a), (_, b)| {
+            let vis_a = a.hidden == 0;
+            let vis_b = b.hidden == 0;
+            vis_a
+                .cmp(&vis_b)
+                .then_with(|| (a.pinned != 0).cmp(&(b.pinned != 0)))
+                .then_with(|| {
+                    let ts_a = parse_ts(&a.last_opened_at).ok();
+                    let ts_b = parse_ts(&b.last_opened_at).ok();
+                    ts_a.cmp(&ts_b)
+                        .then_with(|| a.last_opened_at.cmp(&b.last_opened_at))
+                })
+                .then_with(|| (a.root == norm_root).cmp(&(b.root == norm_root)))
+        }) else {
+            continue;
+        };
+
+        let survivor_id = rows[survivor_idx].id.clone();
+        let merged_pinned = rows.iter().any(|r| r.pinned != 0);
+        let merged_hidden = rows.iter().all(|r| r.hidden != 0);
+        let merged_is_worktree = rows.iter().any(|r| r.is_worktree != 0);
+
+        let merged_last_opened = rows
+            .iter()
+            .max_by(|a, b| {
+                let ts_a = parse_ts(&a.last_opened_at).ok();
+                let ts_b = parse_ts(&b.last_opened_at).ok();
+                ts_a.cmp(&ts_b)
+                    .then_with(|| a.last_opened_at.cmp(&b.last_opened_at))
+            })
+            .map(|r| r.last_opened_at.clone())
+            .unwrap_or_default();
+
+        let merged_parent = rows
+            .iter()
+            .filter_map(|r| r.parent_repo_path.as_deref())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(|p| {
+                normalize_workspace_path(Path::new(p))
+                    .to_string_lossy()
+                    .into_owned()
+            });
+
+        let survivor_name = rows[survivor_idx].name.trim();
+        let merged_name = if !survivor_name.is_empty() {
+            survivor_name.to_owned()
+        } else {
+            rows.iter()
+                .map(|r| r.name.trim())
+                .find(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| default_workspace_name(Path::new(&norm_root)))
+        };
+
+        for (idx, row) in rows.iter().enumerate() {
+            if idx == survivor_idx {
+                continue;
+            }
+            tx.execute(
+                "UPDATE sessions SET workspace_id = ?1 WHERE workspace_id = ?2",
+                params![survivor_id, row.id],
+            )?;
+            tx.execute("DELETE FROM workspaces WHERE id = ?1", params![row.id])?;
+        }
+
+        tx.execute(
+            "UPDATE workspaces
+             SET root = ?1,
+                 name = ?2,
+                 last_opened_at = ?3,
+                 is_worktree = ?4,
+                 parent_repo_path = ?5,
+                 pinned = ?6,
+                 hidden = ?7
+             WHERE id = ?8",
+            params![
+                norm_root,
+                merged_name,
+                merged_last_opened,
+                i64::from(merged_is_worktree),
+                merged_parent,
+                i64::from(merged_pinned),
+                i64::from(merged_hidden),
+                survivor_id,
+            ],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
 }
 
 fn query_schema_version(conn: &Connection) -> Result<usize, CoreError> {
@@ -1267,39 +1620,247 @@ fn query_schema_version(conn: &Connection) -> Result<usize, CoreError> {
     Ok(usize::try_from(ver.max(0)).unwrap_or(0))
 }
 
+fn row_to_workspace_record(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<WorkspaceRecord, CoreError>> {
+    let id_raw: String = row.get(0)?;
+    let root_raw: String = row.get(1)?;
+    let created_raw: String = row.get(2)?;
+    let name_raw: String = row.get(3)?;
+    let last_opened_raw: String = row.get(4)?;
+    let is_worktree_int: i64 = row.get(5)?;
+    let parent_raw: Option<String> = row.get(6)?;
+    let pinned_int: i64 = row.get(7)?;
+
+    Ok((|| {
+        let root = PathBuf::from(&root_raw);
+        let created_at = parse_ts(&created_raw)?;
+        let last_opened_at = if last_opened_raw.trim().is_empty() {
+            created_at
+        } else {
+            parse_ts(&last_opened_raw)?
+        };
+        let name = if name_raw.trim().is_empty() {
+            default_workspace_name(&root)
+        } else {
+            name_raw
+        };
+        Ok(WorkspaceRecord {
+            id: id_raw.parse()?,
+            name,
+            root,
+            created_at,
+            last_opened_at,
+            is_worktree: is_worktree_int != 0,
+            parent_repo_path: parent_raw
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
+            pinned: pinned_int != 0,
+        })
+    })())
+}
+
+const WORKSPACE_SELECT_COLS: &str =
+    "id, root, created_at, name, last_opened_at, is_worktree, parent_repo_path, pinned";
+
 fn upsert_workspace(conn: &Connection, root: &Path) -> Result<WorkspaceRecord, CoreError> {
-    let root_str = root.to_string_lossy().into_owned();
-    if let Some(existing) = conn
+    register_workspace(
+        conn,
+        WorkspaceUpsertInput {
+            root: root.to_path_buf(),
+            ..WorkspaceUpsertInput::default()
+        },
+    )
+}
+
+fn register_workspace(
+    conn: &Connection,
+    input: WorkspaceUpsertInput,
+) -> Result<WorkspaceRecord, CoreError> {
+    let norm_root = normalize_workspace_path(&input.root);
+    let root_str = norm_root.to_string_lossy().into_owned();
+    let existing = conn
         .query_row(
-            "SELECT id, root, created_at FROM workspaces WHERE root = ?1",
+            &format!("SELECT {WORKSPACE_SELECT_COLS} FROM workspaces WHERE root = ?1"),
             params![root_str],
-            |row| {
-                let id_raw: String = row.get(0)?;
-                let root_raw: String = row.get(1)?;
-                let ts_raw: String = row.get(2)?;
-                Ok((id_raw, root_raw, ts_raw))
-            },
+            row_to_workspace_record,
         )
         .optional()?
-    {
-        return Ok(WorkspaceRecord {
-            id: existing.0.parse()?,
-            root: PathBuf::from(existing.1),
-            created_at: parse_ts(&existing.2)?,
-        });
+        .transpose()?;
+
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+
+    if let Some(cur) = existing {
+        let next_name = input
+            .name
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| {
+                if cur.name.trim().is_empty() {
+                    default_workspace_name(&norm_root)
+                } else {
+                    cur.name.clone()
+                }
+            });
+        let next_is_worktree = input.is_worktree.unwrap_or(cur.is_worktree);
+        let next_parent = match input.parent_repo_path {
+            Some(p) => p.map(|path| normalize_workspace_path(&path)),
+            None => cur.parent_repo_path.clone(),
+        };
+        let next_pinned = input.pinned.unwrap_or(cur.pinned);
+        let next_last_opened = if input.touch_last_opened {
+            now_str
+        } else {
+            cur.last_opened_at.to_rfc3339()
+        };
+        let parent_str = next_parent
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+
+        conn.execute(
+            "UPDATE workspaces
+             SET name = ?1,
+                 last_opened_at = ?2,
+                 is_worktree = ?3,
+                 parent_repo_path = ?4,
+                 pinned = ?5,
+                 hidden = 0
+             WHERE id = ?6",
+            params![
+                next_name,
+                next_last_opened,
+                i64::from(next_is_worktree),
+                parent_str,
+                i64::from(next_pinned),
+                cur.id.as_str(),
+            ],
+        )?;
+
+        return get_workspace(conn, &cur.id);
     }
 
     let id = WorkspaceId::new();
-    let now = Utc::now();
+    let name = input
+        .name
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| default_workspace_name(&norm_root));
+    let is_worktree = input.is_worktree.unwrap_or(false);
+    let parent_repo_path = input
+        .parent_repo_path
+        .flatten()
+        .map(|p| normalize_workspace_path(&p));
+    let parent_str = parent_repo_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let pinned = input.pinned.unwrap_or(false);
+
     conn.execute(
-        "INSERT INTO workspaces (id, root, created_at) VALUES (?1, ?2, ?3)",
-        params![id.as_str(), root_str, now.to_rfc3339()],
+        "INSERT INTO workspaces (id, root, created_at, name, last_opened_at, is_worktree, parent_repo_path, pinned, hidden)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+        params![
+            id.as_str(),
+            root_str,
+            now_str,
+            name,
+            now_str,
+            i64::from(is_worktree),
+            parent_str,
+            i64::from(pinned),
+        ],
     )?;
+
     Ok(WorkspaceRecord {
         id,
-        root: root.to_path_buf(),
+        name,
+        root: norm_root,
         created_at: now,
+        last_opened_at: now,
+        is_worktree,
+        parent_repo_path,
+        pinned,
     })
+}
+
+fn list_workspaces(conn: &Connection) -> Result<Vec<WorkspaceRecord>, CoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {WORKSPACE_SELECT_COLS}
+         FROM workspaces
+         WHERE hidden = 0
+         ORDER BY pinned DESC, last_opened_at DESC, created_at DESC"
+    ))?;
+    let rows = stmt.query_map([], row_to_workspace_record)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item??);
+    }
+    Ok(out)
+}
+
+fn get_workspace(conn: &Connection, id: &WorkspaceId) -> Result<WorkspaceRecord, CoreError> {
+    conn.query_row(
+        &format!("SELECT {WORKSPACE_SELECT_COLS} FROM workspaces WHERE id = ?1"),
+        params![id.as_str()],
+        row_to_workspace_record,
+    )
+    .optional()?
+    .ok_or_else(|| CoreError::NotFound(format!("workspace {id}")))?
+}
+
+fn get_workspace_by_root(
+    conn: &Connection,
+    root: &Path,
+) -> Result<Option<WorkspaceRecord>, CoreError> {
+    let norm = normalize_workspace_path(root);
+    let root_str = norm.to_string_lossy().into_owned();
+    conn.query_row(
+        &format!("SELECT {WORKSPACE_SELECT_COLS} FROM workspaces WHERE root = ?1"),
+        params![root_str],
+        row_to_workspace_record,
+    )
+    .optional()?
+    .transpose()
+}
+
+fn set_workspace_pinned(
+    conn: &Connection,
+    id: &WorkspaceId,
+    pinned: bool,
+) -> Result<WorkspaceRecord, CoreError> {
+    let changed = conn.execute(
+        "UPDATE workspaces SET pinned = ?1, hidden = 0 WHERE id = ?2",
+        params![i64::from(pinned), id.as_str()],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::NotFound(format!("workspace {id}")));
+    }
+    get_workspace(conn, id)
+}
+
+fn remove_workspace(conn: &Connection, id: &WorkspaceId) -> Result<bool, CoreError> {
+    let session_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE workspace_id = ?1",
+        params![id.as_str()],
+        |row| row.get(0),
+    )?;
+    if session_count > 0 {
+        // Preserve session history via soft-hide since `sessions.workspace_id` cascades on delete.
+        let changed = conn.execute(
+            "UPDATE workspaces SET hidden = 1, pinned = 0 WHERE id = ?1 AND hidden = 0",
+            params![id.as_str()],
+        )?;
+        return Ok(changed > 0);
+    }
+    let changed = conn.execute("DELETE FROM workspaces WHERE id = ?1", params![id.as_str()])?;
+    Ok(changed > 0)
+}
+
+fn remove_workspace_by_root(conn: &Connection, root: &Path) -> Result<bool, CoreError> {
+    let Some(rec) = get_workspace_by_root(conn, root)? else {
+        return Ok(false);
+    };
+    remove_workspace(conn, &rec.id)
 }
 
 fn create_session(
@@ -1363,7 +1924,8 @@ fn list_sessions(
 ) -> Result<Vec<SessionSummary>, CoreError> {
     let mut out = Vec::new();
     if let Some(ws_root) = workspace {
-        let root_str = ws_root.to_string_lossy().into_owned();
+        let norm_root = normalize_workspace_path(ws_root);
+        let root_str = norm_root.to_string_lossy().into_owned();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.workspace_id, w.root, s.title, s.mode, s.profile, s.status, s.created_at, s.updated_at
              FROM sessions s
@@ -1450,7 +2012,8 @@ fn delete_session(conn: &Connection, id: &SessionId) -> Result<bool, CoreError> 
 
 fn prune_empty_sessions(conn: &Connection, workspace: Option<&Path>) -> Result<usize, CoreError> {
     let deleted = if let Some(ws_root) = workspace {
-        let root_str = ws_root.to_string_lossy().into_owned();
+        let norm_root = normalize_workspace_path(ws_root);
+        let root_str = norm_root.to_string_lossy().into_owned();
         conn.execute(
             "DELETE FROM sessions
              WHERE workspace_id IN (SELECT id FROM workspaces WHERE root = ?1)

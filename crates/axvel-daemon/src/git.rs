@@ -5,8 +5,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use axvel_agent::build_hunks;
-use axvel_core::AxvelPaths;
-use axvel_protocol::methods::{FileDiffDto, GitStatusResult, GitWorktreeDto, SessionDiffResult};
+use axvel_core::{AxvelPaths, normalize_workspace_path};
+use axvel_protocol::methods::{
+    FileDiffDto, GitStatusResult, GitWorktreeDto, SessionDiffResult, WorktreeItemDto,
+};
 use tokio::process::Command;
 use tracing::warn;
 
@@ -249,37 +251,71 @@ pub async fn git_worktree_list(workspace: &Path) -> Result<Vec<GitWorktreeDto>, 
     Ok(out)
 }
 
-/// Create a new Git worktree under `~/.axvel/worktrees/<ws-hash>/<branch-slug>`.
-/// If `branch` already exists locally, attaches a worktree to it; otherwise creates a new branch.
-pub async fn git_worktree_create(
-    paths: &AxvelPaths,
-    workspace: &Path,
-    branch: &str,
-    base_ref: Option<&str>,
-) -> Result<GitWorktreeDto, DaemonError> {
-    let branch_clean = branch.trim();
-    if branch_clean.is_empty()
-        || branch_clean.contains("..")
-        || branch_clean.starts_with('-')
-        || branch_clean.contains(' ')
+/// Validate a Git branch name for worktree creation and reject unsafe characters or traversal.
+pub fn validate_branch_name(raw: &str) -> Result<String, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
     {
         return Err(DaemonError::Git(format!(
-            "invalid worktree branch name '{branch_clean}'"
+            "invalid worktree branch name '{trimmed}'"
         )));
     }
+    Ok(trimmed.to_owned())
+}
 
-    let status = git_status(workspace).await;
-    if !status.is_repo {
+/// Validate an optional base ref/commit for `git worktree add`.
+pub fn validate_base_ref(raw: &str) -> Result<String, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(DaemonError::Git(format!(
-            "'{}' is not inside a Git repository",
-            workspace.display()
+            "invalid worktree base ref '{trimmed}'"
         )));
     }
-    let repo_root = status.repo_root.unwrap_or_else(|| workspace.to_path_buf());
-    let ws_hash = blake3::hash(repo_root.to_string_lossy().as_bytes())
-        .to_hex()
-        .to_string();
-    let short_hash = &ws_hash[..12];
+    Ok(trimmed.to_owned())
+}
+
+/// Compute a safe managed worktree directory path under `<repo-parent>/.axvel-worktrees/<repo-name>/<branch-slug>`.
+pub fn managed_worktree_dir(
+    paths: &AxvelPaths,
+    repo_root: &Path,
+    branch_clean: &str,
+) -> Result<PathBuf, DaemonError> {
+    let norm_root = normalize_workspace_path(repo_root);
+    let repo_name = norm_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| {
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty() && s != "." && s != "..")
+        .unwrap_or_else(|| "repo".to_owned());
+
     let slug: String = branch_clean
         .chars()
         .map(|c| {
@@ -289,35 +325,151 @@ pub async fn git_worktree_create(
                 '-'
             }
         })
-        .collect();
-    let wt_dir = paths.worktrees_dir().join(short_hash).join(&slug);
+        .collect::<String>()
+        .trim_matches('-')
+        .to_owned();
+
+    if slug.is_empty() || slug == "." || slug == ".." {
+        return Err(DaemonError::Git(format!(
+            "invalid worktree branch slug for '{branch_clean}'"
+        )));
+    }
+
+    let repo_worktrees_base = match norm_root.parent() {
+        Some(parent) => parent.join(".axvel-worktrees").join(&repo_name),
+        None => paths.worktrees_dir().join(&repo_name),
+    };
+    let wt_dir = repo_worktrees_base.join(&slug);
+    if wt_dir.parent() != Some(repo_worktrees_base.as_path()) {
+        return Err(DaemonError::Git(format!(
+            "worktree path traversal rejected for '{branch_clean}'"
+        )));
+    }
+    Ok(wt_dir)
+}
+
+/// List enriched worktrees (`WorktreeItemDto`) with active & dirty state, returning `is_git_repo: false`
+/// with an empty vector for non-Git directories.
+pub async fn git_worktree_list_enriched(
+    workspace: &Path,
+    active_workspace: Option<&Path>,
+) -> Result<(bool, Option<PathBuf>, Vec<WorktreeItemDto>), DaemonError> {
+    let status = git_status(workspace).await;
+    if !status.is_repo {
+        return Ok((false, None, Vec::new()));
+    }
+    let repo_root = status
+        .repo_root
+        .as_deref()
+        .map(normalize_workspace_path)
+        .unwrap_or_else(|| normalize_workspace_path(workspace));
+    let raw_list = git_worktree_list(&repo_root).await?;
+
+    let mut items = Vec::with_capacity(raw_list.len());
+    for wt in raw_list {
+        let norm_wt = normalize_workspace_path(&wt.path);
+        let is_active = active_workspace.is_some_and(|act| paths_match(&norm_wt, act));
+        let head_short = wt
+            .head
+            .as_deref()
+            .map(|h| h.chars().take(7).collect::<String>())
+            .filter(|s| !s.is_empty());
+
+        let (dirty, dirty_count) = if !wt.is_bare && !wt.prunable && norm_wt.is_dir() {
+            let wt_status = git_status(&norm_wt).await;
+            let count =
+                wt_status.staged_count + wt_status.modified_count + wt_status.untracked_count;
+            (wt_status.dirty, count)
+        } else {
+            (false, 0)
+        };
+
+        items.push(WorktreeItemDto {
+            path: norm_wt,
+            branch: wt.branch,
+            head_short,
+            is_main: wt.is_main,
+            is_active,
+            dirty,
+            dirty_count,
+            prunable: wt.prunable,
+        });
+    }
+
+    Ok((true, Some(repo_root), items))
+}
+
+/// Create a new Git worktree under `<repo-parent>/.axvel-worktrees/<repo-name>/<branch-slug>`,
+/// returning the created [`GitWorktreeDto`] and the canonical main repository root.
+pub async fn git_worktree_create_managed(
+    paths: &AxvelPaths,
+    workspace: &Path,
+    branch: &str,
+    base_ref: Option<&str>,
+) -> Result<(GitWorktreeDto, PathBuf), DaemonError> {
+    let branch_clean = validate_branch_name(branch)?;
+    let validated_base = match base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_base_ref(raw)?),
+        None => None,
+    };
+
+    let status = git_status(workspace).await;
+    if !status.is_repo {
+        return Err(DaemonError::Git(format!(
+            "'{}' is not inside a Git repository",
+            workspace.display()
+        )));
+    }
+    let repo_root = status
+        .repo_root
+        .as_deref()
+        .map(normalize_workspace_path)
+        .unwrap_or_else(|| normalize_workspace_path(workspace));
+    let wt_dir = managed_worktree_dir(paths, &repo_root, &branch_clean)?;
     if let Some(parent) = wt_dir.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    let branch_exists = status.branches.iter().any(|b| b == branch_clean);
+    let branch_exists = status.branches.iter().any(|b| b == &branch_clean);
     let wt_str = wt_dir.to_string_lossy().into_owned();
     if branch_exists {
-        run_git_ok(&repo_root, &["worktree", "add", &wt_str, branch_clean]).await?;
-    } else if let Some(base) = base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        run_git_ok(&repo_root, &["worktree", "add", &wt_str, &branch_clean]).await?;
+    } else if let Some(ref base) = validated_base {
         run_git_ok(
             &repo_root,
-            &["worktree", "add", "-b", branch_clean, &wt_str, base],
+            &["worktree", "add", "-b", &branch_clean, &wt_str, base],
         )
         .await?;
     } else {
         run_git_ok(
             &repo_root,
-            &["worktree", "add", "-b", branch_clean, &wt_str],
+            &["worktree", "add", "-b", &branch_clean, &wt_str],
         )
         .await?;
     }
 
     let list = git_worktree_list(&repo_root).await?;
-    let target_canon = canonical_or_raw(&wt_dir);
-    list.into_iter()
-        .find(|w| canonical_or_raw(&w.path) == target_canon)
-        .ok_or_else(|| DaemonError::Git("created worktree not found in git worktree list".into()))
+    let target_canon = normalize_workspace_path(&wt_dir);
+    let mut created = list
+        .into_iter()
+        .find(|w| paths_match(&w.path, &target_canon))
+        .ok_or_else(|| {
+            DaemonError::Git("created worktree not found in git worktree list".into())
+        })?;
+    created.path = normalize_workspace_path(&created.path);
+    Ok((created, repo_root))
+}
+
+/// Create a new Git worktree under `<repo-parent>/.axvel-worktrees/<repo-name>/<branch-slug>`.
+/// If `branch` already exists locally, attaches a worktree to it; otherwise creates a new branch.
+pub async fn git_worktree_create(
+    paths: &AxvelPaths,
+    workspace: &Path,
+    branch: &str,
+    base_ref: Option<&str>,
+) -> Result<GitWorktreeDto, DaemonError> {
+    let (created, _) = git_worktree_create_managed(paths, workspace, branch, base_ref).await?;
+    Ok(created)
 }
 
 /// Remove a linked Git worktree, prune administrative files, and optionally delete its scratch branch.
@@ -327,7 +479,29 @@ pub async fn git_worktree_remove(
     force: bool,
     delete_branch: bool,
 ) -> Result<(), DaemonError> {
-    let worktrees = git_worktree_list(workspace).await.unwrap_or_default();
+    let status = git_status(workspace).await;
+    if !status.is_repo {
+        return Err(DaemonError::Git(format!(
+            "'{}' is not inside a Git repository",
+            workspace.display()
+        )));
+    }
+    let repo_root = status
+        .repo_root
+        .as_deref()
+        .map(normalize_workspace_path)
+        .unwrap_or_else(|| normalize_workspace_path(workspace));
+
+    let worktrees = git_worktree_list(&repo_root).await.unwrap_or_default();
+    if worktrees
+        .iter()
+        .any(|w| w.is_main && paths_match(&w.path, worktree_path))
+    {
+        return Err(DaemonError::Git(
+            "cannot remove the main repository worktree".into(),
+        ));
+    }
+
     let main_branch = worktrees
         .iter()
         .find(|w| w.is_main)
@@ -337,18 +511,20 @@ pub async fn git_worktree_remove(
         .find(|w| !w.is_main && paths_match(&w.path, worktree_path))
         .and_then(|w| w.branch.clone());
 
-    let wt_str = worktree_path.to_string_lossy().into_owned();
+    let wt_str = normalize_workspace_path(worktree_path)
+        .to_string_lossy()
+        .into_owned();
     if force {
-        run_git_ok(workspace, &["worktree", "remove", "--force", &wt_str]).await?;
+        run_git_ok(&repo_root, &["worktree", "remove", "--force", &wt_str]).await?;
     } else {
-        run_git_ok(workspace, &["worktree", "remove", &wt_str]).await?;
+        run_git_ok(&repo_root, &["worktree", "remove", &wt_str]).await?;
     }
-    let _ = run_git_ok(workspace, &["worktree", "prune"]).await;
+    let _ = run_git_ok(&repo_root, &["worktree", "prune"]).await;
 
     if delete_branch
         && let Some(branch) = target_branch
         && !is_protected_branch(&branch, main_branch.as_deref())
-        && let Err(err) = run_git_ok(workspace, &["branch", "-D", &branch]).await
+        && let Err(err) = run_git_ok(&repo_root, &["branch", "-D", &branch]).await
     {
         warn!(
             branch = %branch,
@@ -677,7 +853,7 @@ fn resolve_rel_path(base: &Path, raw: &str) -> PathBuf {
 }
 
 fn canonical_or_raw(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    normalize_workspace_path(path)
 }
 
 #[cfg(test)]

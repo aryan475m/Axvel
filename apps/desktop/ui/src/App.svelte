@@ -10,6 +10,7 @@
   import Timeline from "./components/Timeline.svelte";
   import Titlebar from "./components/Titlebar.svelte";
   import WorkbenchPane from "./components/WorkbenchPane.svelte";
+  import WorkspaceSwitcherModal from "./components/WorkspaceSwitcherModal.svelte";
   import { embeddedBrowserSetVisible } from "./lib/ipc";
   import { store } from "./lib/store.svelte";
 
@@ -21,7 +22,11 @@
     const key = e.key.toLowerCase();
     if (mod && key === "k") {
       e.preventDefault();
-      store.commandPaletteOpen = !store.commandPaletteOpen;
+      if (store.workspaceSwitcherOpen) {
+        store.closeWorkspaceSwitcher();
+      } else {
+        store.commandPaletteOpen = !store.commandPaletteOpen;
+      }
     } else if (mod && key === "p") {
       e.preventDefault();
       if (store.quickOpenOpen) {
@@ -49,7 +54,9 @@
       e.preventDefault();
       store.startNewSession();
     } else if (e.key === "Escape") {
-      if (store.quickOpenOpen) {
+      if (store.workspaceSwitcherOpen) {
+        store.closeWorkspaceSwitcher();
+      } else if (store.quickOpenOpen) {
         store.closeQuickOpen();
       } else if (store.commandPaletteOpen) {
         store.commandPaletteOpen = false;
@@ -257,6 +264,10 @@
 
   {#if store.quickOpenOpen}
     <QuickOpenModal />
+  {/if}
+
+  {#if store.workspaceSwitcherOpen}
+    <WorkspaceSwitcherModal />
   {/if}
 </div>
 

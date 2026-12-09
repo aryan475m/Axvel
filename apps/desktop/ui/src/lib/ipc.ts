@@ -68,7 +68,12 @@ import type {
   TerminalListResult,
   UsageSummaryResult,
   WorkspaceListFilesResult,
+  WorkspaceListResult,
   WorkspaceReadFileResult,
+  WorkspaceSummaryDto,
+  WorkspaceSwitchResult,
+  WorktreeCreateResult,
+  WorktreeListResult,
 } from "./types";
 
 export function isTauriRuntime(): boolean {
@@ -1229,4 +1234,88 @@ export async function onEmbeddedBrowserState(
   return listen<EmbeddedBrowserEventDto>("axvel://embedded-browser-state", (event) => {
     handler(event.payload);
   });
+}
+
+export async function listWorkspaces(): Promise<WorkspaceListResult> {
+  return rpcCall<WorkspaceListResult>("workspace.list", {});
+}
+
+export async function openWorkspace(params: {
+  path: string;
+  name?: string;
+  pinned?: boolean;
+}): Promise<WorkspaceSwitchResult> {
+  return rpcCall<WorkspaceSwitchResult>("workspace.open", {
+    path: params.path,
+    name: params.name ?? null,
+    pinned: params.pinned ?? null,
+  });
+}
+
+export async function switchWorkspace(params: {
+  workspaceId?: string;
+  path?: string;
+}): Promise<WorkspaceSwitchResult> {
+  return rpcCall<WorkspaceSwitchResult>("workspace.switch", {
+    workspace_id: params.workspaceId ?? null,
+    path: params.path ?? null,
+  });
+}
+
+export async function removeWorkspace(params: {
+  workspaceId?: string;
+  path?: string;
+}): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("workspace.remove", {
+    workspace_id: params.workspaceId ?? null,
+    path: params.path ?? null,
+  });
+  return res.ok;
+}
+
+export async function pinWorkspace(params: {
+  workspaceId?: string;
+  path?: string;
+  pinned: boolean;
+}): Promise<WorkspaceSummaryDto> {
+  return rpcCall<WorkspaceSummaryDto>("workspace.pin", {
+    workspace_id: params.workspaceId ?? null,
+    path: params.path ?? null,
+    pinned: params.pinned,
+  });
+}
+
+export async function listWorktrees(workspace?: string): Promise<WorktreeListResult> {
+  return rpcCall<WorktreeListResult>("worktree.list", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function createWorktree(params: {
+  workspace?: string;
+  branch: string;
+  baseRef?: string;
+  switchNow?: boolean;
+}): Promise<WorktreeCreateResult> {
+  return rpcCall<WorktreeCreateResult>("worktree.create", {
+    workspace: params.workspace ?? null,
+    branch: params.branch,
+    base_ref: params.baseRef ?? null,
+    switch: params.switchNow ?? true,
+  });
+}
+
+export async function removeWorktree(params: {
+  workspace?: string;
+  path: string;
+  force?: boolean;
+  deleteBranch?: boolean;
+}): Promise<boolean> {
+  const res = await rpcCall<{ ok: boolean }>("worktree.remove", {
+    workspace: params.workspace ?? null,
+    path: params.path,
+    force: params.force ?? false,
+    delete_branch: params.deleteBranch ?? false,
+  });
+  return res.ok;
 }

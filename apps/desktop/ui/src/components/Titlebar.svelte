@@ -106,7 +106,14 @@
   </div>
 
   <div class="tb-center" data-tauri-drag-region>
-    <span class="crumb-ws" data-tauri-drag-region>{breadcrumbWorkspace}</span>
+    <button
+      type="button"
+      class="crumb-ws-btn"
+      title={store.activeWorkspace ? `${store.activeWorkspace} — Switch workspace` : "Switch workspace"}
+      onclick={() => store.openWorkspaceSwitcher()}
+    >
+      <span class="crumb-ws">{breadcrumbWorkspace}</span>
+    </button>
     <span class="crumb-sep" data-tauri-drag-region>/</span>
     <span class="crumb-session" data-tauri-drag-region>{breadcrumbPage}</span>
   </div>
@@ -281,6 +288,23 @@
     padding-left: 4px;
     font-size: 12px;
     overflow: hidden;
+  }
+
+  .crumb-ws-btn {
+    border: none;
+    background: transparent;
+    padding: 2px 5px;
+    border-radius: 5px;
+    flex-shrink: 0;
+    transition: background-color 120ms ease;
+  }
+
+  .crumb-ws-btn:hover {
+    background: var(--bg-hover);
+  }
+
+  .crumb-ws-btn:hover .crumb-ws {
+    color: var(--text-primary);
   }
 
   .crumb-ws {

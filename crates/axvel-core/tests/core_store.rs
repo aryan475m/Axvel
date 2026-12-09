@@ -1,7 +1,12 @@
+use std::path::{Path, PathBuf};
+
 use axvel_core::rusqlite::Connection;
 use axvel_core::store::migrations::MIGRATIONS;
-use axvel_core::{AxvelConfig, AxvelPaths, BlobStore, CoreError, EventBus, Store};
+use axvel_core::{
+    AxvelConfig, AxvelPaths, BlobStore, CoreError, EventBus, Store, normalize_workspace_path,
+};
 use axvel_protocol::events::EventTopic;
+use axvel_protocol::ids::{SessionId, WorkspaceId};
 use axvel_protocol::methods::SessionMode;
 use figment::Figment;
 use figment::providers::{Format, Toml};
@@ -131,7 +136,7 @@ async fn store_sessions_blobs_and_event_bus_since_seq_replay() {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("axvel.db");
     let store = Store::open(&db_path).await.expect("open store");
-    assert_eq!(store.schema_version().await.expect("version"), 1);
+    assert_eq!(store.schema_version().await.expect("version"), 2);
 
     let ws_path = dir.path().join("repo");
     let created = store
@@ -537,4 +542,115 @@ debugger_max_steps = 48
     assert_eq!(custom.orchestrator.debugger_max_steps, 48);
     assert_eq!(custom.orchestrator.max_steps_for_role("coder"), 64);
     assert_eq!(custom.orchestrator.max_steps_for_role("debugger"), 48);
+}
+
+#[test]
+fn normalize_workspace_path_strips_verbatim_and_uppercases_drive() {
+    assert_eq!(
+        normalize_workspace_path(Path::new(r"\\?\c:\work\Axvel")),
+        normalize_workspace_path(Path::new(r"C:\work\Axvel"))
+    );
+    assert_eq!(
+        normalize_workspace_path(Path::new(r"\\?\c:\work\Axvel")),
+        PathBuf::from(r"C:\work\Axvel")
+    );
+    assert_eq!(
+        normalize_workspace_path(Path::new(r"c:\work\Axvel")),
+        PathBuf::from(r"C:\work\Axvel")
+    );
+    assert_eq!(
+        normalize_workspace_path(Path::new(r"\\?\UNC\server\share\repo")),
+        PathBuf::from(r"\\server\share\repo")
+    );
+}
+
+#[tokio::test]
+async fn store_startup_deduplicates_normalized_workspace_rows() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("axvel.db");
+
+    // Initialize schema then close cleanly before injecting legacy duplicate rows.
+    let store = Store::open(&db_path).await.expect("init store");
+    store.shutdown().await;
+
+    let older_ts = "2026-01-01T00:00:00Z";
+    let newer_ts = "2026-06-01T12:00:00Z";
+    let ws_old_id = WorkspaceId::new();
+    let ws_new_id = WorkspaceId::new();
+    let sess_old_id = SessionId::new();
+    let sess_new_id = SessionId::new();
+    {
+        let conn = Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch("PRAGMA foreign_keys=ON;")
+            .expect("fk pragma");
+        conn.execute(
+            "INSERT INTO workspaces (id, root, created_at, name, last_opened_at, is_worktree, parent_repo_path, pinned, hidden)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, 1, 0)",
+            axvel_core::rusqlite::params![
+                ws_old_id.as_str(),
+                r"\\?\c:\work\axvel-dup-test-repo",
+                older_ts,
+                "axvel-dup-test-repo",
+                older_ts,
+            ],
+        )
+        .expect("insert verbatim duplicate");
+        conn.execute(
+            "INSERT INTO workspaces (id, root, created_at, name, last_opened_at, is_worktree, parent_repo_path, pinned, hidden)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, 0, 0)",
+            axvel_core::rusqlite::params![
+                ws_new_id.as_str(),
+                r"C:\work\axvel-dup-test-repo",
+                older_ts,
+                "axvel-dup-test-repo",
+                newer_ts,
+            ],
+        )
+        .expect("insert canonical duplicate");
+        conn.execute(
+            "INSERT INTO sessions (id, workspace_id, title, mode, profile, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'auto', NULL, 'active', ?4, ?4)",
+            axvel_core::rusqlite::params![
+                sess_old_id.as_str(),
+                ws_old_id.as_str(),
+                "Old Session",
+                older_ts,
+            ],
+        )
+        .expect("insert session 1");
+        conn.execute(
+            "INSERT INTO sessions (id, workspace_id, title, mode, profile, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'auto', NULL, 'active', ?4, ?4)",
+            axvel_core::rusqlite::params![
+                sess_new_id.as_str(),
+                ws_new_id.as_str(),
+                "New Session",
+                newer_ts,
+            ],
+        )
+        .expect("insert session 2");
+    }
+
+    let reopened = Store::open(&db_path).await.expect("reopen store");
+    let workspaces = reopened.list_workspaces().await.expect("list workspaces");
+    assert_eq!(workspaces.len(), 1);
+    let surviving = &workspaces[0];
+    assert_eq!(
+        surviving.root,
+        PathBuf::from(r"C:\work\axvel-dup-test-repo")
+    );
+    assert!(surviving.pinned, "pinned status must be preserved");
+    assert_eq!(
+        surviving.last_opened_at.to_rfc3339(),
+        "2026-06-01T12:00:00+00:00"
+    );
+
+    let sessions = reopened
+        .list_sessions(Some(Path::new(r"C:\work\axvel-dup-test-repo")))
+        .await
+        .expect("list sessions");
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|s| s.workspace_id == surviving.id));
+
+    reopened.shutdown().await;
 }
